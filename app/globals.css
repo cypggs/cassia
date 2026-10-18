@@ -53,6 +53,66 @@ html, body {
 }
 .side-expand:hover { color: var(--fg); border-color: var(--accent); }
 
+/* ── 移动端（≤820px）：单栏 + 左右抽屉 ─────────────────────
+   桌面端全部走上面的三栏规则，这里的任何东西不影响 >820px。
+   抽屉用 transform 滑入滑出（GPU 合成层，不触发重排），
+   面板本体还是 grid 里的同一个 DOM —— xterm/VNC 不用重建。 */
+.mobile-bar, .drawer-backdrop { display: none; }
+/* 抽屉关闭钮：只有移动端（抽屉全宽时遮罩够不着）才显示，桌面永远隐藏 */
+.pc-close { display: none; }
+
+@media (max-width: 820px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    transition: none;
+  }
+  /* 抽屉本体：fixed 脱离 grid，初始滑出视口 */
+  .layout .panel.tasks,
+  .layout .panel.computer {
+    position: fixed; top: 0; bottom: 0; z-index: 40;
+    transition: transform .22s ease;
+    box-shadow: 0 0 28px rgba(0, 0, 0, .35);
+  }
+  .layout .panel.tasks { left: 0; width: min(85vw, 340px); transform: translateX(-105%); }
+  .layout .panel.computer { right: 0; width: min(100vw, 560px); transform: translateX(105%); }
+  .layout.m-side-open .panel.tasks { transform: none; }
+  .layout.m-pc-open .panel.computer { transform: none; }
+  /* 桌面折叠态的 visibility:hidden 不能挡住移动端抽屉（后定义同优先级覆盖） */
+  .layout.side-collapsed .panel.tasks { visibility: visible; }
+
+  /* 拖分隔条 / 折叠把手在触屏上没有意义；侧边栏自带的折叠钮也一样
+     （折叠态是桌面概念，移动端由抽屉接管） */
+  .layout .gutter, .side-expand, .layout .panel.tasks .side-toggle { display: none; }
+
+  .pc-close {
+    display: block;
+    background: none; border: 1px solid var(--line); border-radius: 6px;
+    color: var(--dim); cursor: pointer; font-size: 13px; line-height: 1;
+    padding: 4px 8px; margin-right: 8px;
+  }
+  .pc-close:hover { color: var(--fg); border-color: var(--accent); }
+
+  .mobile-bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line);
+  }
+  .mobile-bar .mb-btn {
+    background: var(--panel-2); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 6px 10px; cursor: pointer; font-size: 15px; line-height: 1;
+  }
+  .mobile-bar .mb-btn.on { border-color: var(--accent); color: var(--accent); }
+  .mobile-bar .mb-brand {
+    flex: 1; text-align: center; font-weight: 600; font-size: 14px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  .drawer-backdrop {
+    display: block; position: fixed; inset: 0; z-index: 30;
+    background: rgba(0, 0, 0, .4);
+  }
+}
+
 /* 分隔条：贴在面板右缘的 7px 命中区，悬停/拖动时亮一条 accent 细线。
    在面板内部（面板 overflow:hidden，伸出去会被裁剪）。 */
 .panel {

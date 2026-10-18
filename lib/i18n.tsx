@@ -90,6 +90,9 @@ const dict = {
   'tab.files': { en: 'Files', zh: '文件' },
   'nav.collapse': { en: 'Collapse sidebar', zh: '收起侧边栏' },
   'nav.expand': { en: 'Expand sidebar', zh: '展开侧边栏' },
+  'mobile.sessions': { en: 'Sessions', zh: '会话列表' },
+  'mobile.computer': { en: 'Computer panel', zh: '电脑面板' },
+  'mobile.close': { en: 'Close', zh: '关闭' },
   'screen.sandboxId': { en: 'Sandbox ID', zh: '沙箱 ID' },
   'screen.emptyTitle': { en: 'No graphical environment in this run.', zh: '本次运行没有图形环境。' },
   'screen.emptyBody': {

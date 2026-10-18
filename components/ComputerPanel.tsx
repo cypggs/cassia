@@ -27,7 +27,7 @@ export interface ConsoleOps {
   consoleClose: (sessionId: string) => void
 }
 
-export function ComputerPanel({ events, sessionId, ...consoleOps }: { events: AgentEvent[]; sessionId: string | null } & ConsoleOps) {
+export function ComputerPanel({ events, sessionId, onClose, ...consoleOps }: { events: AgentEvent[]; sessionId: string | null; onClose?(): void } & ConsoleOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const sandbox = lastSandboxUpdate(events)
@@ -49,6 +49,11 @@ export function ComputerPanel({ events, sessionId, ...consoleOps }: { events: Ag
             {t('tab.files')}
           </button>
         </div>
+        {onClose && (
+          <button className="pc-close" onClick={onClose} title={t('mobile.close')}>
+            ✕
+          </button>
+        )}
         {sandbox && (
           <span className="sandbox-id" title={t('screen.sandboxId')}>
             {sandbox.sandboxId}

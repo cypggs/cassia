@@ -142,6 +142,10 @@ function Workspace({
   // 双击分隔条 removeProperty 即还原。偏好持久化在 localStorage。
   const layoutRef = useRef<HTMLElement | null>(null)
   const [sideCollapsed, setSideCollapsed] = useState(false)
+  // 移动端（≤820px，规则在 globals.css 媒体查询）：单栏布局，
+  // 会话列表 = 左抽屉，电脑面板 = 右抽屉，顶栏两个按钮切换
+  const [mobileSide, setMobileSide] = useState(false)
+  const [mobilePc, setMobilePc] = useState(false)
 
   useEffect(() => {
     const el = layoutRef.current
@@ -324,13 +328,23 @@ function Workspace({
   return (
     <main
       ref={layoutRef}
-      className={sideCollapsed ? 'layout side-collapsed' : 'layout'}
+      className={
+        ['layout',
+          sideCollapsed && 'side-collapsed',
+          mobileSide && 'm-side-open',
+          mobilePc && 'm-pc-open',
+        ].filter(Boolean).join(' ')
+      }
     >
       <TaskList
         sessions={os.sessions}
         current={os.sessionId}
         connected={os.connected}
-        onOpen={os.openSession}
+        onOpen={(id) => {
+          // 手机上点完会话就收起抽屉，露出对话
+          setMobileSide(false)
+          os.openSession(id)
+        }}
         onNew={os.newSession}
         onRename={os.renameSession}
         onPin={os.togglePin}
@@ -361,6 +375,31 @@ function Workspace({
       )}
 
       <div className="panel center">
+        <div className="mobile-bar">
+          <button
+            className={mobileSide ? 'mb-btn on' : 'mb-btn'}
+            onClick={() => {
+              setMobileSide((v) => !v)
+              setMobilePc(false)
+            }}
+            title={t('mobile.sessions')}
+          >
+            ☰
+          </button>
+          <span className="mb-brand">
+            Cassia <i className={os.connected ? 'led on' : 'led'} title={os.connected ? t('nav.connected') : t('nav.disconnected')} />
+          </span>
+          <button
+            className={mobilePc ? 'mb-btn on' : 'mb-btn'}
+            onClick={() => {
+              setMobilePc((v) => !v)
+              setMobileSide(false)
+            }}
+            title={t('mobile.computer')}
+          >
+            🖥️
+          </button>
+        </div>
         <div className="panel-body">
           <Timeline events={os.events} sessionId={os.sessionId} />
         </div>
@@ -445,6 +484,7 @@ function Workspace({
       <ComputerPanel
         events={os.events}
         sessionId={os.sessionId}
+        onClose={() => setMobilePc(false)}
         subscribeConsole={os.subscribeConsole}
         consoleStart={os.consoleStart}
         consoleInput={os.consoleInput}
@@ -454,6 +494,15 @@ function Workspace({
 
       {checkoutToast && <div className="toast">{t('recharge.successToast')}</div>}
       {loadErrorToast && <div className="toast">{t('error.loadSession')}</div>}
+      {(mobileSide || mobilePc) && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => {
+            setMobileSide(false)
+            setMobilePc(false)
+          }}
+        />
+      )}
       {os.wallet && (
         <RechargeModal
           wallet={os.wallet}
