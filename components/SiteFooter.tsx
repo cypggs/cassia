@@ -16,6 +16,7 @@ export function SiteFooter() {
       <Link href="/terms">{t('footer.terms')}</Link>
       <Link href="/privacy">{t('footer.privacy')}</Link>
       <a href={`mailto:${SUPPORT_EMAIL}`}>{t('footer.support')}: {SUPPORT_EMAIL}</a>
+      <a href="https://github.com/cypggs/cassia" target="_blank" rel="noopener noreferrer">{t('footer.github')}</a>
       <span className="dim">© 2026 Cassia</span>
     </footer>
   )

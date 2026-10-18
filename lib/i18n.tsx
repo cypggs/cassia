@@ -197,6 +197,7 @@ const dict = {
   'footer.terms': { en: 'Terms of Service', zh: '服务条款' },
   'footer.privacy': { en: 'Privacy Policy', zh: '隐私政策' },
   'footer.support': { en: 'Support', zh: '联系支持' },
+  'footer.github': { en: 'GitHub', zh: 'GitHub' },
 
   // ── 主题切换 ──
   'theme.system': { en: 'Theme: system (click for light)', zh: '主题：跟随系统（点击切浅色）' },
