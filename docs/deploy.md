@@ -32,14 +32,14 @@
 >    `moonshotai` / `ant-ling` / `kimi-coding` 等，完整列表见 socket-server/src/index.ts 的
 >    `pickApiKeys()`）。不在列表里的 provider 要先在代码里加一行 key 转发（见 7.3 第 2 条）。
 > 2. **API key**：该 provider 的密钥，只存服务器 `.env`。
-> 3. **模型 ID**：想用的具体模型，如 `deepseek-chat`、`claude-sonnet-4-5`、`Ling-3.1-flash`。
+> 3. **模型 ID**：想用的具体模型，如 `deepseek-flash`、`claude-sonnet-4-5`、`Ling-3.1-flash`。
 >
-> 不知道选什么就给 DeepSeek（平台 deepseek.com，模型 `deepseek-chat`，便宜够用）。
+> 不知道选什么就给 DeepSeek（平台 deepseek.com，模型 `deepseek-flash`，便宜够用）。
 **⚠️ 模型配置的硬规则（部署文档历史上最大的坑）：**
 ```bash
-PI_MODEL=deepseek/deepseek-chat        # ✅ 必须带 provider 前缀，provider/model 格式
+PI_MODEL=deepseek/deepseek-flash        # ✅ 必须带 provider 前缀，provider/model 格式
 PI_PROVIDER=deepseek                   # 也显式填上，双保险
-# PI_MODEL=deepseek-chat               # ❌ 裸模型 ID —— agent 将无声死掉
+# PI_MODEL=deepseek-flash              # ❌ 裸模型 ID —— agent 将无声死掉
 ```
 原因：agent-runtime spawn pi 时**只传 `--model`、不传 `--provider`**，provider 只能从
 模型名的 `provider/model` 前缀解析。裸 ID 时 pi 会在模型目录里猜 provider，猜不到就回退到
@@ -48,7 +48,7 @@ PI_PROVIDER=deepseek                   # 也显式填上，双保险
 **可选信息**（用户不给就用默认值，不阻塞部署）：
 | 要问的问题 | 默认值 / 说明 |
 |---|---|
-| 沙箱模板 | `cassia-lite`（纯终端，2vCPU/2GB，冷启动 ~3s）。要「画面」面板看 agent 操作浏览器就换 `cassia` 桌面版（含 Chromium + VNC，2vCPU/4GB，冷启动 ~15s），两个都要构建（见第 2 节） |
+| 沙箱模板 | `cassia` 桌面版（含 Chromium + VNC，2vCPU/4GB，冷启动 ~15s）——**默认推荐**，「画面」面板能实时看 agent 操作浏览器。纯终端、更省资源才用 `cassia-lite`（2vCPU/2GB，冷启动 ~3s，没有画面）。选定后构建（见第 1 节） |
 | 客服邮箱 | `NEXT_PUBLIC_SUPPORT_EMAIL`，默认 support@example.com |
 | 登录（InsForge） | 不配 = 开放模式。见 `docs/04-insforge-backend.md` |
 | 支付（waffo） | 有登录才生效。见 `.env.example` 注释 |
@@ -59,9 +59,9 @@ agent 的算力环境，两种方式的共同前置（只需构建用户选定�
 npm i -g @e2b/cli
 export E2B_API_KEY='...'               # 信息 1，CLI 认这个环境变量，无需交互登录
 git clone https://github.com/cypggs/cassia.git && cd cassia
-./sandbox-lite/build.sh        # 终端版 → 模板名 cassia-lite（推荐先跑这个）
+./sandbox-desktop/build.sh     # 桌面版（浏览器画面）→ 模板名 cassia（默认推荐）
 # 和/或
-./sandbox-desktop/build.sh     # 桌面版（浏览器画面）→ 模板名 cassia
+./sandbox-lite/build.sh        # 终端版 → 模板名 cassia-lite（纯终端更省资源时选这个）
 ```
 - **成功标准**：构建日志末尾打印 `Sandbox.create('<模板名>')` 的使用示例。
 - 官方 `base` 模板**不能用**——它的 node 是 20.9，低于 pi 要求的 22.19。
@@ -76,10 +76,10 @@ cp .env.example .env && chmod 600 .env
 编辑 `.env`，**最少填 5 项**（值来自第 0 节的收集结果）：
 ```bash
 E2B_API_KEY=...                       # 信息 1
-PI_MODEL=deepseek/deepseek-chat       # 信息 2，⚠️ provider/model 前缀格式，见第 0 节硬规则
+PI_MODEL=deepseek/deepseek-flash      # 信息 2，⚠️ provider/model 前缀格式，见第 0 节硬规则
 PI_PROVIDER=deepseek                  # 信息 2
 DEEPSEEK_API_KEY=...                  # 信息 2 的 key（变量名要与 provider 对应，见 pickApiKeys 列表）
-E2B_TEMPLATE=cassia-lite              # 第 2 步构建的模板名
+E2B_TEMPLATE=cassia                   # 第 1 节构建的模板名（默认桌面版；纯终端换 cassia-lite）
 NEXT_PUBLIC_SOCKET_URL=https://your-domain.com   # 信息 3，构建时 baked 进前端
 # CORS_ORIGIN=https://your-domain.com            # 有域名时建议同域，取消注释
 ```
@@ -112,7 +112,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml down      # 停
 export E2B_API_KEY='...'          # 信息 1
 export DEEPSEEK_API_KEY='...'     # 信息 2（或对应 provider 的 key）
 export PUBLIC_IP='1.2.3.4'        # 信息 3（Elastic IP 固定 IP）
-export E2B_TEMPLATE='cassia-lite'
+export E2B_TEMPLATE='cassia'      # 桌面版（含浏览器画面）；纯终端换 'cassia-lite'
 curl -fsSL https://raw.githubusercontent.com/cypggs/cassia/main/deploy/bootstrap-ec2.sh | bash
 ```
 `deploy/bootstrap-ec2.sh` 会装好 Node 22/pnpm/Caddy、拉代码、写
