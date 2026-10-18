@@ -51,6 +51,9 @@ node scripts/e2e-dormancy.mjs    # 休眠：沙箱空闲被暂停而非销毁，
 
 ## 部署到云上（一台服务器 all-in-one）
 
+> **完整部署指南见 [`docs/deploy.md`](docs/deploy.md)** —— 含 AI agent 可读的一键部署
+> 清单、Docker Compose 方式、EC2 user-data 自举和排障速查。本节是速览。
+
 整套服务可以跑在一台 2vCPU/2GB 的云服务器上：
 
 | 组件 | 跑在哪 | 说明 |

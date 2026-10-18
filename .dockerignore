@@ -7,13 +7,6 @@ node_modules
 .env
 .env.*
 *.tsbuildinfo
-# socket-server 镜像只需要根清单 + shared/ + socket-server/
-sandbox-lite
-sandbox-desktop
-agent-runtime
-app
-components
-lib
-scripts
-docs
-deploy
+# 注意：这里是唯一的 .dockerignore，对所有镜像生效。
+# socket-server 镜像（根 Dockerfile）用选择性 COPY 保持精简；
+# web 镜像需要 app/ components/ lib/ 等源码，不能再被排除。

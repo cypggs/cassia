@@ -1,0 +1,108 @@
+# Cassia all-in-one Docker 部署：web(Next.js) + socket-server + Caddy 单域名反代。
+#
+# 前置（只做一次）：
+#   1. git clone 本仓库，cd 进去（compose 构建上下文是仓库根）
+#   2. cp .env.example .env，按 docs/deploy.md 填好（至少 E2B_API_KEY + 模型 key，
+#      以及 NEXT_PUBLIC_SOCKET_URL = 对外访问地址，构建时 baked 进前端）
+#   3. 构建 E2B 沙箱模板（agent 算力在沙箱里，不在容器里）：
+#        npm i -g @e2b/cli && e2b auth login
+#        ./sandbox-lite/build.sh        # 终端版（省资源），或 ./sandbox-desktop/build.sh
+#      模板名写进 .env 的 E2B_TEMPLATE
+#
+# 启动：docker compose -f deploy/docker-compose.yml up -d --build
+# 要求 Docker Compose >= 2.23（configs.content 需要）。
+
+name: cassia
+
+services:
+  web:
+    build:
+      context: ..
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim
+        RUN corepack enable
+        WORKDIR /app
+        COPY . .
+        # NEXT_PUBLIC_* 构建时 baked 进前端产物
+        ARG NEXT_PUBLIC_SOCKET_URL
+        ARG NEXT_PUBLIC_SUPPORT_EMAIL
+        ENV NEXT_PUBLIC_SOCKET_URL=$NEXT_PUBLIC_SOCKET_URL \
+            NEXT_PUBLIC_SUPPORT_EMAIL=$NEXT_PUBLIC_SUPPORT_EMAIL
+        # 只装 web 这棵依赖树（root + shared），不碰 agent-runtime 的 node-pty
+        RUN pnpm install --frozen-lockfile --filter cassia...
+        RUN pnpm build
+        EXPOSE 3000
+        HEALTHCHECK --interval=15s --timeout=3s --start-period=60s --retries=10 \
+          CMD node -e "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        CMD ["pnpm", "start", "-p", "3000"]
+      args:
+        NEXT_PUBLIC_SOCKET_URL: ${NEXT_PUBLIC_SOCKET_URL:?先在 .env 里设置 NEXT_PUBLIC_SOCKET_URL（对外访问地址，如 https://your-domain.com 或 http://1.2.3.4）}
+        NEXT_PUBLIC_SUPPORT_EMAIL: ${NEXT_PUBLIC_SUPPORT_EMAIL:-support@example.com}
+    restart: unless-stopped
+    depends_on:
+      socket:
+        condition: service_healthy
+
+  socket:
+    # 复用根目录 Dockerfile（socket-server 生产镜像：先拷依赖清单再拷源码，层缓存友好）
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    env_file: ../.env
+    environment:
+      # 服务器模式必须走 E2B：即便 .env 里留着本地开发的 AGENT_RUNTIME_URL 也强制清空
+      AGENT_RUNTIME_URL: ""
+      DB_PATH: /data/cassia.db
+    volumes:
+      - cassia-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      start_period: 30s
+      retries: 10
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    depends_on:
+      - web
+      - socket
+
+volumes:
+  cassia-data: # SQLite 会话库，docker volume 持久化
+  caddy-data:
+  caddy-config:
+
+configs:
+  caddyfile:
+    # CADDY_ADDRESS：裸域名（your-domain.com）= 自动 HTTPS；
+    # http://公网IP = 纯 HTTP 也能跑
+    content: |
+      ${CADDY_ADDRESS:?设置 CADDY_ADDRESS：your-domain.com（自动 HTTPS）或 http://公网IP} {
+        handle /socket.io/* {
+          reverse_proxy socket:4000
+        }
+        handle /sessions/* {
+          reverse_proxy socket:4000
+        }
+        handle /deploy {
+          reverse_proxy socket:4000
+        }
+        handle /switch-template {
+          reverse_proxy socket:4000
+        }
+        handle {
+          reverse_proxy web:3000
+        }
+      }
