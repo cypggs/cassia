@@ -34,12 +34,31 @@ const IDLE_MS = Number(process.env.SANDBOX_IDLE_MS ?? 15 * 60 * 1000)
  * 3 小时零事件只能是状态死了 —— 强制收尾，诚实告知。
  */
 const STUCK_RUN_MS = Number(process.env.STUCK_RUN_MS ?? 3 * 60 * 60 * 1000)
+/**
+ * 浏览器全断开后的宽限：最后一个标签页关了 / 手机切后台，只要用户在宽限内
+ * 回来（重连会自动 resume），沙箱就原地醒来、无感。超时才判休眠。
+ * 0 = 关闭（保持旧行为：只靠空闲窗口）。
+ */
+const DISCONNECT_GRACE_MS = Number(process.env.SANDBOX_DISCONNECT_GRACE_MS ?? 5 * 60 * 1000)
+/**
+ * 沙箱寿命硬上限。空闲回收只管「没人用」，但有人挂着页面、agent 也偶尔
+ * 活动（心跳不断续期）的会话，空闲窗口永远不满足 —— 不封顶一台沙箱能
+ * 从天亮跑到天黑。到点强制收尾并休眠（paused 快照不计费），发消息可唤醒，
+ * 文件/进程/对话都在。0 = 关闭。
+ */
+const HARD_TIMEOUT_MS = Number(process.env.SANDBOX_HARD_TIMEOUT_MS ?? 24 * 60 * 60 * 1000)
+
+/** 本机模式通常由 socket-server 拉起 runtime —— 生成一枚共享 token，attach 时双向校验 */
+const RUNTIME_AUTH_TOKEN =
+  process.env.RUNTIME_AUTH_TOKEN || crypto.randomUUID()
 
 const store = await createStore()
 
 interface Live {
   handle: RuntimeHandle
   bridge: RuntimeBridge | null
+  /** 沙箱落进 live 表的时刻（新建/唤醒/接回）—— 寿命硬超时的起点 */
+  createdAt: number
   /** 最后一次有人跟这个会话交互的时间，用于空闲休眠 */
   lastActive: number
   /**
@@ -54,6 +73,10 @@ interface Live {
   dormant: boolean
   /** 用户 Console（独立 shell）是否开着 —— 开着期间同样要保活沙箱 */
   consoleActive: boolean
+  /** 该会话的浏览器客户端数（join/leave 维护）。0 且 agent 不在跑时，沙箱白烧 */
+  clients: number
+  /** 最后一个浏览器客户端离开的时刻。clients=0 起算 DISCONNECT_GRACE_MS 后还无人回，判休眠 */
+  disconnectedAt?: number
 }
 const live = new Map<string, Live>()
 /** 同一会话的并发 provision 去重 —— 用户连点两下不该起两个沙箱 */
@@ -347,6 +370,7 @@ function openBridge(sessionId: string, handle: RuntimeHandle): RuntimeBridge {
   const bridge = new RuntimeBridge(handle.wsUrl, sessionId, {
     model: MODEL,
     env: pickApiKeys(),
+    token: RUNTIME_AUTH_TOKEN,
   })
   bridge.on('event', (e: AgentEvent) => {
     // Agent 自己在干活也算活跃 —— 否则长任务跑到一半会被休眠掉
@@ -437,7 +461,7 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
             status: 'running',
           })
           const bridge = openBridge(sessionId, handle)
-          const l: Live = { handle, bridge, lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false }
+          const l: Live = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           live.set(sessionId, l)
           return l
         } catch (e) {
@@ -463,7 +487,7 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
 
     const bridge = openBridge(sessionId, handle)
 
-    const l: Live = { handle, bridge, lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false }
+    const l: Live = { handle, bridge, lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
     live.set(sessionId, l)
     return l
   })()
@@ -547,6 +571,23 @@ async function reapIdle(): Promise<void> {
   const now = Date.now()
   for (const [sessionId, l] of live) {
     if (l.dormant) continue
+    // 寿命硬上限：页面一直挂着、agent 偶尔活动的会话，空闲窗口永远不满足，
+    // 不封顶一台沙箱能 24h 连轴转。到点强制收尾并休眠（paused 不计费）。
+    if (HARD_TIMEOUT_MS > 0 && now - l.createdAt >= HARD_TIMEOUT_MS) {
+      console.warn(`[${sessionId}] 沙箱已运行 ${Math.round((now - l.createdAt) / 3600_0) / 100}h，触达寿命上限，强制收尾`)
+      l.agentRunning = false
+      l.bridge?.abort()
+      emit(sessionId, {
+        id: nid(),
+        type: 'statusUpdate',
+        timestamp: now,
+        agentStatus: 'failed',
+        brief: '计算环境已达使用时长上限，已自动停止',
+        description: `该沙箱已连续运行超过 ${Math.round(HARD_TIMEOUT_MS / 3600_0) / 100} 小时，为控制成本已暂停（文件和对话都保留）；发消息可唤醒继续`,
+      })
+      markDormant(sessionId, l)
+      continue
+    }
     // 成本安全带：「运行中」但长期零事件 = 状态在撒谎（settled 丢了 /
     // pi 僵死）。心跳续期会沿着这个谎话一直烧钱 —— 强制收尾。
     if (l.agentRunning && now - l.lastActive >= STUCK_RUN_MS) {
@@ -565,6 +606,16 @@ async function reapIdle(): Promise<void> {
       continue
     }
     if (l.agentRunning || now - l.lastActive < IDLE_MS) continue
+    // 浏览器全断开且过了宽限：沙箱白烧（没人看、agent 也不跑）。判休眠。
+    // Console 开着同样保活 —— 用户可能正盯着终端输出。
+    if (l.clients === 0 && DISCONNECT_GRACE_MS > 0) {
+      const since = l.disconnectedAt ?? now
+      if (now - since >= DISCONNECT_GRACE_MS) {
+        console.log(`[${sessionId}] 浏览器全断开 ${Math.round((now - since) / 1000)}s，无人使用，休眠 sandbox=${l.handle.sandboxId}`)
+        markDormant(sessionId, l)
+        continue
+      }
+    }
     markDormant(sessionId, l)
   }
 }
@@ -640,6 +691,13 @@ io.on('connection', (socket) => {
       if (!session) return ack?.(null)
       socket.join(p.sessionId)
       touch(p.sessionId)
+      // 断连自动休眠靠它计数。join 在事件加载前，计数先正：加载再慢，
+      // 中途的断连检查也不会误判「无人」。
+      const l0 = live.get(p.sessionId)
+      if (l0) {
+        l0.clients++
+        l0.disconnectedAt = undefined // 有人回来了，清零断连计时
+      }
       const t0 = Date.now()
       const raw = await store.eventsSince(p.sessionId, p.lastMessageId)
       // 全量加载（无游标）走历史压缩：同一动作的终端增量并成一条。
@@ -659,6 +717,17 @@ io.on('connection', (socket) => {
 
   socket.on('leave_session', (p: { sessionId: string }) => {
     socket.leave(p.sessionId)
+  })
+
+  // 断连自动休眠：客户端数归 0（关页面/切后台）时记时刻，reapIdle 在宽限后判休眠。
+  // 注意 disconnect 比 leave 先到 —— leave 已减过一次的话，这里 clients 可能已是 0。
+  socket.on('disconnecting', () => {
+    for (const room of socket.rooms) {
+      if (room === socket.id) continue
+      const l = live.get(room)
+      if (l && l.clients > 0) l.clients--
+      if (l && l.clients === 0) l.disconnectedAt = Date.now()
+    }
   })
 
   socket.on('send_message', async (p: { sessionId: string; text: string; attachments?: Attachment[] }) => {
@@ -874,6 +943,20 @@ http.listen(PORT, () => {
   // LLM 调用时无声死掉 —— 事件流零输出，极难排查（踩过）。启动就喊出来。
   if (Object.keys(pickApiKeys()).length === 0)
     console.warn('⚠️  没有任何 provider key（DEEPSEEK_API_KEY 等）—— 沙箱里的 pi 将无法工作。用 set -a && source .env && set +a 起服务。')
+  // 启动配置表：一眼核对「这台进程实际吃进去什么」。key 一律打码。
+  const fmtHours = (ms: number) => (ms ? `~${Math.round(ms / 3600_0) / 100}h` : 'off')
+  console.log('配置:', JSON.stringify({
+    model: MODEL,
+    provider: process.env.PI_PROVIDER ?? '(从模型前缀解析)',
+    runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
+    idle: fmtHours(IDLE_MS),
+    stuck: fmtHours(STUCK_RUN_MS),
+    hardTimeout: fmtHours(HARD_TIMEOUT_MS),
+    disconnectGrace: DISCONNECT_GRACE_MS ? `~${Math.round(DISCONNECT_GRACE_MS / 60_0) / 100}min` : 'off',
+    credit: commercial.enabled ? 'on' : 'off',
+    auth: commercial.enabled ? 'on' : 'off',
+    keys: Object.keys(pickApiKeys()).map((k) => k.replace(/_API_KEY$/, '').toLowerCase() + ':' + '✓'),
+  }))
 })
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

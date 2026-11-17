@@ -28,6 +28,8 @@ export interface RuntimeHandle {
   sandboxId: string
   /** agent-runtime 的 WebSocket 地址 */
   wsUrl: string
+  /** attach 时发给 agent-runtime 的鉴权 token（对应 runtime 的 RUNTIME_AUTH_TOKEN） */
+  token?: string
   /** 浏览器直连沙箱看画面，控制面不中转 */
   vncUrl?: string
   webRTCUrl?: string
@@ -78,6 +80,8 @@ export async function provision(opts: { model: string; sessionId: string }): Pro
     return {
       sandboxId: 'local',
       wsUrl: local.replace(/\/$/, '') + '/ws',
+      /** 本机模式：runtime 通常由 socket-server 一起拉起，复用同一枚 token 才能连上 */
+      token: process.env.RUNTIME_AUTH_TOKEN,
       touch() {},
       async resume() {},
       async kill() {},
@@ -206,6 +210,8 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const handle: RuntimeHandle = {
     sandboxId: sbx.sandboxId,
     wsUrl: `wss://${host}/ws`,
+    /** 鉴权 token 传给 agent-runtime，挡直连端口的未授权访问 */
+    token: process.env.RUNTIME_AUTH_TOKEN,
     touch: makeTouch(() => sbx, timeoutMs),
     async resume() {
       // connect() 遇到 paused 的沙箱会自动恢复快照；timeoutMs 重新计

@@ -21,6 +21,8 @@ export interface BridgeOptions {
    * 而且同一个镜像可以服务不同 provider 的会话。
    */
   env?: Record<string, string>
+  /** 发给 runtime WS 的鉴权 token（agent-runtime 的 RUNTIME_AUTH_TOKEN） */
+  token?: string
 }
 
 export class RuntimeBridge extends EventEmitter {
@@ -55,6 +57,7 @@ export class RuntimeBridge extends EventEmitter {
         sessionId: this.sessionId,
         model: this.opts.model,
         env: this.opts.env,
+        token: this.opts.token,
       }))
       this.startHeartbeat()
       this.emit('open')

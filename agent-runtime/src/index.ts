@@ -382,8 +382,33 @@ const server = createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, path: '/ws' })
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   let sessionId: string | null = null
+
+  // RUNTIME_AUTH_TOKEN 设了才校验，且给一次握手时间：优先认 URL 子协议
+  // （`new WebSocket(url, token)` 映射成 Sec-WebSocket-Protocol），没有再看
+  // 首帧 attach.token。url ?token= 也能用，但不推荐 —— 好多代理会记 access log。
+  const want = process.env.RUNTIME_AUTH_TOKEN
+  const subprotocol = req.headers['sec-websocket-protocol']
+  const urlToken = (() => {
+    try { return new URL(req.url ?? '', 'http://x').searchParams.get('token') } catch { return null }
+  })()
+  let authed = !want || (typeof subprotocol === 'string' && subprotocol === want) || urlToken === want
+  let authChecked = authed
+  const authTimer = want && !authed
+    ? setTimeout(() => {
+        if (!authChecked) {
+          console.warn('[ws] 鉴权超时（3s 内未带有效 token），断开')
+          ws.close(4401, 'unauthorized')
+        }
+      }, 3000)
+    : null
+  const markAuthed = () => {
+    if (authChecked) return
+    authChecked = true
+    authed = true
+    if (authTimer) clearTimeout(authTimer)
+  }
 
   ws.on('message', (raw) => {
     let msg: {
@@ -393,6 +418,8 @@ wss.on('connection', (ws) => {
       command?: string
       model?: string
       env?: Record<string, string>
+      /** 鉴权 token，对应 socket-server 的 RUNTIME_AUTH_TOKEN */
+      token?: string
       data?: string
       cols?: number
       rows?: number
@@ -404,6 +431,13 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'attach') {
+      if (want && !authed && msg.token === want) markAuthed() // 首帧带对 token 也算过
+      if (want && !authed) {
+        console.warn(`[ws] 鉴权失败 session=${msg.sessionId ?? '?'}（token 缺失或不匹配）`)
+        if (authTimer) clearTimeout(authTimer)
+        ws.close(4401, 'unauthorized')
+        return
+      }
       if (!msg.sessionId) return
       sessionId = msg.sessionId
       // model / env 只在会话首次创建时生效；重连不会重启已有的 pi 进程
@@ -412,8 +446,9 @@ wss.on('connection', (ws) => {
       return
     }
 
-    // attach 之前的任何指令都丢弃 —— 没有会话归属就没法路由
-    if (!sessionId) return
+    // attach 之前的任何指令都丢弃 —— 没有会话归属就没法路由。
+    // 未鉴权连接同样在这里被掐掉（不验 token 的连接发什么都白搭）。
+    if (!sessionId || !authed) return
     const agent = getAgent(sessionId)
     const { pi } = agent
 
@@ -461,6 +496,7 @@ wss.on('connection', (ws) => {
   })
 
   ws.on('close', () => {
+    if (authTimer) clearTimeout(authTimer)
     if (sessionId) agents.get(sessionId)?.clients.delete(ws)
   })
 })
