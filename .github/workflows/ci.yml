@@ -43,9 +43,12 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # node-pty 原生模块：模板镜像里预编译，CI 裸机要现 build
+      # node-pty 原生模块：模板镜像里预编译，CI 裸机用 node-gyp 现场编。
+      # 不能 npm rebuild（其 build 脚本跑 tsc，会被仓库根的 @types 干扰）。
       - name: rebuild node-pty
-        run: npm rebuild node-pty
+        run: |
+          cd node_modules/.pnpm/node-pty@*/node_modules/node-pty
+          npx node-gyp rebuild
       - name: start agent-runtime
         env:
           WORKSPACE: ${{ runner.temp }}/cassia-ws
