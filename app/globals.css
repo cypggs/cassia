@@ -425,6 +425,19 @@ button.attach:disabled { opacity: .35; cursor: default; }
   padding: 4px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer;
 }
 .tab.on { background: var(--panel-2); color: var(--fg); }
+.sandbox-meta {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.sandbox-badge {
+  flex: none;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  white-space: nowrap;
+}
 .sandbox-id {
   font-family: var(--mono); font-size: 11px; color: var(--dim);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

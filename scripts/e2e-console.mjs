@@ -17,6 +17,7 @@
 import { io } from 'socket.io-client'
 
 const URL = process.env.SOCKET_URL ?? 'http://localhost:4000'
+const SHARED = !['0', 'false', 'off', 'no'].includes((process.env.SHARED_SANDBOX ?? '1').toLowerCase())
 const t0 = Date.now()
 const el = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`.padStart(6)
 const log = (...a) => console.log(el(), ...a)
@@ -77,12 +78,16 @@ const promptReady = await A.waitFor('$', 15_000)
 check('bash 提示符到达', promptReady)
 if (!promptReady) { console.log('A 收到的内容:', JSON.stringify(A.text())); process.exit(1) }
 
-// ── ② cwd = 会话工作区 ────────────────────────────────────────────
+// ── ② cwd 检查（共享模式：默认共享 home；旧模式：以会话 id 结尾）──
 A.clear()
-A.input('echo PWD=$(pwd) MARKER\n')
-check('pwd 以会话 id 结尾（cwd 隔离且与 Agent 同工作区）',
-  await A.waitFor(`PWD=`, 10_000) && A.text().includes(`PWD=`) && A.text().includes(sidA),
-  A.text().split('\r\n').find((l) => l.includes('PWD=')) ?? '')
+A.input('printf "PWD_OUT=%s_END\\n" "$(pwd)"\n')
+const pwdGot = await A.waitFor('PWD_OUT=/', 10_000)
+const pwdLineA = A.text().split(/\r?\n/).find((l) => l.includes('PWD_OUT=/')) ?? ''
+if (SHARED) {
+  check('共享模式下 Console 启动在共享目录', pwdGot && pwdLineA.includes('PWD_OUT=/'), pwdLineA)
+} else {
+  check('pwd 以会话 id 结尾（cwd 隔离且与 Agent 同工作区）', pwdGot && pwdLineA.includes(sidA), pwdLineA)
+}
 
 // ── ③ resize 生效 ─────────────────────────────────────────────────
 A.clear()
@@ -121,7 +126,7 @@ check('exit 收到 console_exited', exited, `code=${A.exitCode}`)
 check('console_start 幂等重开', await A.start(100, 31))
 check('重开后 shell 可用', await (A.clear(), A.input('echo REBACK=$((6*7))\n'), A.waitFor('REBACK=42', 10_000)))
 
-// ── ⑦ 会话隔离：B 看不到 A 的输出和文件 ────────────────────────────
+// ── ⑦ 双会话 Console：输出流隔离；共享模式下文件互通且可各自独立 cd ──
 const B = makeConsole('B')
 const sidB = await B.open()
 log(`会话 B ${sidB}`)
@@ -133,14 +138,30 @@ A.input(`echo ${secret}\n`)
 await A.waitFor(secret, 10_000)
 await sleep(1000)
 check('A 的 console 输出不串到 B', !B.text().includes(secret))
+
+const markerFile = `console_marker_${Date.now()}`
 A.clear()
-A.input('touch console_marker_a\n')
+A.input(`echo shared_ok > ${markerFile}\n`)
 await A.waitFor('$ ', 10_000)
 await sleep(500)
 B.clear()
-B.input('ls console_marker_a\n')
-const leakOk = await B.waitFor('No such file', 10_000)
-check('A 的工作区文件 B 不可见（各自独立 cwd）', leakOk, B.text().split('\r\n').find((l) => l.includes('console_marker')) ?? '')
+if (SHARED) {
+  B.input(`cat ${markerFile} && rm -f ${markerFile}\n`)
+  const sharedOk = await B.waitFor('shared_ok', 10_000)
+  check('共享模式：A 写的文件 B 的 Console 立即可读', sharedOk)
+  // 各自独立 cd 互不干扰
+  A.clear()
+  A.input('cd /tmp && echo A_DIR=$(pwd)\n')
+  await A.waitFor('A_DIR=/tmp', 10_000)
+  B.clear()
+  B.input('echo B_DIR=$(pwd)\n')
+  const bStayed = await B.waitFor('B_DIR=', 10_000) && !B.text().includes('B_DIR=/tmp')
+  check('共享模式：A/B 独立 PTY 可各自 cd 互不干扰', bStayed)
+} else {
+  B.input(`ls ${markerFile}\n`)
+  const leakOk = await B.waitFor('No such file', 10_000)
+  check('旧模式：A 的工作区文件 B 不可见（各自独立 cwd）', leakOk)
+}
 
 A.close()
 B.close()

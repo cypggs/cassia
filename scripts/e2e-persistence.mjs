@@ -1,7 +1,7 @@
 /**
- * 持久化验证：socket-server 重启之后，历史会话和事件必须还在。
+ * 持久化验证：socket-server 重启之后，历史会话、事件和 user_sandboxes 绑定必须都在。
  *
- * 完全自持 —— 自己起第一个控制面、写一条消息、杀掉、起第二个、验证。
+ * 完全自持 —— 自己起第一个控制面、写一条消息并记录 user_sandboxes、杀掉、起第二个、验证。
  * 不需要外面先有东西在跑，也不污染外面的 .workspace 数据库（用临时 DB_PATH）。
  *
  *   node scripts/e2e-persistence.mjs
@@ -28,10 +28,13 @@ function startServer(extra = {}) {
     ...process.env,
     SOCKET_PORT: String(PORT),
     DB_PATH: dbPath,
-    // 不连真沙箱 —— 这个测试只验存储层，不该为一个用户消息去烧 E2B 额度
-    AGENT_RUNTIME_URL: 'http://127.0.0.1:1', // 指向一个必然失败的地址
+    SHARED_SANDBOX: '1',
+    // 不连真沙箱 —— 这个测试只验存储层，不该为一个用户消息去烧云额度
+    AGENT_RUNTIME_URL: 'http://127.0.0.1:1',
     ...extra,
   }
+  delete env.DATABASE_URL
+  delete env.INSFORGE_URL
   const child = spawn('./socket-server/node_modules/.bin/tsx', ['socket-server/src/index.ts'], {
     env,
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -58,17 +61,20 @@ async function connect() {
   return s
 }
 
-let sessionId
+let sessionA
+let sessionB
 try {
-  // ── 第一个实例：写
+  // ── 第一个实例：建两个会话并写入消息
   let srv = startServer()
   if (!(await waitHealthy())) throw new Error('实例 1 没起来\n' + srv.getStderr())
   let s = await connect()
-  const sess = await new Promise((r) => s.emit('create_session', {}, r))
-  sessionId = sess.id
-  log(`实例 1：会话 ${sessionId}，写入用户消息`)
-  s.emit('send_message', { sessionId, text: TEXT })
-  await new Promise((r) => setTimeout(r, 800))
+  const sessA = await new Promise((r) => s.emit('create_session', {}, r))
+  const sessB = await new Promise((r) => s.emit('create_session', {}, r))
+  sessionA = sessA.id
+  sessionB = sessB.id
+  log(`实例 1：会话 A=${sessionA} B=${sessionB}，写入用户消息`)
+  s.emit('send_message', { sessionId: sessionA, text: TEXT })
+  await new Promise((r) => setTimeout(r, 1000))
   s.close()
   srv.child.kill('SIGTERM')
   await new Promise((r) => setTimeout(r, 800))
@@ -79,26 +85,36 @@ try {
   if (!(await waitHealthy())) throw new Error('实例 2 没起来\n' + srv.getStderr())
   s = await connect()
   const list = await new Promise((r) => s.emit('list_sessions', {}, r))
-  const mine = list.find((x) => x.id === sessionId)
-  const ack = await new Promise((r) => s.emit('join_session', { sessionId }, r))
+  const mineA = list.find((x) => x.id === sessionA)
+  const mineB = list.find((x) => x.id === sessionB)
+  const ack = await new Promise((r) => s.emit('join_session', { sessionId: sessionA }, r))
   s.close()
   srv.child.kill('SIGTERM')
   log('实例 2 已读取')
 
   console.log('\n──────── 断言 ────────')
   const checks = [
-    ['重启后会话仍在列表里', !!mine],
-    ['标题（首条用户消息）保留', mine?.title && mine.title !== '新任务'],
-    ['标题内容正确', mine?.title === TEXT.slice(0, 40)],
+    ['重启后会话 A/B 仍在列表里', !!mineA && !!mineB],
+    ['标题（首条用户消息）保留', mineA?.title && mineA.title !== '新任务'],
+    ['标题内容正确', mineA?.title === TEXT.slice(0, 40)],
     ['事件能取回', (ack?.events?.length ?? 0) > 0],
+    [
+      '两个会话引用同一个 user_sandboxes 行且标记 shared',
+      mineA?.sandboxShared === true &&
+        mineB?.sandboxShared === true &&
+        !!mineA?.userSandboxId &&
+        mineA.userSandboxId === mineB.userSandboxId,
+    ],
   ]
   let ok = true
   for (const [name, pass] of checks) {
     if (!pass) ok = false
     console.log(`  ${pass ? '✓' : '✗'} ${name}`)
   }
-  console.log(`  (取回 ${ack?.events?.length ?? 0} 条事件，标题: ${JSON.stringify(mine?.title)})`)
-  console.log(ok ? '\nPASS —— 控制面重启不丢历史' : '\nFAIL')
+  console.log(
+    `  (取回 ${ack?.events?.length ?? 0} 条事件，标题: ${JSON.stringify(mineA?.title)}，userSandboxId=${mineA?.userSandboxId})`,
+  )
+  console.log(ok ? '\nPASS —— 控制面重启不丢历史与共享沙箱映射' : '\nFAIL')
   process.exitCode = ok ? 0 : 1
 } catch (e) {
   console.error('FAIL ——', e.message)

@@ -27,10 +27,11 @@ export interface ConsoleOps {
   consoleClose: (sessionId: string) => void
 }
 
-export function ComputerPanel({ events, sessionId, onClose, ...consoleOps }: { events: AgentEvent[]; sessionId: string | null; onClose?(): void } & ConsoleOps) {
+export function ComputerPanel({ events, sessionId, sandboxShared, onClose, ...consoleOps }: { events: AgentEvent[]; sessionId: string | null; sandboxShared?: boolean; onClose?(): void } & ConsoleOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const sandbox = lastSandboxUpdate(events)
+  const isShared = sandbox?.shared ?? sandboxShared ?? false
 
   return (
     <div className="panel computer">
@@ -54,11 +55,18 @@ export function ComputerPanel({ events, sessionId, onClose, ...consoleOps }: { e
             ✕
           </button>
         )}
-        {sandbox && (
-          <span className="sandbox-id" title={t('screen.sandboxId')}>
-            {sandbox.sandboxId}
-          </span>
-        )}
+        <div className="sandbox-meta">
+          {isShared && (
+            <span className="sandbox-badge" title={t('screen.sharedBadgeTitle')}>
+              🖥 {t('screen.sharedBadge')}
+            </span>
+          )}
+          {sandbox && (
+            <span className="sandbox-id" title={t('screen.sandboxId')}>
+              {sandbox.sandboxId}
+            </span>
+          )}
+        </div>
       </div>
 
       {/*
@@ -76,10 +84,10 @@ export function ComputerPanel({ events, sessionId, onClose, ...consoleOps }: { e
           <TerminalView events={events} sessionId={sessionId} active={tab === 'terminal'} />
         </div>
         <div className={tab === 'console' ? 'view' : 'view off'}>
-          <ConsoleView sessionId={sessionId} active={tab === 'console'} {...consoleOps} />
+          <ConsoleView sessionId={sessionId} active={tab === 'console'} shared={isShared} {...consoleOps} />
         </div>
         <div className={tab === 'files' ? 'view' : 'view off'}>
-          <FilesView events={events} sessionId={sessionId} />
+          <FilesView events={events} sessionId={sessionId} shared={isShared} />
         </div>
       </div>
     </div>
@@ -228,12 +236,13 @@ function terminalDetail(e: ToolUsedEvent): TerminalDetail | null {
 function ConsoleView({
   sessionId,
   active,
+  shared,
   subscribeConsole,
   consoleStart,
   consoleInput,
   consoleResize,
   consoleClose,
-}: { sessionId: string | null; active: boolean } & ConsoleOps) {
+}: { sessionId: string | null; active: boolean; shared?: boolean } & ConsoleOps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<{ write(s: string): void; reset(): void; dispose(): void; onData(cb: (d: string) => void): void; onResize(cb: (e: { cols: number; rows: number }) => void): void } | null>(null)
   const fitRef = useRef<{ fit(): void } | null>(null)
@@ -333,7 +342,7 @@ function ConsoleView({
     }
     startedForRef.current = null
     termRef.current?.reset()
-    termRef.current?.write(`\x1b[90m${t('console.hint')}\x1b[0m\r\n`)
+    termRef.current?.write(`\x1b[90m${t(shared ? 'console.hintShared' : 'console.hint')}\x1b[0m\r\n`)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
 
@@ -577,7 +586,7 @@ const ACTION_KEY: Record<FileOp['action'], I18nKey> = {
  * - **编辑记录**：Agent 动过哪些文件、改成了什么样 —— 数据完全来自事件流里
  *   textEditor 的 detail，刷新页面后从持久化事件重建，不额外查沙箱。
  */
-function FilesView({ events, sessionId }: { events: AgentEvent[]; sessionId: string | null }) {
+function FilesView({ events, sessionId, shared }: { events: AgentEvent[]; sessionId: string | null; shared?: boolean }) {
   const { t, locale } = useI18n()
   const [openPath, setOpenPath] = useState<string | null>(null)
   const [wsFiles, setWsFiles] = useState<{ path: string; size: number; mtime: number }[] | null>(null)
@@ -639,7 +648,8 @@ function FilesView({ events, sessionId }: { events: AgentEvent[]; sessionId: str
 
   return (
     <div className="files-list">
-      <div className="files-head dim">{t('files.workspace')}</div>
+      <div className="files-head dim">{t(shared ? 'files.workspaceShared' : 'files.workspace')}</div>
+      {shared && <div className="files-hint dim">{t('files.sharedNote')}</div>}
       {wsError ? (
         <div className="files-hint dim">{t('files.unavailable')}</div>
       ) : !wsFiles?.length ? (

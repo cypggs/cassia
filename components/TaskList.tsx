@@ -174,7 +174,7 @@ export function TaskList({
           <div className="modal" role="alertdialog" onClick={(e) => e.stopPropagation()}>
             <h3>{t('delete.title')}</h3>
             <p className="modal-sub">{confirming.title}</p>
-            <p className="dim">{t('delete.body')}</p>
+            <p className="dim">{t(confirming.sandboxShared ? 'delete.bodyShared' : 'delete.body')}</p>
             <div className="modal-actions">
               <button className="modal-cancel" onClick={() => setConfirming(null)}>
                 {t('delete.cancel')}
