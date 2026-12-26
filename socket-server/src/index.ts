@@ -54,6 +54,7 @@ import {
   createStore,
   DEFAULT_SIDE_TITLE,
   isApprovalGate,
+  isBrowserGuard,
   isMainSideChat,
   isMemoryFiles,
   isSchedulerEnabled,
@@ -86,6 +87,7 @@ const APPROVAL_GATE = isApprovalGate()
 const MEMORY_FILES_ENABLED = isMemoryFiles()
 const SPACES_ENABLED = isSpacesEnabled()
 const SCHEDULER_ENABLED = isSchedulerEnabled()
+const BROWSER_GUARD = isBrowserGuard()
 const APPROVAL_TIMEOUT_MS = Math.max(
   3_000,
   Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
@@ -974,6 +976,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
+    browserGuard: BROWSER_GUARD,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
   attachLogBridgeHandlers(sessionId, bridge)
@@ -1363,6 +1366,7 @@ function openLegacyBridge(
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
+    browserGuard: BROWSER_GUARD,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
   attachLogBridgeHandlers(sessionId, bridge)
@@ -3013,6 +3017,7 @@ http.listen(PORT, () => {
     memoryFiles: MEMORY_FILES_ENABLED ? 'on' : 'off',
     spaces: SPACES_ENABLED ? 'on' : 'off',
     scheduler: SCHEDULER_ENABLED ? 'on' : 'off',
+    browserGuard: BROWSER_GUARD ? 'on' : 'off',
     autoTitle: AUTO_TITLE ? 'on' : 'off',
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',

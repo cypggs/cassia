@@ -63,6 +63,7 @@ const APPROVAL_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/approval
 const MEMORY_CONTEXT_EXTENSION = fileURLToPath(new URL('../pi-extension/memory-context.ts', import.meta.url))
 const SPACE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/space-tools.ts', import.meta.url))
 const SCHEDULE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/schedule-tools.ts', import.meta.url))
+const BROWSER_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/browser-guard.ts', import.meta.url))
 const SHELL_EXTENSION = fileURLToPath(new URL('../pi-extension/persistent-shell.ts', import.meta.url))
 const PLAN_EXTENSION = fileURLToPath(new URL('../pi-extension/plan.ts', import.meta.url))
 const FILE_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/file-guard.ts', import.meta.url))
@@ -142,6 +143,8 @@ interface AttachOpts {
   /** Stage 4 feature flags */
   spacesEnabled?: boolean
   schedulerEnabled?: boolean
+  /** Stage 5：浏览器登录墙检测上报开关 */
+  browserGuard?: boolean
 }
 
 const agents = new Map<string, Agent>()
@@ -227,6 +230,7 @@ function runtimeConfigKey(opts: AttachOpts): string {
     memoryFiles: opts.memoryFiles !== false,
     spacesEnabled: opts.spacesEnabled !== false,
     schedulerEnabled: opts.schedulerEnabled !== false,
+    browserGuard: opts.browserGuard !== false,
     approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
     sharedSandbox: !!opts.sharedSandbox,
     sessionKind: opts.sessionKind ?? '',
@@ -566,6 +570,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   const approvalEnabled = agent.opts.approvalGate !== false
   const spacesEnabled = agent.opts.spacesEnabled !== false
   const schedulerEnabled = agent.opts.schedulerEnabled !== false
+  const browserGuard = agent.opts.browserGuard !== false
   agent.approvalGuardReady = false
   agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
@@ -592,6 +597,10 @@ function spawnPi(sessionId: string, agent: Agent): void {
   if (schedulerEnabled && existsSync(SCHEDULE_TOOLS_EXTENSION)) {
     extensions.push(SCHEDULE_TOOLS_EXTENSION)
   }
+  // browser-guard 默认加载（无侵入观察器，失败静默）；CASSIA_BROWSER_GUARD=0 关闭
+  if (browserGuard && existsSync(BROWSER_GUARD_EXTENSION)) {
+    extensions.push(BROWSER_GUARD_EXTENSION)
+  }
   if (agent.opts.sharedSandbox && existsSync(FILE_GUARD_EXTENSION)) {
     extensions.push(FILE_GUARD_EXTENSION)
   }
@@ -605,6 +614,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
     CASSIA_MEMORY_FILES: memoryEnabled ? '1' : '0',
     CASSIA_SPACES: spacesEnabled ? '1' : '0',
     CASSIA_SCHEDULER: schedulerEnabled ? '1' : '0',
+    CASSIA_BROWSER_GUARD: browserGuard ? '1' : '0',
     CASSIA_APPROVAL_TIMEOUT_MS: String(agent.opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS),
     ...(agent.opts.sharedSandbox ? { CASSIA_SHARED_SANDBOX: '1' } : {}),
     ...(agent.opts.sessionKind ? { CASSIA_SESSION_KIND: agent.opts.sessionKind } : {}),
@@ -771,6 +781,7 @@ function handleExtensionUiRequest(sessionId: string, agent: Agent, ev: PiEvent):
     try {
       const data = JSON.parse(ev.message) as {
         __cassiaApproval?: string
+        __cassiaBrowser?: string
         approvalId?: string
         specHash?: string
         toolCallId?: string
@@ -778,9 +789,24 @@ function handleExtensionUiRequest(sessionId: string, agent: Agent, ev: PiEvent):
         outcome?: string
         summary?: string
         reason?: string
+        url?: string
+        snippet?: string
       }
       if (data.__cassiaApproval === 'ready') {
         agent.approvalGuardReady = true
+        return
+      }
+      // Stage 5 浏览器登录墙：转成会话内 explanation 事件 —— 用户看到具体卡点与指引
+      if (data.__cassiaBrowser === 'login_wall' && data.url) {
+        broadcast(sessionId, {
+          id: nid(),
+          type: 'explanation',
+          timestamp: Date.now(),
+          content:
+            `🔐 浏览器遇到登录页拦截：${data.url}\n` +
+            '请在右侧「画面」接管浏览器完成登录，然后回来说「继续」。',
+          status: 'end',
+        })
         return
       }
       if (data.__cassiaApproval === 'result' && data.approvalId) {
@@ -1042,6 +1068,7 @@ wss.on('connection', (ws, req) => {
       approvalTimeoutMs?: number
       spacesEnabled?: boolean
       schedulerEnabled?: boolean
+      browserGuard?: boolean
       approvalId?: string
       decision?: 'approve' | 'deny'
       specHash?: string
@@ -1084,6 +1111,7 @@ wss.on('connection', (ws, req) => {
             approvalTimeoutMs: msg.approvalTimeoutMs,
             spacesEnabled: msg.spacesEnabled,
             schedulerEnabled: msg.schedulerEnabled,
+            browserGuard: msg.browserGuard,
           },
           ws,
         )

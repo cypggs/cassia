@@ -39,6 +39,8 @@ export interface BridgeOptions {
   /** Stage 4 feature flags */
   spacesEnabled?: boolean
   schedulerEnabled?: boolean
+  /** Stage 5：浏览器登录墙检测上报开关 */
+  browserGuard?: boolean
 }
 
 export interface BridgeToolRpcRequest {
@@ -124,6 +126,7 @@ export class RuntimeBridge extends EventEmitter {
         approvalTimeoutMs: this.opts.approvalTimeoutMs,
         spacesEnabled: this.opts.spacesEnabled,
         schedulerEnabled: this.opts.schedulerEnabled,
+        browserGuard: this.opts.browserGuard,
       }))
       this.startHeartbeat()
       this.emit('open')

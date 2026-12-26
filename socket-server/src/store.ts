@@ -99,6 +99,19 @@ export function isSchedulerEnabled(env: NodeJS.ProcessEnv = process.env): boolea
   return true
 }
 
+/**
+ * Stage 5 浏览器会话守卫开关（CAS-281）。
+ * 默认开启；设 BROWSER_GUARD=0 / false / off 立即关闭登录墙检测。
+ *
+ * 亲和本身由共享沙箱架构保证（一用户一沙箱，浏览器 profile 落在共享 home）；
+ * 本开关只管「遇到登录页向用户报具体卡点」的检测与上报。
+ */
+export function isBrowserGuard(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.BROWSER_GUARD?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
 /** 哪些事件算实质对话活跃（决定侧栏按最近活跃排序，沙箱休眠广播不扰乱排序） */
 export function isActivityEvent(event: AgentEvent): boolean {
   return (
