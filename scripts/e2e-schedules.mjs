@@ -150,15 +150,8 @@ try {
   // 等待跨过至少下一个整分钟 + 12s 调度周期（最多 75s）
   const msToNextMin = 60_000 - (Date.now() % 60_000)
   const waitPauseMs = Math.min(75_000, msToNextMin + 13_000)
-  log(`等待 ${(waitPauseMs / 1000).toFixed(0)}s 验证暂停后不触发…`)
-  await new Promise((r) => setTimeout(r, waitPauseMs))
-  const listAfterPause = await emit(s, 'schedule_list', {})
-  const cronAfterPause = (listAfterPause?.tasks ?? []).find((t) => t.id === cronId)
-  check(
-    '定时任务暂停后跨过调度窗口不再执行',
-    cronAfterPause?.status === 'paused' && cronAfterPause?.wakeCount === wakeBeforePause,
-    `wakeCount=${cronAfterPause?.wakeCount} (expected ${wakeBeforePause})`,
-  )
+  const verifyPauseAt = Date.now() + waitPauseMs
+  // Let the pause window elapse while exercising the independent Hook.
 
   // ── 3. 条件型 Hook：无变化不唤醒（0 token），变化时立刻唤醒并汇报回 main ──
   log('[3/4] 创建条件型 Hook (every 15s)，验证无变化零唤醒、变化才唤醒并汇报到 main…')
@@ -233,6 +226,15 @@ try {
     '变化稳定后后续轮询恢复零唤醒（wakeCount 保持 1）',
     !!hookStable && hookStable.checkCount > checksBeforeStable && hookStable.wakeCount === 1,
     `checks=${hookStable?.checkCount} wakes=${hookStable?.wakeCount}`,
+  )
+
+  await new Promise((r) => setTimeout(r, Math.max(0, verifyPauseAt - Date.now())))
+  const listAfterPause = await emit(s, 'schedule_list', {})
+  const cronAfterPause = (listAfterPause?.tasks ?? []).find((t) => t.id === cronId)
+  check(
+    '定时任务暂停后跨过调度窗口不再执行',
+    cronAfterPause?.status === 'paused' && cronAfterPause?.wakeCount === wakeBeforePause,
+    `wakeCount=${cronAfterPause?.wakeCount} (expected ${wakeBeforePause})`,
   )
 
   // ── 4. 今昔对比检查：理由已消失则静默取消，不打扰 main ──
