@@ -1,7 +1,7 @@
 import pg from 'pg'
 import { nid } from '@cassia/shared'
 import type { AgentEvent, SessionSummary } from '@cassia/shared'
-import type { Store } from './store.js'
+import { currentSandboxId, storedSandboxId, type Store } from './store.js'
 import type { CreditOrder, LedgerEntry, UsageCharge } from './commercial/store.js'
 
 /**
@@ -89,7 +89,7 @@ export class PgStore implements Store {
     }
     if (event.type === 'sandboxUpdate') {
       updates.push(`sandbox_id = $${++n}`)
-      params.push(event.sandboxId)
+      params.push(storedSandboxId(event.sandboxId))
     }
     // 首条用户消息当标题
     if (event.type === 'chat' && event.sender === 'user') {
@@ -332,7 +332,7 @@ function toSummary(r: SessionRow): SessionSummary {
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
     agentStatus: r.agent_status,
-    sandboxId: r.sandbox_id ?? undefined,
+    sandboxId: currentSandboxId(r.sandbox_id),
     pinnedAt: r.pinned_at == null ? undefined : Number(r.pinned_at),
   }
 }

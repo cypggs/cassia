@@ -53,3 +53,20 @@ export async function createStore(): Promise<Store> {
   console.log('store: SQLite(未配 DATABASE_URL,本地开发模式)')
   return new SqliteStore()
 }
+
+// 仅给 sessions.sandbox_id 标记 AGS 地域，事件仍使用原始 ID。
+// 历史无前缀记录属于原生 E2B。迁移和回滚都不向另一家供应商发送旧 ID。
+function sandboxPrefix(): string {
+  const domain = process.env.E2B_DOMAIN
+  return !process.env.AGENT_RUNTIME_URL && domain?.endsWith('.tencentags.com') ? domain + ':' : ''
+}
+
+export function storedSandboxId(id: string): string {
+  return sandboxPrefix() + id
+}
+
+export function currentSandboxId(stored: string | null): string | undefined {
+  const prefix = sandboxPrefix()
+  if (!stored || !stored.startsWith(prefix) || (!prefix && stored.includes(':'))) return
+  return stored.slice(prefix.length)
+}

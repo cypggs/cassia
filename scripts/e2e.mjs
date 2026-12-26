@@ -40,7 +40,7 @@ s.on('event', ({ event: e }) => {
       console.log(`${el()}s  · ${e.text}`)
       break
     case 'sandboxUpdate':
-      console.log(`${el()}s  □ sandbox=${e.sandboxId} vnc=${e.vncUrl ?? '-'}`)
+      console.log(`${el()}s  □ sandbox=${e.sandboxId} vnc=${e.vncUrl ? 'on' : 'off'}`)
       break
     case 'statusUpdate':
       console.log(`${el()}s  ${e.agentStatus === 'running' ? '▶' : '■'} ${e.brief ?? e.agentStatus}`)

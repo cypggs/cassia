@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { nid } from '@cassia/shared'
 import type { AgentEvent, SessionSummary } from '@cassia/shared'
-import type { Store } from './store.js'
+import { currentSandboxId, storedSandboxId, type Store } from './store.js'
 import type { CreditOrder, LedgerEntry, UsageCharge } from './commercial/store.js'
 
 // node 每次加载 node:sqlite 都会打一条 ExperimentalWarning。
@@ -168,7 +168,7 @@ export class SqliteStore implements Store {
     }
     if (event.type === 'sandboxUpdate') {
       updates.push('sandbox_id = ?')
-      params.push(event.sandboxId)
+      params.push(storedSandboxId(event.sandboxId))
     }
     // 首条用户消息当标题 —— 够用，且不必等 LLM 生成
     if (event.type === 'chat' && event.sender === 'user') {
@@ -399,7 +399,7 @@ function toSummary(r: SessionRow): SessionSummary {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     agentStatus: r.agent_status,
-    sandboxId: r.sandbox_id ?? undefined,
+    sandboxId: currentSandboxId(r.sandbox_id),
     pinnedAt: r.pinned_at ?? undefined,
   }
 }

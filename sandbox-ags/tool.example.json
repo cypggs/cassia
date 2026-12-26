@@ -1,0 +1,26 @@
+{
+  "ToolName": "cassia",
+  "ToolType": "custom",
+  "DefaultTimeout": "30m",
+  "RoleArn": "qcs::cam::uin/ACCOUNT_UIN:roleName/AGS_PULL_ROLE",
+  "NetworkConfiguration": { "NetworkMode": "PUBLIC" },
+  "CustomConfiguration": {
+    "Image": "ccr.ccs.tencentyun.com/YOUR_NAMESPACE/cassia:YOUR_TAG",
+    "ImageRegistryType": "personal",
+    "Command": ["/opt/cassia-desktop/start-ags.sh"],
+    "Ports": [
+      { "Name": "envd", "Port": 49983, "Protocol": "TCP" },
+      { "Name": "runtime", "Port": 8330, "Protocol": "TCP" },
+      { "Name": "vnc", "Port": 5901, "Protocol": "TCP" }
+    ],
+    "Probe": {
+      "HttpGet": { "Path": "/health", "Port": 49983, "Scheme": "HTTP" },
+      "ReadyTimeoutMs": 60000,
+      "ProbeTimeoutMs": 1000,
+      "ProbePeriodMs": 1000,
+      "SuccessThreshold": 1,
+      "FailureThreshold": 60
+    },
+    "Resources": { "CPU": "2", "Memory": "4Gi", "Storage": "10Gi" }
+  }
+}

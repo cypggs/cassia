@@ -13,14 +13,16 @@
 # 日志：/var/log/cassia-bootstrap.log ；模板构建：/home/ubuntu/template-build.log
 set -euo pipefail
 exec > /var/log/cassia-bootstrap.log 2>&1
-set -x
 
 E2B_API_KEY="${E2B_API_KEY:?E2B_API_KEY 未设置}"
 DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY 未设置}"
 PUBLIC_IP="${PUBLIC_IP:?PUBLIC_IP 未设置}"
-# 要用的 E2B 模板（默认 cassia-lite；若刚构建好还没 ready，可先用已有的模板名）
+E2B_DOMAIN="${E2B_DOMAIN:-e2b.app}"
+if [[ "$E2B_DOMAIN" == *.tencentags.com ]]; then
+  : "${E2B_TEMPLATE:?请先创建腾讯云自定义桌面工具并填写 E2B_TEMPLATE}"
+fi
 E2B_TEMPLATE="${E2B_TEMPLATE:-agentbox}"
-export E2B_API_KEY DEEPSEEK_API_KEY E2B_TEMPLATE
+export E2B_API_KEY DEEPSEEK_API_KEY E2B_TEMPLATE E2B_DOMAIN
 
 # ── 0. swap：t3.small 只有 2GB，next build 需要兜底 ──
 if ! swapon --show | grep -q /swapfile; then
@@ -56,13 +58,13 @@ sudo -u ubuntu git pull --ff-only || true
 sudo -u ubuntu pnpm install
 
 # ── 3. .env.production：密钥只落在这个文件（600），永不进 git ──
+install -m 600 /dev/null /home/ubuntu/cassia/.env.production
 cat > /home/ubuntu/cassia/.env.production <<EOF
 # 由 deploy/bootstrap-ec2.sh 生成（$(date -u +%FT%TZ)）
 E2B_API_KEY=${E2B_API_KEY}
 DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
-# pi 0.87 不会从 deepseek/xxx 反推 provider，必须显式 PI_PROVIDER=deepseek
-#（否则去 openrouter 找 key 直接失败）。model 用裸 ID。
-PI_MODEL=deepseek-flash
+E2B_DOMAIN=${E2B_DOMAIN}
+PI_MODEL=deepseek/deepseek-flash
 PI_PROVIDER=deepseek
 E2B_TEMPLATE=${E2B_TEMPLATE}
 SOCKET_PORT=4000
@@ -100,7 +102,7 @@ EOF
 systemctl reload caddy || systemctl restart caddy
 
 # ── 7. 后台构建 E2B 模板（约 10-20 分钟，不阻塞；用现成模板时跳过）──
-if [ "$E2B_TEMPLATE" = "cassia-lite" ]; then
+if [[ "$E2B_DOMAIN" == e2b.app && "$E2B_TEMPLATE" == cassia-lite ]]; then
   sudo -u ubuntu -E bash -c \
     'cd /home/ubuntu/cassia && nohup ./sandbox-lite/build.sh > /home/ubuntu/template-build.log 2>&1 &'
 fi

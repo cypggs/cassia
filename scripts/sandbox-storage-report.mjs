@@ -75,7 +75,8 @@ const healthy = []
 for (const sb of sandboxes) {
   const metaSession = sb.metadata?.sessionId
   // 归属判定：metadata 指着的会话还在，或 DB 有会话记得这个 sandboxId
-  const claimed = (metaSession && sessionIds.has(metaSession)) || knownSandboxIds.has(sb.sandboxId)
+  const claimed = (metaSession && sessionIds.has(metaSession)) || knownSandboxIds.has(sb.sandboxId) ||
+    knownSandboxIds.has(`${process.env.E2B_DOMAIN}:${sb.sandboxId}`)
   const ageDays = (now - new Date(sb.startedAt).getTime()) / 86_400_000
   if (!claimed) orphans.push({ sb, ageDays })
   else if (sb.state === 'paused' && ageDays > MAX_AGE_DAYS) aged.push({ sb, ageDays })

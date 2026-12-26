@@ -17,20 +17,27 @@
  * 那依赖环境注入与 start_cmd 的先后顺序，没有保证。key 由控制面在
  * WebSocket attach 时下发（见 bridge.ts），到 pi spawn 的那一刻才落地。
  *
- * **空闲策略是「暂停」不是「销毁」。** 沙箱创建时带
+ * 腾讯云 AGS 使用相同 SDK，休眠时显式 pause，实例令牌还要用于业务端口。
+ * 原生 E2B 的**空闲策略是「暂停」不是「销毁」。** 沙箱创建时带
  * `lifecycle: { onTimeout: 'pause' }`：timeout 到了 E2B 会对它做全内存快照
  * 然后挂起 —— 不计费，但文件系统、进程、浏览器标签页全保留。
  * 会话再次活跃时 `resume()` 用 `Sandbox.connect()` 恢复，pi 进程原地醒来，
  * 连对话上下文都在。用户看到的是「这台电脑还是昨天那台」。
  */
 
+import type { Sandbox } from 'e2b'
+import { agsHeaders, isAgs } from './ags.js'
+
 export interface RuntimeHandle {
+  /** AGS 管理凭证只用于服务端到沙箱的请求 */
+  headers?: Record<string, string>
+  pause?(): Promise<void>
   sandboxId: string
   /** agent-runtime 的 WebSocket 地址 */
   wsUrl: string
   /** attach 时发给 agent-runtime 的鉴权 token（对应 runtime 的 RUNTIME_AUTH_TOKEN） */
   token?: string
-  /** 浏览器直连沙箱看画面，控制面不中转 */
+  /** 沙箱画面上游。原生 E2B 直连，AGS 由服务端添加鉴权头。 */
   vncUrl?: string
   webRTCUrl?: string
   /**
@@ -153,20 +160,19 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const { Sandbox } = await import('e2b')
 
   const template = process.env.E2B_TEMPLATE ?? 'cassia-lite'
+  const ags = isAgs()
+  if (ags && !process.env.E2B_TEMPLATE) throw new Error('请将 E2B_TEMPLATE 设置为腾讯云自定义桌面工具名')
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
-  const sessionRoot = `${E2B_WORKSPACE}/${opts.sessionId}`
 
-  // 用 let 不用 const —— resume() 走 Sandbox.connect() 会换回一个新实例
-  //
   // create 本身要有时限：E2B 控制面抖动时这个 promise 可能永远不落，
   // 前端就永远停在「正在准备计算环境…」（线上踩过）。超时要杀得掉就杀，
   // 杀不掉也由它去 —— 它有自己的 timeoutMs 兜底回收。
-  let sbx = await withTimeout(
+  const sbx = await withTimeout(
     Sandbox.create(template, {
       timeoutMs,
+      requestTimeoutMs: 115_000,
       // 只放非敏感的运行参数。密钥走 attach，理由见文件头。
-      // PI_PROVIDER 必须显式透进去：pi 0.87 不会从 deepseek/xxx 的 model
-      // 字符串反推 provider（会错去 openrouter 找 key），见 README。
+      // attach 时另行指定完整的 provider/model。
       envs: {
         PI_MODEL: opts.model,
         ...(process.env.PI_PROVIDER ? { PI_PROVIDER: process.env.PI_PROVIDER } : {}),
@@ -176,7 +182,9 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
       // 归属标记：存储对账脚本（scripts/sandbox-storage-report.mjs）靠它
       // 认 sandbox → session 的映射，孤儿/超龄才敢直接 kill
       metadata: { app: 'cassia', sessionId: opts.sessionId },
-      lifecycle: {
+      // AGS 自动暂停需白名单，改由 markDormant 主动暂停。超时仍兜底回收。
+      secure: true,
+      lifecycle: ags ? undefined : {
         // 到点不杀，做全内存快照挂起。keepMemory 默认 true —— 要的就是
         // 进程原地醒来；纯文件系统快照会把 runtime 和 pi 都冷启掉，没意义。
         onTimeout: { action: 'pause' },
@@ -190,8 +198,13 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
     `沙箱创建超过 120 秒未返回（模板 ${template}）`,
   )
 
-  const host = sbx.getHost(RUNTIME_PORT)
-  await waitHealthy(`https://${host}/healthz`, sbx)
+  try {
+    await waitHealthy(sbx)
+  } catch (e) {
+    // 仅清理本次新建失败的实例，接回已有会话时不销毁用户的文件。
+    await sbx.kill().catch(() => {})
+    throw e
+  }
 
   // MCP 服务器配置(设计:docs/12-mcp-design.md)。pi 的用户级 mcp.json,
   // provision 时写入 —— 不进镜像(凭证在控制面 env),不配 MCP_SERVERS
@@ -200,36 +213,51 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const mcpJson = process.env.MCP_SERVERS
   if (mcpJson) {
     try {
-      await sbx.commands.run('mkdir -p /home/user/.pi/agent')
-      await sbx.files.write('/home/user/.pi/agent/mcp.json', mcpJson)
+      await sbx.commands.run('mkdir -p /home/user/.pi/agent', { user: 'user' })
+      await sbx.files.write('/home/user/.pi/agent/mcp.json', mcpJson, { user: 'user' })
     } catch (e) {
       console.warn(`[mcp] mcp.json 写入失败(会话不带 MCP 继续):`, e instanceof Error ? e.message : e)
     }
   }
 
-  const handle: RuntimeHandle = {
+  return sandboxHandle(sbx, opts.sessionId, timeoutMs, SCREEN_TEMPLATES.has(template) || ags)
+}
+
+function sandboxHandle(sbx: Sandbox, sessionId: string, timeoutMs: number, desktop: boolean): RuntimeHandle {
+  const sessionRoot = `${E2B_WORKSPACE}/${sessionId}`
+  const ags = isAgs()
+  let pausing: Promise<void> | undefined
+  return {
     sandboxId: sbx.sandboxId,
-    wsUrl: `wss://${host}/ws`,
-    /** 鉴权 token 传给 agent-runtime，挡直连端口的未授权访问 */
-    token: process.env.RUNTIME_AUTH_TOKEN,
+    // 恢复时 SDK 可能返回新的域名和令牌，不能复用旧地址。
+    get headers() { return agsHeaders(sbx) },
+    get wsUrl() { return `wss://${sbx.getHost(RUNTIME_PORT)}/ws` },
+    get vncUrl() { return desktop ? `wss://${sbx.getHost(VNC_PORT)}/websockify` : undefined },
+    get webRTCUrl() { return desktop && !ags ? `wss://${sbx.getHost(NEKO_PORT)}/api/ws` : undefined },
     touch: makeTouch(() => sbx, timeoutMs),
+    pause: ags ? () => {
+      pausing ??= sbx.pause({ requestTimeoutMs: 90_000 }).then((paused) => {
+        if (!paused) throw new Error('暂停尚未完成')
+      }).finally(() => { pausing = undefined })
+      return pausing
+    } : undefined,
     async resume() {
-      // connect() 遇到 paused 的沙箱会自动恢复快照；timeoutMs 重新计
-      sbx = await Sandbox.connect(sbx.sandboxId, { timeoutMs })
-      await waitHealthy(`https://${sbx.getHost(RUNTIME_PORT)}/healthz`, sbx)
+      await pausing?.catch(() => {})
+      sbx = await connectSandbox(sbx.sandboxId, timeoutMs)
     },
     async kill() {
+      await pausing?.catch(() => {})
       await sbx.kill()
     },
     async writeFile(rel, data) {
       // 闭包取 sbx 不捕获 —— resume 后旧实例已死（makeTouch 同款理由）
-      await sbx.files.write(`${sessionRoot}/${rel}`, toUploadPayload(data))
+      await sbx.files.write(`${sessionRoot}/${rel}`, toUploadPayload(data), { user: 'user' })
     },
     async readFile(rel) {
-      return sbx.files.read(`${sessionRoot}/${rel}`, { format: 'stream' })
+      return sbx.files.read(`${sessionRoot}/${rel}`, { format: 'stream', user: 'user' })
     },
     async listFiles() {
-      const entries = await sbx.files.list(sessionRoot, { depth: 4 })
+      const entries = await sbx.files.list(sessionRoot, { depth: 4, user: 'user' })
       return entries
         .filter((e) => e.type === 'file')
         .map((e) => ({
@@ -240,12 +268,6 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
         .sort((a, b) => b.mtime - a.mtime)
     },
   }
-
-  if (SCREEN_TEMPLATES.has(template)) {
-    handle.vncUrl = `wss://${sbx.getHost(VNC_PORT)}/websockify`
-    handle.webRTCUrl = `wss://${sbx.getHost(NEKO_PORT)}/api/ws`
-  }
-  return handle
 }
 
 /**
@@ -292,15 +314,16 @@ function makeTouch(
  * 「重启前还活着」和「重启前已休眠」两种。接不上（快照过期被回收）抛出，
  * 调用方退回新建。
  *
- * 故意不带 vncUrl/webRTCUrl：地址是按 sandboxId 推导的确定性 URL，
- * 前端回放持久化的 sandboxUpdate 时已经拿到过同一个地址，
- * 这里再发一遍没有新信息，反而要猜模板有没有画面通道。
+ * AGS 需要重建画面通道，原 E2B 模板继续使用历史事件里的直连地址。
  */
 export async function reconnect(sandboxId: string, sessionId: string): Promise<RuntimeHandle> {
-  const { Sandbox } = await import('e2b')
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
-  const sessionRoot = `${E2B_WORKSPACE}/${sessionId}`
+  const sbx = await connectSandbox(sandboxId, timeoutMs)
+  return sandboxHandle(sbx, sessionId, timeoutMs, isAgs())
+}
 
+async function connectSandbox(sandboxId: string, timeoutMs: number): Promise<Sandbox> {
+  const { Sandbox } = await import('e2b')
   // connect 的 404 有两副面孔：沙箱真没了，或者创建/暂停状态在 E2B 控制面
   // 还没传播完（实测：刚建 15s 的沙箱 connect 偶发 404，稍后自愈）。
   // 真没了的代价只是多等 20s 退回新建；传播 lag 不重试就是误杀一台好机器。
@@ -309,7 +332,7 @@ export async function reconnect(sandboxId: string, sessionId: string): Promise<R
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       sbx = await withTimeout(
-        Sandbox.connect(sandboxId, { timeoutMs }),
+        Sandbox.connect(sandboxId, { timeoutMs, requestTimeoutMs: 85_000 }),
         90_000,
         `接回沙箱 ${sandboxId} 超过 90 秒`,
       )
@@ -320,38 +343,8 @@ export async function reconnect(sandboxId: string, sessionId: string): Promise<R
     }
   }
   if (!sbx) throw lastErr
-  // 下面闭包里的 sbx!：循环后已判空，resume 里的重新赋值也是同类型
-  await waitHealthy(`https://${sbx.getHost(RUNTIME_PORT)}/healthz`, sbx)
-
-  return {
-    sandboxId: sbx.sandboxId,
-    wsUrl: `wss://${sbx.getHost(RUNTIME_PORT)}/ws`,
-    touch: makeTouch(() => sbx!, timeoutMs),
-    async resume() {
-      sbx = await Sandbox.connect(sbx!.sandboxId, { timeoutMs })
-      await waitHealthy(`https://${sbx.getHost(RUNTIME_PORT)}/healthz`, sbx)
-    },
-    async kill() {
-      await sbx!.kill()
-    },
-    async writeFile(rel, data) {
-      await sbx!.files.write(`${sessionRoot}/${rel}`, toUploadPayload(data))
-    },
-    async readFile(rel) {
-      return sbx!.files.read(`${sessionRoot}/${rel}`, { format: 'stream' })
-    },
-    async listFiles() {
-      const entries = await sbx!.files.list(sessionRoot, { depth: 4 })
-      return entries
-        .filter((e) => e.type === 'file')
-        .map((e) => ({
-          path: e.path.slice(sessionRoot.length + 1),
-          size: e.size,
-          mtime: e.modifiedTime?.getTime() ?? 0,
-        }))
-        .sort((a, b) => b.mtime - a.mtime)
-    },
-  }
+  await waitHealthy(sbx)
+  return sbx
 }
 
 /** promise 加硬时限。到点 reject，原 promise 由它自己的生命周期兜底。 */
@@ -371,21 +364,18 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * 模板的 --ready-cmd 已经在构建期验证过一次，但每个新沙箱仍要重新拉起
  * start_cmd —— 而且端口转发本身也有几百毫秒的建立时间。宁可在这里多等，
  * 也不要让 bridge 拿着一个还没监听的地址去重连。
- */async function waitHealthy(
-  url: string,
-  sbx: { sandboxId: string; kill(): Promise<unknown> },
-  tries = 45,
-): Promise<void> {
+ */
+async function waitHealthy(sbx: Sandbox, tries = 45): Promise<void> {
+  const url = `https://${sbx.getHost(RUNTIME_PORT)}/healthz`
+  const headers = agsHeaders(sbx)
   for (let i = 0; i < tries; i++) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(4000) })
-      if (r.ok) return
-    } catch {
-      /* 冷启动期间连不上是正常路径，不是异常 */
+    const r = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(4000) })
+      .catch(() => undefined)
+    if (r?.ok) return
+    if (headers && (r?.status === 401 || r?.status === 403)) {
+      throw new Error(`腾讯云沙箱 runtime 鉴权失败 (HTTP ${r.status})`)
     }
     await new Promise((r) => setTimeout(r, 1000))
   }
-  // 起不来的沙箱要销毁，否则会一直挂到 timeoutMs 才回收，白烧额度
-  await sbx.kill().catch(() => {})
-  throw new Error(`agent-runtime 在沙箱 ${sbx.sandboxId} 内 ${tries} 秒未就绪`)
+  throw new Error(`agent-runtime 在沙箱 ${sbx.sandboxId} 内 ${tries} 次检查仍未就绪`)
 }

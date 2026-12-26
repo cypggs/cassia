@@ -84,7 +84,9 @@ curl -sf -o /dev/null http://127.0.0.1:3000/ && echo " web OK"
 # 构建必须也走 systemd-run:本脚本自己被 webhook 以 systemd-run 启动时,
 # nohup & 的后台子进程仍在本 unit 的 cgroup 里,脚本一退出就被 systemd
 # 株连杀掉(实测:构建秒死、trap 没跑、.dockerignore 丢在 /tmp)。
-if [ "${REBUILD_TEMPLATES:-0}" = "1" ]; then
+if [[ "${REBUILD_TEMPLATES:-0}" == 1 && "${E2B_DOMAIN:-}" == *.tencentags.com ]]; then
+  echo "腾讯云桌面镜像需单独发布，见 docs/tencent-ags.md。跳过原生 E2B CLI。"
+elif [ "${REBUILD_TEMPLATES:-0}" = "1" ]; then
   echo "后台重建 E2B 模板（pi 版本已更新）…"
   TS=$(date +%s)
   # E2B_API_KEY 在命令行上，set -x 会把它打进日志 —— 这两段关掉 xtrace
