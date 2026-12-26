@@ -107,6 +107,11 @@ export interface CommercialStore {
   getBalance(userId: string): Promise<number>
   /** 扣一轮用量(usage_records + ledger + wallet 原子落账)。返回扣后余额 */
   chargeUsage(rec: UsageCharge): Promise<number>
+  /**
+   * 只记一轮 LLM 用量不写钱包（开放模式对账用，credits 记 0）。
+   * 与 chargeUsage 同一张 usage_records 表，看板口径一致。
+   */
+  recordLlmUsage(rec: Omit<UsageCharge, 'credits'> & { credits?: number }): Promise<void>
   /** 记录一条用户级沙箱运行时长用量；若 credits > 0 且存在真实 userId，原子扣费并返回扣后余额 */
   recordSandboxUsage(rec: SandboxUsageCharge): Promise<number | null>
   /** 汇总用户级沙箱计量（供成本看板与对账） */

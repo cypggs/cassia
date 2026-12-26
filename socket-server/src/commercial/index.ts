@@ -97,10 +97,10 @@ function json(res: ServerResponse, code: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
-/** 开放模式：商业化拦截与扣费静默关闭，仅保留用户级沙箱运行时长计量对账 */
+/** 开放模式：商业化拦截与扣费静默关闭；沙箱时长与 LLM 用量照记（credits=0），成本看板在开放模式同样可用 */
 class NoopCommercial implements Commercial {
   readonly enabled = false
-  constructor(private store: Pick<CommercialStore, 'recordSandboxUsage'>) {}
+  constructor(private store: Pick<CommercialStore, 'recordSandboxUsage' | 'recordLlmUsage'>) {}
   logStartup(): void {
     console.log('auth: 开放模式（未配 INSFORGE_URL）')
   }
@@ -119,7 +119,23 @@ class NoopCommercial implements Commercial {
   async hasCredits(): Promise<boolean> {
     return true
   }
-  onUsageReport(): void {}
+  onUsageReport(sessionId: string, e: UsageReportEvent, sandboxId?: string): void {
+    // 只记用量不扣费：credits 恒 0，与 chargeUsage 同表同口径
+    void this.store
+      .recordLlmUsage({
+        sessionId,
+        userId: 'default',
+        sandboxId,
+        model: e.model,
+        input: e.input,
+        output: e.output,
+        cacheRead: e.cacheRead,
+        cacheWrite: e.cacheWrite,
+        costUsd: e.costUsd,
+        credits: 0,
+      })
+      .catch((err) => console.warn('[usage] 开放模式记录 LLM 用量失败:', err instanceof Error ? err.message : err))
+  }
   onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number, prevTotalMs?: number): void {
     if (runtimeMs <= 0) return
     const { costUsd } = priceSandboxRuntime(runtimeMs, prevTotalMs)

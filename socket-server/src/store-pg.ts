@@ -777,6 +777,18 @@ export class PgStore implements Store {
     }
   }
 
+  async recordLlmUsage(rec: UsageCharge): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+         model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+         cost_micros, credits_charged, created_at)
+       VALUES ($1, $2, $3, 'llm_turn', $4, 0, $5, $6, $7, $8, $9, $10, 0, $11)`,
+      [nid(), rec.userId, rec.sessionId, rec.sandboxId ?? null, rec.model ?? null,
+       rec.input, rec.output, rec.cacheRead, rec.cacheWrite,
+       Math.round(rec.costUsd * 1e6), Date.now()],
+    )
+  }
+
   async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
     const { rows } = await this.pool.query(
       `SELECT

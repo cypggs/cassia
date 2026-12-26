@@ -1172,6 +1172,21 @@ export class SqliteStore implements Store {
     }
   }
 
+  async recordLlmUsage(rec: UsageCharge): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+           model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+           cost_micros, credits_charged, created_at)
+         VALUES (?, ?, ?, 'llm_turn', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        nid(), rec.userId, rec.sessionId, rec.sandboxId ?? null, rec.model ?? null,
+        rec.input, rec.output, rec.cacheRead, rec.cacheWrite,
+        Math.round(rec.costUsd * 1e6), Date.now(),
+      )
+  }
+
   async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
     const r = this.db
       .prepare(
