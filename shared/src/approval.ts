@@ -728,7 +728,15 @@ export function classifyToolApproval(
           : `path=${hit.normalized} (${Array.isArray(safeInput.edits) ? safeInput.edits.length : 1} edit(s))`
       paramsSummary = sanitizeApprovalText(preview, 260)
     }
-  } else if (toolName !== 'read' && toolName !== 'ls' && toolName !== 'find' && toolName !== 'grep' && toolName !== 'plan') {
+  } else if (
+    toolName !== 'read' &&
+    toolName !== 'ls' &&
+    toolName !== 'find' &&
+    toolName !== 'grep' &&
+    toolName !== 'plan' &&
+    !toolName.startsWith('space_') &&
+    !toolName.startsWith('schedule_')
+  ) {
     // 自定义 / MCP 工具确定性命名边界拦截
     const lower = toolName.toLowerCase()
     if (/^(pay|charge|purchase|buy|order|checkout|spend|billing|transfer|topup|subscribe|provision)[_-]/.test(lower)) {

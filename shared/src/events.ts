@@ -155,11 +155,12 @@ export interface EventBase {
 
 // ── 对话 ────────────────────────────────────────────────────────────
 
-/** 跨会话投递来源（旁聊结论发回主聊 / 后续 Stage 4 主动或定时任务汇报） */
+/** 跨会话投递来源（旁聊结论发回主聊 / Stage 4 定时或主动任务汇报） */
 export interface ChatOrigin {
   kind: 'side_summary' | 'proactive' | 'scheduled'
   sourceSessionId?: string
   sourceTitle?: string
+  sourceTaskId?: string
 }
 
 export interface ChatEvent extends EventBase {
@@ -420,6 +421,10 @@ export interface ServerFeatures {
   approvalGate?: boolean
   /** Stage 3：共享 home 记忆与人格文件（SOUL/USER/MEMORY） */
   memoryFiles?: boolean
+  /** Stage 4：Spaces 交互式 HTML 空间（任务生产者 + 结果邮箱） */
+  spaces?: boolean
+  /** Stage 4：定时任务 + 条件型 Hook + 主动汇报（今昔对比） */
+  scheduler?: boolean
 }
 
 // ── 传输封装 ────────────────────────────────────────────────────────
