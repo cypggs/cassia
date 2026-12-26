@@ -6,16 +6,33 @@ import { nid } from '@cassia/shared'
 import type {
   AgentEvent,
   ChatEvent,
+  ChatOrigin,
   JoinSessionAck,
   JoinSessionPayload,
+  SearchHit,
+  SendToMainResult,
+  ServerFeatures,
+  SessionKind,
   SessionSummary,
   UsageReportEvent,
 } from '@cassia/shared'
 import { AgsScreen, isAgs, preserveAgsSandbox, serveAgsScreens } from './ags.js'
 import { RuntimeBridge } from './bridge.js'
+import {
+  collectUnseenMainHandoffs,
+  generateSideTitle,
+  summarizeSideChatForMain,
+  withMainHandoffContext,
+} from './chat-assist.js'
 import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
-import { createStore, isSharedSandbox, userSandboxKey } from './store.js'
+import {
+  createStore,
+  DEFAULT_SIDE_TITLE,
+  isMainSideChat,
+  isSharedSandbox,
+  userSandboxKey,
+} from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
 import { compactHistory } from './compact.js'
 
@@ -34,6 +51,8 @@ const PORT = Number(process.env.SOCKET_PORT ?? 4000)
 const MODEL = resolveModel()
 const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 const SHARED_SANDBOX = isSharedSandbox()
+const MAIN_SIDE_CHAT = isMainSideChat()
+const AUTO_TITLE = !['0', 'false', 'off', 'no'].includes((process.env.AUTO_TITLE ?? '1').toLowerCase())
 /** 空闲多久回收沙箱。沙箱是按时间计费的，忘了关就是一直在烧。 */
 const IDLE_MS = Number(process.env.SANDBOX_IDLE_MS ?? 15 * 60 * 1000)
 /** 运行中但零事件的硬上限，防 settled 丢失 / pi 僵死空烧钱 */
@@ -155,6 +174,7 @@ const http = createServer((req, res) => {
         ok: true,
         sessions: list.length,
         sharedSandbox: SHARED_SANDBOX,
+        mainSideChat: MAIN_SIDE_CHAT,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
       }))
     })
@@ -413,6 +433,59 @@ function emit(sessionId: string, event: AgentEvent): void {
   io.to(sessionId).emit('event', { sessionId, event })
 }
 
+/** 广播会话元数据变更（自动标题、归档/恢复、主聊收到旁聊摘要等） */
+function emitSessionUpdated(userId: string | undefined, session: SessionSummary): void {
+  if (userId) io.to(`user:${userId}`).emit('session_updated', { session })
+  else io.emit('session_updated', { session })
+}
+
+/**
+ * 主聊天统一投递入口（CAS-278）：
+ *   - Stage 2：旁聊结论「发回主聊天」走这里
+ *   - Stage 4：主动任务与定时任务的汇报默认回 main，也直接复用此入口
+ */
+async function postReportToMain(
+  userId: string | undefined,
+  report: { origin: ChatOrigin; content: string },
+): Promise<{ main: SessionSummary; event: ChatEvent }> {
+  const main = await store.ensureMainSession(userId)
+  const event: ChatEvent = {
+    id: nid(),
+    type: 'chat',
+    timestamp: Date.now(),
+    sender: 'assistant',
+    messageType: 'text',
+    content: report.content,
+    origin: report.origin,
+  }
+  emit(main.id, event)
+  const refreshed = (await store.getSession(main.id)) ?? main
+  emitSessionUpdated(userId, refreshed)
+  return { main: refreshed, event }
+}
+
+/** 旁聊首条消息后异步精炼短标题（小模型或规则截断，失败静默降级、绝不阻塞主流程） */
+async function triggerAsyncSideTitle(
+  sessionId: string,
+  userId: string | undefined,
+  firstUserText: string,
+  initialFallbackTitle: string,
+): Promise<void> {
+  if (!AUTO_TITLE || !MAIN_SIDE_CHAT) return
+  try {
+    const generated = await generateSideTitle(firstUserText)
+    if (!generated || generated === initialFallbackTitle) return
+    const latest = await store.getSession(sessionId)
+    // 若用户已经手动改过名或会话已删，绝不覆盖
+    if (!latest || latest.kind !== 'side' || latest.title !== initialFallbackTitle) return
+    await store.renameSession(sessionId, generated)
+    const updated = await store.getSession(sessionId)
+    if (updated) emitSessionUpdated(userId, updated)
+  } catch (e) {
+    console.warn(`[${sessionId}] 异步标题生成失败（保留回退标题）:`, e instanceof Error ? e.message : e)
+  }
+}
+
 function systemEvent(text: string): AgentEvent {
   return {
     id: nid(),
@@ -430,7 +503,7 @@ interface ActiveRuntime {
 
 // ── 共享沙箱路径（SHARED_SANDBOX=1） ──────────────────────────────────────
 
-function openSharedBridge(sessionId: string, u: UserSandboxLive): RuntimeBridge {
+function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: SessionKind): RuntimeBridge {
   const bridge = new RuntimeBridge(u.handle.wsUrl, sessionId, {
     model: MODEL,
     env: pickApiKeys(),
@@ -438,6 +511,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive): RuntimeBridge 
     headers: u.handle.headers,
     sharedSandbox: true,
     userId: u.userKey,
+    sessionKind,
   })
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
@@ -694,6 +768,8 @@ async function ensureUserSandbox(
 async function ensureSharedRuntime(sessionId: string): Promise<ActiveRuntime> {
   const owner = await store.sessionOwner(sessionId)
   if (owner === undefined) throw new Error('会话不存在')
+  const session = await store.getSession(sessionId)
+  const sessionKind = MAIN_SIDE_CHAT ? session?.kind : undefined
   const userKey = userSandboxKey(owner)
 
   const { userLive, freshlyActive } = await ensureUserSandbox(userKey, owner, sessionId)
@@ -708,7 +784,7 @@ async function ensureSharedRuntime(sessionId: string): Promise<ActiveRuntime> {
       sessionId,
       userKey,
       sandbox: userLive,
-      bridge: openSharedBridge(sessionId, userLive),
+      bridge: openSharedBridge(sessionId, userLive, sessionKind),
       agentRunning: false,
       consoleActive: false,
       lastActive: Date.now(),
@@ -720,7 +796,7 @@ async function ensureSharedRuntime(sessionId: string): Promise<ActiveRuntime> {
       announceSharedRunning(userLive, [sessionId])
     }
   } else if (!sr.bridge) {
-    sr.bridge = openSharedBridge(sessionId, userLive)
+    sr.bridge = openSharedBridge(sessionId, userLive, sessionKind)
     sr.lastActive = Date.now()
     if (!freshlyActive) {
       announceSharedRunning(userLive, [sessionId])
@@ -797,13 +873,14 @@ async function markUserDormant(u: UserSandboxLive): Promise<void> {
 
 // ── 旧模式路径（SHARED_SANDBOX=0 一 session 一沙箱） ──────────────────────
 
-function openLegacyBridge(sessionId: string, handle: RuntimeHandle): RuntimeBridge {
+function openLegacyBridge(sessionId: string, handle: RuntimeHandle, sessionKind?: SessionKind): RuntimeBridge {
   const bridge = new RuntimeBridge(handle.wsUrl, sessionId, {
     model: MODEL,
     env: pickApiKeys(),
     token: RUNTIME_AUTH_TOKEN,
     headers: handle.headers,
     sharedSandbox: false,
+    sessionKind,
   })
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
@@ -854,12 +931,13 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
   const inflight = legacyProvisioning.get(sessionId)
   if (inflight) return inflight
 
+  const sessionKind = MAIN_SIDE_CHAT ? (await store.getSession(sessionId))?.kind : undefined
   const task = (async () => {
     if (existing?.dormant) {
       emit(sessionId, systemEvent('正在唤醒计算环境…'))
       try {
         await existing.handle.resume()
-        existing.bridge = openLegacyBridge(sessionId, existing.handle)
+        existing.bridge = openLegacyBridge(sessionId, existing.handle, sessionKind)
         existing.dormant = false
         existing.lastActive = Date.now()
         existing.createdAt = Date.now()
@@ -879,7 +957,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
       if (remembered) {
         try {
           const handle = await reconnect(remembered, sessionId, MODEL, { sharedSandbox: false })
-          const bridge = openLegacyBridge(sessionId, handle)
+          const bridge = openLegacyBridge(sessionId, handle, sessionKind)
           const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           legacyLive.set(sessionId, l)
           announceLegacyRunning(sessionId, l)
@@ -893,7 +971,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
 
     emit(sessionId, systemEvent('正在准备计算环境…'))
     const handle = await provision({ model: MODEL, sessionId, sharedSandbox: false })
-    const bridge = openLegacyBridge(sessionId, handle)
+    const bridge = openLegacyBridge(sessionId, handle, sessionKind)
     const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
     legacyLive.set(sessionId, l)
     announceLegacyRunning(sessionId, l)
@@ -1127,34 +1205,174 @@ io.on('connection', (socket) => {
     socketRooms.set(socket.id, new Set())
   }
 
-  socket.on('list_sessions', async (_: unknown, ack?: (s: SessionSummary[]) => void) => {
-    ack?.(await store.listSessions(userId))
+  const features: ServerFeatures = {
+    sharedSandbox: SHARED_SANDBOX,
+    mainSideChat: MAIN_SIDE_CHAT,
+  }
+  socket.emit('server_features', features)
+
+  // 首次登录自动创建该用户唯一的 main session（幂等、并发安全）
+  if (MAIN_SIDE_CHAT) {
+    void store.ensureMainSession(userId).catch((e) =>
+      console.warn(`[user:${userKey}] ensureMainSession 失败:`, e instanceof Error ? e.message : e),
+    )
+  }
+
+  socket.on('get_main_session', async (_: unknown, ack?: (s: SessionSummary | null) => void) => {
+    if (!MAIN_SIDE_CHAT) return ack?.(null)
+    try {
+      ack?.(await store.ensureMainSession(userId))
+    } catch (e) {
+      console.error(`[user:${userKey}] get_main_session 失败:`, e)
+      ack?.(null)
+    }
   })
 
-  socket.on('create_session', async (_: unknown, ack?: (s: SessionSummary) => void) => {
-    ack?.(await store.createSession('新任务', userId))
-  })
+  socket.on(
+    'list_sessions',
+    async (
+      p?: { includeArchived?: boolean } | ((s: SessionSummary[]) => void),
+      ack?: (s: SessionSummary[]) => void,
+    ) => {
+      const cb = typeof p === 'function' ? p : ack
+      const opts = typeof p === 'function' ? undefined : p
+      if (MAIN_SIDE_CHAT) await store.ensureMainSession(userId)
+      cb?.(await store.listSessions(userId, { includeArchived: opts?.includeArchived === true }))
+    },
+  )
+
+  socket.on(
+    'create_session',
+    async (
+      p?: { title?: string; kind?: 'side' } | ((s: SessionSummary) => void),
+      ack?: (s: SessionSummary) => void,
+    ) => {
+      const cb = typeof p === 'function' ? p : ack
+      const opts = typeof p === 'function' ? undefined : p
+      const title =
+        typeof opts?.title === 'string' && opts.title.trim()
+          ? opts.title.trim().slice(0, 60)
+          : DEFAULT_SIDE_TITLE
+      // 无论传参如何，新建接口只创建 side 旁聊，确保每用户有且仅有一个 main
+      cb?.(await store.createSession(title, userId, 'side'))
+    },
+  )
 
   socket.on('rename_session', async (p: { sessionId: string; title: string }, ack?: (ok: boolean) => void) => {
     const title = String(p.title ?? '').trim().slice(0, 60)
     if (!title || !(await commercial.owns(userId, p.sessionId))) return ack?.(false)
     await store.renameSession(p.sessionId, title)
+    const updated = await store.getSession(p.sessionId)
+    if (updated) emitSessionUpdated(userId, updated)
     ack?.(true)
   })
 
   socket.on('pin_session', async (p: { sessionId: string; pinned: boolean }, ack?: (ok: boolean) => void) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.(false)
     await store.setPinned(p.sessionId, !!p.pinned)
+    const updated = await store.getSession(p.sessionId)
+    if (updated) emitSessionUpdated(userId, updated)
     ack?.(true)
   })
 
+  socket.on(
+    'archive_session',
+    async (p: { sessionId: string; archived: boolean }, ack?: (ok: boolean) => void) => {
+      if (!(await commercial.owns(userId, p.sessionId))) return ack?.(false)
+      const ok = await store.setArchived(p.sessionId, !!p.archived)
+      if (!ok) return ack?.(false)
+      const updated = await store.getSession(p.sessionId)
+      if (updated) emitSessionUpdated(userId, updated)
+      ack?.(true)
+    },
+  )
+
+  socket.on(
+    'search_messages',
+    async (
+      p: { query?: string; includeArchived?: boolean; limit?: number },
+      ack?: (hits: SearchHit[]) => void,
+    ) => {
+      const query = String(p?.query ?? '').trim()
+      if (!query) return ack?.([])
+      try {
+        const hits = await store.searchMessages({
+          userId,
+          query,
+          includeArchived: p?.includeArchived !== false,
+          limit: typeof p?.limit === 'number' ? p.limit : 30,
+        })
+        ack?.(hits)
+      } catch (e) {
+        console.error(`[search] 搜索失败:`, e)
+        ack?.([])
+      }
+    },
+  )
+
+  /**
+   * 旁聊结论「发回主聊天」：一键提炼摘要消息写入该用户唯一的 main session。
+   * 摘要落盘后，用户下次在主聊天发言时控制面会自动将未读摘要注入 main 的 pi 上下文。
+   */
+  socket.on(
+    'send_to_main',
+    async (
+      p: { sessionId: string; customSummary?: string; triggerMainAgent?: boolean },
+      ack?: (r: SendToMainResult) => void,
+    ) => {
+      if (!MAIN_SIDE_CHAT) return ack?.({ ok: false, error: '主聊/旁聊模式未开启' })
+      if (!p?.sessionId || !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '会话不存在' })
+      }
+      const side = await store.getSession(p.sessionId)
+      if (!side) return ack?.({ ok: false, error: '会话不存在' })
+      if (side.kind === 'main') return ack?.({ ok: false, error: '当前已在主聊天中' })
+
+      try {
+        const events = await store.eventsSince(side.id)
+        const custom = typeof p.customSummary === 'string' ? p.customSummary.trim() : ''
+        const summary = custom
+          ? `**[来自旁聊「${side.title}」的结论摘要]**\n\n${custom}`
+          : await summarizeSideChatForMain(side.title, events)
+
+        const { main, event } = await postReportToMain(userId, {
+          origin: {
+            kind: 'side_summary',
+            sourceSessionId: side.id,
+            sourceTitle: side.title,
+          },
+          content: summary,
+        })
+
+        if (p.triggerMainAgent && (await commercial.hasCredits(userId, main.id))) {
+          void deliverMessage(main.id, '请结合刚从旁聊发回的摘要继续跟进。', true)
+        }
+
+        ack?.({
+          ok: true,
+          mainSessionId: main.id,
+          eventId: event.id,
+          summary,
+        })
+      } catch (e) {
+        console.error(`[send_to_main] ${p.sessionId} 失败:`, e)
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
   /**
    * 删会话：
+   *   - MAIN_SIDE_CHAT=1 时，main session 不可删除（直接拒绝并返回 false）；
    *   - SHARED_SANDBOX=1：仅终止本会话的 pi 进程与 Console PTY，**保留用户的共享沙箱与文件**；
    *   - SHARED_SANDBOX=0：直接 kill 本会话独占的沙箱。
    */
   socket.on('delete_session', async (p: { sessionId: string }, ack?: (ok: boolean) => void) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.(false)
+    const target = await store.getSession(p.sessionId)
+    if (!target) return ack?.(false)
+    if (MAIN_SIDE_CHAT && target.kind === 'main') return ack?.(false)
+
     if (SHARED_SANDBOX) {
       const sr = sessionRuntimes.get(p.sessionId)
       if (sr) {
@@ -1178,7 +1396,8 @@ io.on('connection', (socket) => {
         await l.handle.kill().catch(() => {})
       }
     }
-    await store.deleteSession(p.sessionId)
+    const deleted = await store.deleteSession(p.sessionId)
+    if (!deleted) return ack?.(false)
     io.to(p.sessionId).emit('session_deleted', { sessionId: p.sessionId })
     ack?.(true)
   })
@@ -1392,9 +1611,27 @@ async function deliverMessage(
   text: string,
   echoChat = true,
   attachments?: Attachment[],
+  precomputedHandoffs?: ChatEvent[],
 ): Promise<void> {
-  if (!(await store.getSession(sessionId))) return
+  const session = await store.getSession(sessionId)
+  if (!session) return
+  const owner = (await store.sessionOwner(sessionId)) ?? undefined
   touchSession(sessionId)
+
+  const shouldAutoTitle =
+    echoChat &&
+    MAIN_SIDE_CHAT &&
+    session.kind === 'side' &&
+    session.title === DEFAULT_SIDE_TITLE
+  const initialFallbackTitle = text.slice(0, 40)
+  const wasArchived = session.archived === true
+
+  // 主聊天在发给 pi 前自动带入上次用户发言之后新收到的旁聊摘要/主动汇报
+  const handoffs =
+    precomputedHandoffs ??
+    (echoChat && MAIN_SIDE_CHAT && session.kind === 'main'
+      ? collectUnseenMainHandoffs(await store.eventsSince(sessionId))
+      : [])
 
   if (echoChat) {
     emit(sessionId, {
@@ -1406,13 +1643,21 @@ async function deliverMessage(
       content: text,
       attachments,
     })
+    if (wasArchived) {
+      const refreshed = await store.getSession(sessionId)
+      if (refreshed) emitSessionUpdated(owner, refreshed)
+    }
   }
 
-  const promptText = withAttachmentNote(text, attachments)
+  const promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
 
   try {
     const { bridge } = await ensureRuntime(sessionId)
-    await waitAndSend(() => bridge?.prompt(promptText) ?? false)
+    const sent = await waitAndSend(() => bridge?.prompt(promptText) ?? false)
+    if (sent && shouldAutoTitle) {
+      // 异步生成旁聊短标题，不阻塞当前对话轮次
+      void triggerAsyncSideTitle(sessionId, owner, text, initialFallbackTitle)
+    }
     if (echoChat) {
       const verdict = await Promise.race([
         waitAgentStart(sessionId, 75_000).then(() => 'started' as const),
@@ -1420,7 +1665,7 @@ async function deliverMessage(
       ])
       if (verdict === 'dormant') {
         console.warn(`[${sessionId}] prompt 疑似进死窗，补投一次`)
-        await deliverMessage(sessionId, text, false, attachments)
+        await deliverMessage(sessionId, text, false, attachments, handoffs)
         return
       }
       if (verdict !== 'started') throw new Error('agent 未响应（prompt 已发出但 75s 无动静）')
@@ -1478,7 +1723,9 @@ async function waitAndSend(send: () => boolean, tries = 30): Promise<boolean> {
 }
 
 http.listen(PORT, () => {
-  console.log(`socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}`)
+  console.log(
+    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}`,
+  )
   commercial.logStartup()
   console.log(
     process.env.AGENT_RUNTIME_URL
@@ -1493,6 +1740,8 @@ http.listen(PORT, () => {
     provider: process.env.PI_PROVIDER ?? '(从模型前缀解析)',
     anthropicBaseUrl: ANTHROPIC_BASE_URL_LOG,
     sharedSandbox: SHARED_SANDBOX ? 'on' : 'off',
+    mainSideChat: MAIN_SIDE_CHAT ? 'on' : 'off',
+    autoTitle: AUTO_TITLE ? 'on' : 'off',
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
     idle: fmtHours(IDLE_MS),
