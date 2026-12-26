@@ -51,27 +51,27 @@ test('detectLoginWall 返回截断的 snippet', () => {
 
 void EXT_DIR
 
-const fresh = (): WallState => ({ reloginNotified: false, attemptSeen: false, postAttemptHits: 0 })
+const fresh = (): WallState => ({ reloginNotified: false, postAttemptHits: 0 })
 
 test('两阶段：无凭据 → 直接 blocked(no_credential)，不折腾用户', () => {
-  assert.deepEqual(planLoginWallAction(false, fresh()), { kind: 'blocked', reason: 'no_credential' })
+  assert.deepEqual(planLoginWallAction(false, false, fresh()), { kind: 'blocked', reason: 'no_credential' })
 })
 
 test('两阶段：有凭据首见 → auto_relogin；通知后复检未到 grace → silent', () => {
   const st = fresh()
-  assert.deepEqual(planLoginWallAction(true, st), { kind: 'auto_relogin' })
+  assert.deepEqual(planLoginWallAction(true, false, st), { kind: 'auto_relogin' })
   st.reloginNotified = true
-  assert.deepEqual(planLoginWallAction(true, st), { kind: 'silent' })
+  assert.deepEqual(planLoginWallAction(true, false, st), { kind: 'silent' })
 })
 
 test('两阶段：重登尝试后墙仍在超 grace → blocked(relogin_failed)', () => {
-  const st = { reloginNotified: true, attemptSeen: true, postAttemptHits: 1 }
-  assert.deepEqual(planLoginWallAction(true, st), { kind: 'silent' })
+  const st = { reloginNotified: true, postAttemptHits: 1 }
+  assert.deepEqual(planLoginWallAction(true, true, st), { kind: 'silent' })
   st.postAttemptHits = 2
-  assert.deepEqual(planLoginWallAction(true, st), { kind: 'blocked', reason: 'relogin_failed' })
+  assert.deepEqual(planLoginWallAction(true, true, st), { kind: 'blocked', reason: 'relogin_failed' })
 })
 
 test('两阶段：有凭据但 agent 没尝试重登 → 持续 silent（不冤枉上报）', () => {
-  const st = { reloginNotified: true, attemptSeen: false, postAttemptHits: 0 }
-  assert.deepEqual(planLoginWallAction(true, st), { kind: 'silent' })
+  const st = { reloginNotified: true, postAttemptHits: 5 }
+  assert.deepEqual(planLoginWallAction(true, false, st), { kind: 'silent' })
 })

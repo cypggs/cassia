@@ -40,11 +40,12 @@ const lastReport = new Map<string, number>()
 export interface WallState {
   /** 已通知「自动重登中」 */
   reloginNotified: boolean
-  /** 观察到 agent 尝试过重登（tool_result 里出现 relogin.cjs） */
-  attemptSeen: boolean
   /** 重登尝试后登录墙仍出现的次数 */
   postAttemptHits: number
 }
+
+/** relogin 尝试是浏览器级事件（tool_result 里出现 relogin.cjs），先于具体 URL 的状态存在 —— 用模块级标记 */
+let sawReloginAttempt = false
 
 export type WallAction =
   | { kind: 'auto_relogin' }
@@ -52,17 +53,17 @@ export type WallAction =
   | { kind: 'silent' }
 
 /**
- * 两阶段决策（导出供单测）：
+ * 两阶段决策（导出供单测；reloginAttempted 由调用侧传入浏览器级标记）：
  * - 已保存凭据 + 还没通知 → auto_relogin；
- * - 已保存凭据 + 已通知 + 已见尝试 + 墙仍在超 grace 次 → blocked(relogin_failed)；
+ * - 已保存凭据 + 已通知 + 已见 relogin 尝试 + 墙仍在超 grace 次 → blocked(relogin_failed)；
  * - 无凭据 → blocked(no_credential)（首次即报，不折腾用户）。
  * 重复 blocked 的限频在调用侧用 lastBlockedAt 门控（不放进决策函数，
  * 否则会吞掉「重登失败」的首次上报）。
  */
-export function planLoginWallAction(credSaved: boolean, state: WallState): WallAction {
+export function planLoginWallAction(credSaved: boolean, reloginAttempted: boolean, state: WallState): WallAction {
   if (!credSaved) return { kind: 'blocked', reason: 'no_credential' }
   if (!state.reloginNotified) return { kind: 'auto_relogin' }
-  if (state.attemptSeen && state.postAttemptHits >= POST_ATTEMPT_GRACE) {
+  if (reloginAttempted && state.postAttemptHits >= POST_ATTEMPT_GRACE) {
     return { kind: 'blocked', reason: 'relogin_failed' }
   }
   return { kind: 'silent' }
@@ -79,7 +80,7 @@ const lastBlockedAt = new Map<string, number>()
 function getWallState(url: string): WallState {
   let st = wallStates.get(url)
   if (!st) {
-    st = { reloginNotified: false, attemptSeen: false, postAttemptHits: 0 }
+    st = { reloginNotified: false, postAttemptHits: 0 }
     wallStates.set(url, st)
   }
   return st
@@ -112,11 +113,9 @@ export default function (pi: ExtensionAPI): void {
   pi.on('tool_result', (event: ToolResultEvent, ctx) => {
     try {
       const text = extractText(event.content)
-      // 观察 agent 是否按指引尝试了自动重登（bash 结果里出现 relogin.cjs）
+      // 观察 agent 是否按指引尝试了自动重登（bash 结果里出现 relogin.cjs）——浏览器级事件
       if (text.includes('relogin.cjs')) {
-        for (const [url, st] of wallStates) {
-          if (st.reloginNotified) st.attemptSeen = true
-        }
+        sawReloginAttempt = true
         return
       }
       const hit = detectLoginWall(text)
@@ -124,17 +123,15 @@ export default function (pi: ExtensionAPI): void {
       const now = Date.now()
       const st = getWallState(hit.url)
 
-      if (st.attemptSeen || st.reloginNotified) {
-        // 已通知过重登后又撞见同一堵墙 → 计数，超 grace 判失败
-        if (st.attemptSeen) st.postAttemptHits++
-      }
+      // 已通知过重登后又撞见同一堵墙 → 计数，超 grace 判失败
+      if (st.reloginNotified) st.postAttemptHits++
 
       let host = hit.url
       try {
         host = new URL(hit.url).hostname
       } catch { /* 保留原样 */ }
       const credSaved = existsSync(credPathForHost(host))
-      const action = planLoginWallAction(credSaved, st)
+      const action = planLoginWallAction(credSaved, sawReloginAttempt, st)
       if (action.kind === 'silent') return
       // 重复 blocked 限频（5 分钟窗口）；auto_relogin 天然只发一次（状态翻转）
       if (action.kind === 'blocked') {
