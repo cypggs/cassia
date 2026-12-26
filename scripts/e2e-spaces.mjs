@@ -176,6 +176,9 @@ try {
     finalRun?.status === 'completed' &&
       (finalSpace?.revision ?? 0) > revBeforeAction &&
       finalDataStr.includes(markerItem) &&
+      finalSpace.data?.todos?.some((todo) => todo.text === markerItem) &&
+      Number(finalSpace.data?.quotaUsed) === 20 &&
+      pushedRunUpdates.some(({run}) => run.id === runId && run.status === 'completed') &&
       pushReceived,
     `runStatus=${finalRun?.status} rev=${revBeforeAction}→${finalSpace?.revision} push=${pushReceived}`,
   )

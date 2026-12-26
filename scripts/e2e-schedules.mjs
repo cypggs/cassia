@@ -46,11 +46,12 @@ const emit = (s, ev, payload = {}) =>
   new Promise((resolve) => s.emit(ev, payload, resolve))
 
 async function runShellInSandbox(s, sessionId, cmd) {
-  await emit(s, 'console_start', { sessionId, cols: 120, rows: 30 })
+  const start = await emit(s, 'console_start', { sessionId, cols: 120, rows: 30 })
+  if (!start?.ok) throw new Error('测试终端启动失败')
   await new Promise((r) => setTimeout(r, 800))
   const doneToken = `DONE_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
   let buf = ''
-  const done = new Promise((resolve) => {
+  const done = new Promise((resolve, reject) => {
     const onData = ({ sessionId: sid, data }) => {
       if (sid !== sessionId) return
       buf += data
@@ -62,10 +63,10 @@ async function runShellInSandbox(s, sessionId, cmd) {
     s.on('console_data', onData)
     setTimeout(() => {
       s.off('console_data', onData)
-      resolve(buf)
+      reject(new Error('终端未确认命令已执行'))
     }, 20_000)
   })
-  s.emit('console_input', { sessionId, data: `${cmd}; echo ${doneToken}\n` })
+  s.emit('console_input', { sessionId, data: `${cmd} && echo ${doneToken.slice(0, 5)}''${doneToken.slice(5)}\n` })
   await done
 }
 
@@ -135,8 +136,9 @@ try {
   )
   check(
     '每分钟定时任务准时触发、在共享沙箱执行并汇报到 main',
-    !!cronReported && !!mainReportEv,
-    `runStatus=${cronReported?.status} reportEventId=${cronReported?.reportEventId ?? 'none'}`,
+    !!cronReported && !!mainReportEv && cronReported.startedAt >= cronCreate.task.nextRunAt &&
+      cronReported.startedAt - cronCreate.task.nextRunAt <= 15_000,
+    `lagMs=${cronReported?.startedAt - cronCreate.task.nextRunAt} runStatus=${cronReported?.status} reportEventId=${cronReported?.reportEventId ?? 'none'}`,
   )
 
   // ── 2. 暂停定时任务后不再执行 ──
@@ -165,6 +167,7 @@ try {
     kind: 'hook',
     scheduleExpr: 'every 15s',
     checkScript: `cat ~/${hookFile}`,
+    verifyScript: `test -s ~/${hookFile}`,
     prompt: `监控文件 ~/${hookFile} 的内容发生了变化，请用一句话把最新变化后的精确值汇报给主聊天。`,
   })
   check('创建条件型 Hook 成功', hookCreate?.ok === true && !!hookCreate?.task?.id)
@@ -238,6 +241,7 @@ try {
     title: `今昔对比防打扰-${stamp}`,
     kind: 'cron',
     scheduleExpr: '0 * * * *',
+    status: 'paused',
     verifyScript: `test -f ~/nonexistent-alert-${stamp}.flag`,
     prompt: '请写一句简短的告警汇报（不要输出 NO_REPORT）。',
   })
