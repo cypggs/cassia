@@ -157,6 +157,15 @@ const dict = {
   'cost.recSandbox': { en: 'sandbox', zh: '沙箱' },
   'cost.recLlm': { en: 'llm', zh: '模型' },
   'tab.vault': { en: 'Vault', zh: '保险箱' },
+  'screen.kb': { en: '⌨', zh: '⌨' },
+  'screen.kbTitle': {
+    en: 'On-screen keyboard (takeover mode): type passwords / commands into the sandbox',
+    zh: '虚拟键盘（接管模式）：向沙箱输入密码/命令',
+  },
+  'screen.kbPlaceholder': {
+    en: 'Type here — goes to the sandbox screen',
+    zh: '在这里输入，直接送进沙箱画面',
+  },
   'vault.hint': {
     en: 'Secrets encrypted at rest (AES-256-GCM). Agents only get file injection — never the plaintext.',
     zh: '密钥静态加密存储（AES-256-GCM）。agent 只能注入沙箱文件，永远拿不到明文。',

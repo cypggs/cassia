@@ -139,6 +139,27 @@ function Workspace({
   const [files, setFiles] = useState<PendingFile[]>([])
   const pickerRef = useRef<HTMLInputElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
+
+  /**
+   * 移动端软键盘挤压处理（Stage 5）：visualViewport 收缩时把可视高度写进
+   * --app-height，layout 高度跟随，终端/画面/输入框不被弹出的键盘顶飞。
+   * 桌面浏览器 visualViewport 与窗口同高，写入无害。
+   */
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const root = document.documentElement
+    const onResize = () => {
+      const h = Math.round(vv.height)
+      // 仅在真的收缩/恢复时写，避免无谓的样式失效
+      if (Math.abs((parseInt(root.style.getPropertyValue('--app-height')) || 0) - h) > 1) {
+        root.style.setProperty('--app-height', `${h}px`)
+      }
+    }
+    vv.addEventListener('resize', onResize)
+    onResize()
+    return () => vv.removeEventListener('resize', onResize)
+  }, [])
   const [sendingToMain, setSendingToMain] = useState(false)
   const [summaryToast, setSummaryToast] = useState<{
     text: string

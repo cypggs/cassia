@@ -526,7 +526,24 @@ interface Vnc {
   state: ScreenState
   viewOnly: boolean
   setViewOnly(v: boolean): void
+  /** 虚拟键盘（触屏接管输入，Stage 5）：打开时画面下方出现输入条 */
+  kbOpen: boolean
+  setKbOpen(v: boolean): void
+  sendKeySym(keysym: number): void
+  sendText(text: string): void
 }
+
+/** X11 keysym：特殊键（可打印 ASCII 的 keysym == charCode） */
+const KEYSYM = {
+  enter: 0xff0d,
+  backspace: 0xff08,
+  escape: 0xff1b,
+  tab: 0xff09,
+  up: 0xff52,
+  down: 0xff54,
+  left: 0xff51,
+  right: 0xff53,
+} as const
 
 /**
  * 一条 noVNC 连接的生命周期。内嵌画面和全屏弹框各持有一条
@@ -534,9 +551,15 @@ interface Vnc {
  */
 function useVnc(vncUrl: string | undefined, status: string | undefined, initialViewOnly = true): Vnc {
   const hostRef = useRef<HTMLDivElement>(null)
-  const rfbRef = useRef<{ viewOnly: boolean; disconnect(): void; focus(): void } | null>(null)
+  const rfbRef = useRef<{
+    viewOnly: boolean
+    disconnect(): void
+    focus(): void
+    sendKey(keysym: number, code?: string): void
+  } | null>(null)
   const [state, setState] = useState<ScreenState>('connecting')
   const [viewOnly, setViewOnly] = useState(initialViewOnly)
+  const [kbOpen, setKbOpen] = useState(false)
   /** 重连次数，用来做退避；连上就清零 */
   const retryRef = useRef(0)
 
@@ -593,7 +616,29 @@ function useVnc(vncUrl: string | undefined, status: string | undefined, initialV
     if (!viewOnly) rfbRef.current.focus()
   }, [viewOnly, state])
 
-  return { hostRef, state, viewOnly, setViewOnly }
+  const sendKeySym = useCallback((keysym: number) => {
+    rfbRef.current?.sendKey(keysym)
+  }, [])
+
+  /**
+   * 虚拟键盘文本注入：可打印 ASCII 的 X11 keysym == charCode，逐键按下抬起。
+   * CJK 等非 ASCII 字符 X11 keysym 无直接映射（需输入法合成），跳过 ——
+   * 虚拟键盘的定位是密码/命令/URL 等 ASCII 输入。
+   */
+  const sendText = useCallback(
+    (text: string) => {
+      const rfb = rfbRef.current
+      if (!rfb || viewOnly) return
+      for (const ch of text) {
+        const code = ch.codePointAt(0) ?? 0
+        if (code < 0x80 && code >= 0x20) rfb.sendKey(code)
+        else if (code === 0x0a) rfb.sendKey(KEYSYM.enter)
+      }
+    },
+    [viewOnly],
+  )
+
+  return { hostRef, state, viewOnly, setViewOnly, kbOpen, setKbOpen, sendKeySym, sendText }
 }
 
 function ScreenStatusText({ status, state }: { status?: string; state: ScreenState }) {
@@ -608,6 +653,72 @@ function ScreenStatusText({ status, state }: { status?: string; state: ScreenSta
             ? t('screen.connecting')
             : t('screen.reconnecting')}
     </span>
+  )
+}
+
+/**
+ * 虚拟键盘条（Stage 5 触控）：接管模式下给触屏设备用的输入通道。
+ * 文本经 rfb.sendKey 注入；中文等 CJK 输入经 IME composition 提交后也走 sendText
+ *（非 ASCII 字符会被 sendText 丢弃 —— 虚拟键盘定位是 ASCII 输入）。
+ */
+function VncKeyboardBar({
+  onText,
+  onSpecial,
+}: {
+  onText: (text: string) => void
+  onSpecial: (keysym: number) => void
+}) {
+  const { t } = useI18n()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const composingRef = useRef(false)
+  useEffect(() => {
+    // 打开即聚焦，软键盘立刻弹起
+    inputRef.current?.focus()
+  }, [])
+  const keys: Array<{ sym: number; label: string; title: string }> = [
+    { sym: KEYSYM.escape, label: 'Esc', title: 'Escape' },
+    { sym: KEYSYM.tab, label: 'Tab', title: 'Tab' },
+    { sym: KEYSYM.up, label: '↑', title: 'Up' },
+    { sym: KEYSYM.down, label: '↓', title: 'Down' },
+    { sym: KEYSYM.left, label: '←', title: 'Left' },
+    { sym: KEYSYM.right, label: '→', title: 'Right' },
+    { sym: KEYSYM.backspace, label: '⌫', title: 'Backspace' },
+    { sym: KEYSYM.enter, label: '⏎', title: 'Enter' },
+  ]
+  return (
+    <div className="vnc-kb">
+      <input
+        ref={inputRef}
+        className="vnc-kb-input"
+        placeholder={t('screen.kbPlaceholder')}
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        onCompositionStart={() => {
+          composingRef.current = true
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false
+          if (e.data) onText(e.data)
+          if (inputRef.current) inputRef.current.value = ''
+        }}
+        onInput={(e) => {
+          if (composingRef.current) return
+          const v = e.currentTarget.value
+          if (v) {
+            onText(v)
+            e.currentTarget.value = ''
+          }
+        }}
+      />
+      <div className="vnc-kb-keys">
+        {keys.map((k) => (
+          <button key={k.sym} className="vnc-kb-key" title={k.title} onClick={() => onSpecial(k.sym)}>
+            {k.label}
+          </button>
+        ))}
+      </div>
+    </div>
   )
 }
 
@@ -656,11 +767,22 @@ function ScreenModal({
         >
           {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
         </button>
+        <button
+          className={vnc.kbOpen ? 'takeover on' : 'takeover'}
+          onClick={() => vnc.setKbOpen(!vnc.kbOpen)}
+          disabled={vnc.state !== 'connected' || vnc.viewOnly}
+          title={t('screen.kbTitle')}
+        >
+          {t('screen.kb')}
+        </button>
         <button className="screen-close" onClick={onClose} title={t('screen.close')}>
           ×
         </button>
       </div>
       <div className="screen-host screen-modal-host" ref={vnc.hostRef} />
+      {vnc.kbOpen && !vnc.viewOnly && (
+        <VncKeyboardBar onText={vnc.sendText} onSpecial={vnc.sendKeySym} />
+      )}
     </div>
   )
 }
@@ -704,9 +826,20 @@ function ScreenView({ vncUrl, status }: { vncUrl?: string; status?: string }) {
           >
             {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
           </button>
+          <button
+            className={vnc.kbOpen ? 'takeover on' : 'takeover'}
+            onClick={() => vnc.setKbOpen(!vnc.kbOpen)}
+            disabled={vnc.state !== 'connected' || vnc.viewOnly}
+            title={t('screen.kbTitle')}
+          >
+            {t('screen.kb')}
+          </button>
         </div>
       )}
       <div className={vncUrl ? 'screen-host' : 'screen-host off'} data-persistent-host="vnc" ref={vnc.hostRef} />
+      {vncUrl && vnc.kbOpen && !vnc.viewOnly && (
+        <VncKeyboardBar onText={vnc.sendText} onSpecial={vnc.sendKeySym} />
+      )}
       {expanded && vncUrl && (
         <ScreenModal
           vncUrl={vncUrl}
