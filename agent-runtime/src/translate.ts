@@ -105,20 +105,30 @@ export class Translator {
   private planStepId: string | undefined
   /** 上一份计划快照里 doing 步骤的标题 —— 变了才发 newPlanStep */
   private lastDoingTitle: string | undefined
+  /** 用户主动点击停止（abort）标记，用于区分正常完成与用户叫停 */
+  private abortRequested = false
 
   setPlanStep(id: string | undefined) {
     this.planStepId = id
   }
 
+  markAbortRequested(): void {
+    this.abortRequested = true
+  }
+
   translate(ev: PiEvent): AgentEvent[] {
     switch (ev.type) {
       case 'agent_start':
+        this.abortRequested = false
         return [this.status('running', 'Agent 开始工作')]
 
-      case 'agent_settled':
+      case 'agent_settled': {
         this.assistantMsgId = null
         this.assistantSent = ''
-        return [this.status('stopped', 'Agent 已完成工作')]
+        const wasAborted = this.abortRequested
+        this.abortRequested = false
+        return [this.status('stopped', wasAborted ? '任务已停止' : 'Agent 已完成工作')]
+      }
 
       case 'message_start':
         return this.onMessageStart(ev)

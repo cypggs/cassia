@@ -110,6 +110,8 @@ RUN test -f /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli
  && test -f /opt/cassia/pi-extension/persistent-shell.ts \
  && test -f /opt/cassia/pi-extension/plan.ts \
  && test -f /opt/cassia/pi-extension/file-guard.ts \
+ && test -f /opt/cassia/pi-extension/approval-guard.ts \
+ && test -f /opt/cassia/pi-extension/memory-context.ts \
  && echo 'integrity OK'
 
 # ── Layer 7：编排脚本
