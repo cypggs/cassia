@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { nid } from '@cassia/shared'
+import { nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -8,10 +8,21 @@ import type {
   ApprovalOutcome,
   ApprovalRiskLevel,
   ApprovalStatus,
+  NowThenVerdict,
   SandboxStatus,
+  ScheduledRunStatus,
+  ScheduledRunTrigger,
+  ScheduledTaskKind,
+  ScheduledTaskRecord,
+  ScheduledTaskRunRecord,
+  ScheduledTaskStatus,
   SearchHit,
   SessionKind,
   SessionSummary,
+  SpaceRecord,
+  SpaceRunRecord,
+  SpaceRunStatus,
+  SpaceSummary,
 } from '@cassia/shared'
 import {
   buildSearchSnippet,
@@ -25,11 +36,18 @@ import {
   parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type CreateScheduledTaskInput,
+  type CreateSpaceInput,
   type ListApprovalsOptions,
   type ListSessionsOptions,
   type ResolveApprovalInput,
   type SearchMessagesOptions,
   type Store,
+  type UpdateScheduledTaskInput,
+  type UpdateScheduledTaskRunInput,
+  type UpdateScheduledTaskRuntimeInput,
+  type UpdateSpaceInput,
+  type UpdateSpaceRunInput,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
 } from './store.js'
@@ -917,6 +935,578 @@ export class PgStore implements Store {
       [now],
     )
     return rows.map((r) => toApprovalAudit(r as ApprovalAuditRow))
+  }
+
+  // ── Spaces 交互空间（CAS-280 Stage 4） ──
+
+  async spaceOwner(id: string): Promise<string | null | undefined> {
+    const { rows } = await this.pool.query('SELECT user_id FROM spaces WHERE id = $1', [id])
+    if (!rows.length) return undefined
+    return rows[0].user_id
+  }
+
+  async createSpace(input: CreateSpaceInput): Promise<SpaceRecord> {
+    const now = input.now ?? Date.now()
+    const id = input.id ?? nid()
+    const html = sanitizeSpaceHtml(input.html)
+    const data = sanitizeSpaceData(input.data ?? {})
+    const { rows } = await this.pool.query(
+      `INSERT INTO spaces
+         (id, user_id, title, description, icon, html, data_json, revision, source_session_id, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10)
+       RETURNING *`,
+      [
+        id,
+        input.userId,
+        input.title,
+        input.description ?? null,
+        input.icon ?? null,
+        html,
+        JSON.stringify(data),
+        input.sourceSessionId ?? null,
+        now,
+        now,
+      ],
+    )
+    return toSpacePg(rows[0] as PgSpaceRow)
+  }
+
+  async getSpace(id: string, expectedUserId: string | null): Promise<SpaceRecord | undefined> {
+    const { rows } = expectedUserId !== null
+      ? await this.pool.query('SELECT * FROM spaces WHERE id = $1 AND user_id = $2', [id, expectedUserId])
+      : await this.pool.query('SELECT * FROM spaces WHERE id = $1 AND user_id IS NULL', [id])
+    return rows.length ? toSpacePg(rows[0] as PgSpaceRow) : undefined
+  }
+
+  async listSpaces(userId: string | null): Promise<SpaceSummary[]> {
+    const { rows } = userId !== null
+      ? await this.pool.query('SELECT * FROM spaces WHERE user_id = $1 ORDER BY updated_at DESC', [userId])
+      : await this.pool.query('SELECT * FROM spaces WHERE user_id IS NULL ORDER BY updated_at DESC')
+    const out: SpaceSummary[] = []
+    for (const r of rows as PgSpaceRow[]) {
+      const activeRes = await this.pool.query(
+        "SELECT COUNT(*)::int AS n FROM space_runs WHERE space_id = $1 AND status IN ('queued', 'running')",
+        [r.id],
+      )
+      const lastRes = await this.pool.query(
+        'SELECT * FROM space_runs WHERE space_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [r.id],
+      )
+      out.push({
+        id: r.id,
+        title: r.title,
+        description: r.description ?? undefined,
+        icon: r.icon ?? undefined,
+        revision: Number(r.revision),
+        sourceSessionId: r.source_session_id ?? undefined,
+        createdAt: num(r.created_at),
+        updatedAt: num(r.updated_at),
+        activeRunCount: Number(activeRes.rows[0]?.n ?? 0),
+        lastRun: lastRes.rows.length ? toSpaceRunPg(lastRes.rows[0] as PgSpaceRunRow) : undefined,
+      })
+    }
+    return out
+  }
+
+  async updateSpace(
+    id: string,
+    expectedUserId: string | null,
+    patch: UpdateSpaceInput,
+  ): Promise<SpaceRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    return this.tx(async (q) => {
+      const cur = expectedUserId !== null
+        ? await q('SELECT * FROM spaces WHERE id = $1 AND user_id = $2 FOR UPDATE', [id, expectedUserId])
+        : await q('SELECT * FROM spaces WHERE id = $1 AND user_id IS NULL FOR UPDATE', [id])
+      if (!cur.rows.length) return undefined
+      const row = cur.rows[0] as PgSpaceRow
+      const curData = safeJsonObjPg(row.data_json)
+      const nextData =
+        patch.data === undefined
+          ? curData
+          : patch.mergeData
+            ? sanitizeSpaceData({ ...curData, ...patch.data })
+            : sanitizeSpaceData(patch.data)
+      const nextTitle = patch.title !== undefined ? patch.title : row.title
+      const nextDesc = patch.description !== undefined ? patch.description : row.description
+      const nextIcon = patch.icon !== undefined ? patch.icon : row.icon
+      const nextHtml = patch.html !== undefined ? sanitizeSpaceHtml(patch.html) : row.html
+      const nextRev = Number(row.revision) + 1
+      const upd = await q(
+        `UPDATE spaces
+         SET title = $2, description = $3, icon = $4, html = $5, data_json = $6, revision = $7, updated_at = $8
+         WHERE id = $1 RETURNING *`,
+        [id, nextTitle, nextDesc, nextIcon, nextHtml, JSON.stringify(nextData), nextRev, now],
+      )
+      return toSpacePg(upd.rows[0] as PgSpaceRow)
+    })
+  }
+
+  async deleteSpace(id: string, expectedUserId: string | null): Promise<boolean> {
+    const res = expectedUserId !== null
+      ? await this.pool.query('DELETE FROM spaces WHERE id = $1 AND user_id = $2', [id, expectedUserId])
+      : await this.pool.query('DELETE FROM spaces WHERE id = $1 AND user_id IS NULL', [id])
+    return (res.rowCount ?? 0) > 0
+  }
+
+  async createSpaceRun(run: SpaceRunRecord): Promise<SpaceRunRecord> {
+    const payload = sanitizeSpaceData(run.payload ?? {})
+    const { rows } = await this.pool.query(
+      `INSERT INTO space_runs
+         (id, space_id, user_id, action, payload_json, prompt, status, result_json, summary, error, created_at, started_at, finished_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       RETURNING *`,
+      [
+        run.id,
+        run.spaceId,
+        run.userId ?? null,
+        run.action,
+        JSON.stringify(payload),
+        run.prompt,
+        run.status,
+        run.result ? JSON.stringify(sanitizeSpaceData(run.result)) : null,
+        run.summary ?? null,
+        run.error ?? null,
+        run.createdAt,
+        run.startedAt ?? null,
+        run.finishedAt ?? null,
+      ],
+    )
+    return toSpaceRunPg(rows[0] as PgSpaceRunRow)
+  }
+
+  async updateSpaceRun(runId: string, patch: UpdateSpaceRunInput): Promise<SpaceRunRecord | undefined> {
+    return this.tx(async (q) => {
+      const cur = await q('SELECT * FROM space_runs WHERE id = $1 FOR UPDATE', [runId])
+      if (!cur.rows.length) return undefined
+      const row = cur.rows[0] as PgSpaceRunRow
+      const upd = await q(
+        `UPDATE space_runs
+         SET status = $2, result_json = $3, summary = $4, error = $5, started_at = $6, finished_at = $7
+         WHERE id = $1 RETURNING *`,
+        [
+          runId,
+          patch.status ?? row.status,
+          patch.result !== undefined ? JSON.stringify(sanitizeSpaceData(patch.result)) : row.result_json,
+          patch.summary !== undefined ? patch.summary : row.summary,
+          patch.error !== undefined ? patch.error : row.error,
+          patch.startedAt !== undefined ? patch.startedAt : row.started_at,
+          patch.finishedAt !== undefined ? patch.finishedAt : row.finished_at,
+        ],
+      )
+      return toSpaceRunPg(upd.rows[0] as PgSpaceRunRow)
+    })
+  }
+
+  async getSpaceRun(runId: string): Promise<SpaceRunRecord | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM space_runs WHERE id = $1', [runId])
+    return rows.length ? toSpaceRunPg(rows[0] as PgSpaceRunRow) : undefined
+  }
+
+  async listSpaceRuns(spaceId: string, expectedUserId: string | null, limit = 25): Promise<SpaceRunRecord[]> {
+    const space = await this.getSpace(spaceId, expectedUserId)
+    if (!space) return []
+    const cap = Math.max(1, Math.min(100, limit))
+    const { rows } = await this.pool.query(
+      'SELECT * FROM space_runs WHERE space_id = $1 ORDER BY created_at DESC LIMIT $2',
+      [spaceId, cap],
+    )
+    return rows.map((r) => toSpaceRunPg(r as PgSpaceRunRow))
+  }
+
+  // ── 定时任务 + 条件型 Hook（CAS-280 Stage 4） ──
+
+  async scheduleOwner(id: string): Promise<string | null | undefined> {
+    const { rows } = await this.pool.query('SELECT user_id FROM scheduled_tasks WHERE id = $1', [id])
+    if (!rows.length) return undefined
+    return rows[0].user_id
+  }
+
+  async createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTaskRecord> {
+    const now = input.now ?? Date.now()
+    const id = input.id ?? nid()
+    const status = input.status ?? 'active'
+    const { rows } = await this.pool.query(
+      `INSERT INTO scheduled_tasks (
+         id, user_id, title, kind, schedule_expr, timezone, prompt,
+         check_script, verify_script, status,
+         check_count, wake_count, next_run_at, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,0,$11,$12,$13)
+       RETURNING *`,
+      [
+        id,
+        input.userId,
+        input.title,
+        input.kind,
+        input.scheduleExpr,
+        input.timezone,
+        input.prompt,
+        input.checkScript ?? null,
+        input.verifyScript ?? null,
+        status,
+        input.nextRunAt ?? null,
+        now,
+        now,
+      ],
+    )
+    return toScheduledTaskPg(rows[0] as PgScheduledTaskRow)
+  }
+
+  async getScheduledTask(id: string, expectedUserId: string | null): Promise<ScheduledTaskRecord | undefined> {
+    const { rows } = expectedUserId !== null
+      ? await this.pool.query('SELECT * FROM scheduled_tasks WHERE id = $1 AND user_id = $2', [id, expectedUserId])
+      : await this.pool.query('SELECT * FROM scheduled_tasks WHERE id = $1 AND user_id IS NULL', [id])
+    return rows.length ? toScheduledTaskPg(rows[0] as PgScheduledTaskRow) : undefined
+  }
+
+  async listScheduledTasks(userId: string | null): Promise<ScheduledTaskRecord[]> {
+    const { rows } = userId !== null
+      ? await this.pool.query('SELECT * FROM scheduled_tasks WHERE user_id = $1 ORDER BY updated_at DESC', [userId])
+      : await this.pool.query('SELECT * FROM scheduled_tasks WHERE user_id IS NULL ORDER BY updated_at DESC')
+    return rows.map((r) => toScheduledTaskPg(r as PgScheduledTaskRow))
+  }
+
+  async listDueScheduledTasks(now = Date.now()): Promise<ScheduledTaskRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM scheduled_tasks
+       WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= $1)
+       ORDER BY COALESCE(next_run_at, 0) ASC`,
+      [now],
+    )
+    return rows.map((r) => toScheduledTaskPg(r as PgScheduledTaskRow))
+  }
+
+  async updateScheduledTask(
+    id: string,
+    expectedUserId: string | null,
+    patch: UpdateScheduledTaskInput,
+  ): Promise<ScheduledTaskRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    return this.tx(async (q) => {
+      const cur = expectedUserId !== null
+        ? await q('SELECT * FROM scheduled_tasks WHERE id = $1 AND user_id = $2 FOR UPDATE', [id, expectedUserId])
+        : await q('SELECT * FROM scheduled_tasks WHERE id = $1 AND user_id IS NULL FOR UPDATE', [id])
+      if (!cur.rows.length) return undefined
+      const row = cur.rows[0] as PgScheduledTaskRow
+      const upd = await q(
+        `UPDATE scheduled_tasks
+         SET title = $2, schedule_expr = $3, timezone = $4, prompt = $5,
+             check_script = $6, verify_script = $7, status = $8, next_run_at = $9,
+             last_check_hash = $10, last_check_output = $11, updated_at = $12
+         WHERE id = $1 RETURNING *`,
+        [
+          id,
+          patch.title !== undefined ? patch.title : row.title,
+          patch.scheduleExpr !== undefined ? patch.scheduleExpr : row.schedule_expr,
+          patch.timezone !== undefined ? patch.timezone : row.timezone,
+          patch.prompt !== undefined ? patch.prompt : row.prompt,
+          patch.checkScript !== undefined ? patch.checkScript : row.check_script,
+          patch.verifyScript !== undefined ? patch.verifyScript : row.verify_script,
+          patch.status !== undefined ? patch.status : row.status,
+          patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at,
+          patch.resetBaseline ? null : row.last_check_hash,
+          patch.resetBaseline ? null : row.last_check_output,
+          now,
+        ],
+      )
+      return toScheduledTaskPg(upd.rows[0] as PgScheduledTaskRow)
+    })
+  }
+
+  async updateScheduledTaskRuntimeState(
+    id: string,
+    patch: UpdateScheduledTaskRuntimeInput,
+  ): Promise<ScheduledTaskRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    return this.tx(async (q) => {
+      const cur = await q('SELECT * FROM scheduled_tasks WHERE id = $1 FOR UPDATE', [id])
+      if (!cur.rows.length) return undefined
+      const row = cur.rows[0] as PgScheduledTaskRow
+      const upd = await q(
+        `UPDATE scheduled_tasks
+         SET last_check_hash = $2, last_check_output = $3, last_check_at = $4,
+             check_count = $5, wake_count = $6, last_run_at = $7, next_run_at = $8,
+             last_run_status = $9, last_run_summary = $10, updated_at = $11
+         WHERE id = $1 RETURNING *`,
+        [
+          id,
+          patch.lastCheckHash !== undefined ? patch.lastCheckHash : row.last_check_hash,
+          patch.lastCheckOutput !== undefined ? patch.lastCheckOutput : row.last_check_output,
+          patch.lastCheckAt !== undefined ? patch.lastCheckAt : row.last_check_at,
+          Number(row.check_count) + (patch.checkCountDelta ?? 0),
+          Number(row.wake_count) + (patch.wakeCountDelta ?? 0),
+          patch.lastRunAt !== undefined ? patch.lastRunAt : row.last_run_at,
+          patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at,
+          patch.lastRunStatus !== undefined ? patch.lastRunStatus : row.last_run_status,
+          patch.lastRunSummary !== undefined ? patch.lastRunSummary : row.last_run_summary,
+          now,
+        ],
+      )
+      return toScheduledTaskPg(upd.rows[0] as PgScheduledTaskRow)
+    })
+  }
+
+  async deleteScheduledTask(id: string, expectedUserId: string | null): Promise<boolean> {
+    const res = expectedUserId !== null
+      ? await this.pool.query('DELETE FROM scheduled_tasks WHERE id = $1 AND user_id = $2', [id, expectedUserId])
+      : await this.pool.query('DELETE FROM scheduled_tasks WHERE id = $1 AND user_id IS NULL', [id])
+    return (res.rowCount ?? 0) > 0
+  }
+
+  async createScheduledTaskRun(run: ScheduledTaskRunRecord): Promise<ScheduledTaskRunRecord> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO scheduled_task_runs (
+         id, task_id, user_id, trigger_type, status, agent_awakened,
+         check_output_before, check_output_after, now_then_verdict, now_then_reason,
+         report_event_id, summary, error, started_at, finished_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       RETURNING *`,
+      [
+        run.id,
+        run.taskId,
+        run.userId ?? null,
+        run.triggerType,
+        run.status,
+        run.agentAwakened,
+        run.checkOutputBefore ?? null,
+        run.checkOutputAfter ?? null,
+        run.nowThenVerdict ?? null,
+        run.nowThenReason ?? null,
+        run.reportEventId ?? null,
+        run.summary ?? null,
+        run.error ?? null,
+        run.startedAt,
+        run.finishedAt ?? null,
+      ],
+    )
+    return toScheduledTaskRunPg(rows[0] as PgScheduledTaskRunRow)
+  }
+
+  async updateScheduledTaskRun(
+    runId: string,
+    patch: UpdateScheduledTaskRunInput,
+  ): Promise<ScheduledTaskRunRecord | undefined> {
+    return this.tx(async (q) => {
+      const cur = await q('SELECT * FROM scheduled_task_runs WHERE id = $1 FOR UPDATE', [runId])
+      if (!cur.rows.length) return undefined
+      const row = cur.rows[0] as PgScheduledTaskRunRow
+      const upd = await q(
+        `UPDATE scheduled_task_runs
+         SET status = $2, agent_awakened = $3, check_output_before = $4, check_output_after = $5,
+             now_then_verdict = $6, now_then_reason = $7, report_event_id = $8, summary = $9, error = $10, finished_at = $11
+         WHERE id = $1 RETURNING *`,
+        [
+          runId,
+          patch.status ?? row.status,
+          patch.agentAwakened !== undefined ? patch.agentAwakened : row.agent_awakened,
+          patch.checkOutputBefore !== undefined ? patch.checkOutputBefore : row.check_output_before,
+          patch.checkOutputAfter !== undefined ? patch.checkOutputAfter : row.check_output_after,
+          patch.nowThenVerdict !== undefined ? patch.nowThenVerdict : row.now_then_verdict,
+          patch.nowThenReason !== undefined ? patch.nowThenReason : row.now_then_reason,
+          patch.reportEventId !== undefined ? patch.reportEventId : row.report_event_id,
+          patch.summary !== undefined ? patch.summary : row.summary,
+          patch.error !== undefined ? patch.error : row.error,
+          patch.finishedAt !== undefined ? patch.finishedAt : row.finished_at,
+        ],
+      )
+      return toScheduledTaskRunPg(upd.rows[0] as PgScheduledTaskRunRow)
+    })
+  }
+
+  async listScheduledTaskRuns(
+    taskId: string,
+    expectedUserId: string | null,
+    limit = 20,
+  ): Promise<ScheduledTaskRunRecord[]> {
+    const task = await this.getScheduledTask(taskId, expectedUserId)
+    if (!task) return []
+    const cap = Math.max(1, Math.min(100, limit))
+    const { rows } = await this.pool.query(
+      'SELECT * FROM scheduled_task_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT $2',
+      [taskId, cap],
+    )
+    return rows.map((r) => toScheduledTaskRunPg(r as PgScheduledTaskRunRow))
+  }
+
+  async listRecentScheduledRunsByUser(
+    userId: string | null,
+    limit = 40,
+  ): Promise<ScheduledTaskRunRecord[]> {
+    const cap = Math.max(1, Math.min(100, limit))
+    const { rows } = userId !== null
+      ? await this.pool.query(
+          'SELECT * FROM scheduled_task_runs WHERE user_id = $1 ORDER BY started_at DESC LIMIT $2',
+          [userId, cap],
+        )
+      : await this.pool.query(
+          'SELECT * FROM scheduled_task_runs WHERE user_id IS NULL ORDER BY started_at DESC LIMIT $1',
+          [cap],
+        )
+    return rows.map((r) => toScheduledTaskRunPg(r as PgScheduledTaskRunRow))
+  }
+}
+
+function safeJsonObjPg(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+interface PgSpaceRow {
+  id: string
+  user_id: string | null
+  title: string
+  description: string | null
+  icon: string | null
+  html: string
+  data_json: string
+  revision: string | number
+  source_session_id: string | null
+  created_at: string | number
+  updated_at: string | number
+}
+
+interface PgSpaceRunRow {
+  id: string
+  space_id: string
+  user_id: string | null
+  action: string
+  payload_json: string
+  prompt: string
+  status: SpaceRunStatus
+  result_json: string | null
+  summary: string | null
+  error: string | null
+  created_at: string | number
+  started_at: string | number | null
+  finished_at: string | number | null
+}
+
+interface PgScheduledTaskRow {
+  id: string
+  user_id: string | null
+  title: string
+  kind: ScheduledTaskKind
+  schedule_expr: string
+  timezone: string
+  prompt: string
+  check_script: string | null
+  verify_script: string | null
+  status: ScheduledTaskStatus
+  last_check_hash: string | null
+  last_check_output: string | null
+  last_check_at: string | number | null
+  check_count: string | number
+  wake_count: string | number
+  last_run_at: string | number | null
+  next_run_at: string | number | null
+  last_run_status: ScheduledRunStatus | null
+  last_run_summary: string | null
+  created_at: string | number
+  updated_at: string | number
+}
+
+interface PgScheduledTaskRunRow {
+  id: string
+  task_id: string
+  user_id: string | null
+  trigger_type: ScheduledRunTrigger
+  status: ScheduledRunStatus
+  agent_awakened: boolean
+  check_output_before: string | null
+  check_output_after: string | null
+  now_then_verdict: NowThenVerdict | null
+  now_then_reason: string | null
+  report_event_id: string | null
+  summary: string | null
+  error: string | null
+  started_at: string | number
+  finished_at: string | number | null
+}
+
+function toSpacePg(r: PgSpaceRow): SpaceRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    title: r.title,
+    description: r.description ?? undefined,
+    icon: r.icon ?? undefined,
+    html: r.html,
+    data: safeJsonObjPg(r.data_json),
+    revision: Number(r.revision),
+    sourceSessionId: r.source_session_id ?? undefined,
+    createdAt: num(r.created_at),
+    updatedAt: num(r.updated_at),
+  }
+}
+
+function toSpaceRunPg(r: PgSpaceRunRow): SpaceRunRecord {
+  return {
+    id: r.id,
+    spaceId: r.space_id,
+    userId: r.user_id ?? undefined,
+    action: r.action,
+    payload: safeJsonObjPg(r.payload_json),
+    prompt: r.prompt,
+    status: r.status,
+    result: r.result_json ? safeJsonObjPg(r.result_json) : undefined,
+    summary: r.summary ?? undefined,
+    error: r.error ?? undefined,
+    createdAt: num(r.created_at),
+    startedAt: r.started_at == null ? undefined : num(r.started_at),
+    finishedAt: r.finished_at == null ? undefined : num(r.finished_at),
+  }
+}
+
+function toScheduledTaskPg(r: PgScheduledTaskRow): ScheduledTaskRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    title: r.title,
+    kind: r.kind,
+    scheduleExpr: r.schedule_expr,
+    timezone: r.timezone,
+    prompt: r.prompt,
+    checkScript: r.check_script ?? undefined,
+    verifyScript: r.verify_script ?? undefined,
+    status: r.status,
+    lastCheckHash: r.last_check_hash ?? undefined,
+    lastCheckOutput: r.last_check_output ?? undefined,
+    lastCheckAt: r.last_check_at == null ? undefined : num(r.last_check_at),
+    checkCount: Number(r.check_count),
+    wakeCount: Number(r.wake_count),
+    lastRunAt: r.last_run_at == null ? undefined : num(r.last_run_at),
+    nextRunAt: r.next_run_at == null ? undefined : num(r.next_run_at),
+    lastRunStatus: r.last_run_status ?? undefined,
+    lastRunSummary: r.last_run_summary ?? undefined,
+    createdAt: num(r.created_at),
+    updatedAt: num(r.updated_at),
+  }
+}
+
+function toScheduledTaskRunPg(r: PgScheduledTaskRunRow): ScheduledTaskRunRecord {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    userId: r.user_id ?? undefined,
+    triggerType: r.trigger_type,
+    status: r.status,
+    agentAwakened: Boolean(r.agent_awakened),
+    checkOutputBefore: r.check_output_before ?? undefined,
+    checkOutputAfter: r.check_output_after ?? undefined,
+    nowThenVerdict: r.now_then_verdict ?? undefined,
+    nowThenReason: r.now_then_reason ?? undefined,
+    reportEventId: r.report_event_id ?? undefined,
+    summary: r.summary ?? undefined,
+    error: r.error ?? undefined,
+    startedAt: num(r.started_at),
+    finishedAt: r.finished_at == null ? undefined : num(r.finished_at),
   }
 }
 

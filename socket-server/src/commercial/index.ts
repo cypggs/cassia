@@ -59,6 +59,14 @@ export interface Commercial {
     res: ServerResponse,
     sessionId: string,
   ): Promise<AuthUser | null | undefined>
+  /**
+   * 仅校验用户身份（用于 /spaces/* 与 /schedules/* 等用户级 HTTP 端点）：
+   * 返回 undefined 表示已写 401；null = 开放模式放行；AuthUser = 已鉴权用户。
+   */
+  guardUserHttp(
+    req: Parameters<typeof verifyRequest>[0],
+    res: ServerResponse,
+  ): Promise<AuthUser | null | undefined>
   /** 发消息前的积分闸。开放模式恒 true */
   hasCredits(userId: string | undefined, sessionId: string): Promise<boolean>
   /**
@@ -103,6 +111,9 @@ class NoopCommercial implements Commercial {
     return true
   }
   async guardHttp(): Promise<null> {
+    return null
+  }
+  async guardUserHttp(): Promise<null> {
     return null
   }
   async hasCredits(): Promise<boolean> {
@@ -166,6 +177,15 @@ class EnabledCommercial implements Commercial {
     if (!user) return json(res, 401, { error: '未登录' }), undefined
     if ((await this.deps.store.sessionOwner(sessionId)) !== user.uid)
       return json(res, 404, { error: '会话不存在' }), undefined
+    return user
+  }
+
+  async guardUserHttp(
+    req: Parameters<typeof verifyRequest>[0],
+    res: ServerResponse,
+  ): Promise<AuthUser | null | undefined> {
+    const user = await verifyRequest(req)
+    if (!user) return json(res, 401, { error: '未登录' }), undefined
     return user
   }
 

@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { nid } from '@cassia/shared'
+import { nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -9,10 +9,21 @@ import type {
   ApprovalOutcome,
   ApprovalRiskLevel,
   ApprovalStatus,
+  NowThenVerdict,
   SandboxStatus,
+  ScheduledRunStatus,
+  ScheduledRunTrigger,
+  ScheduledTaskKind,
+  ScheduledTaskRecord,
+  ScheduledTaskRunRecord,
+  ScheduledTaskStatus,
   SearchHit,
   SessionKind,
   SessionSummary,
+  SpaceRecord,
+  SpaceRunRecord,
+  SpaceRunStatus,
+  SpaceSummary,
 } from '@cassia/shared'
 import {
   buildSearchSnippet,
@@ -26,11 +37,18 @@ import {
   parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type CreateScheduledTaskInput,
+  type CreateSpaceInput,
   type ListApprovalsOptions,
   type ListSessionsOptions,
   type ResolveApprovalInput,
   type SearchMessagesOptions,
   type Store,
+  type UpdateScheduledTaskInput,
+  type UpdateScheduledTaskRunInput,
+  type UpdateScheduledTaskRuntimeInput,
+  type UpdateSpaceInput,
+  type UpdateSpaceRunInput,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
 } from './store.js'
@@ -186,6 +204,88 @@ export class SqliteStore implements Store {
         ON approval_audits(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_approval_audits_pending
         ON approval_audits(status, expires_at);
+      CREATE TABLE IF NOT EXISTS spaces (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT,
+        icon TEXT,
+        html TEXT NOT NULL,
+        data_json TEXT NOT NULL DEFAULT '{}',
+        revision INTEGER NOT NULL DEFAULT 1,
+        source_session_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_spaces_user
+        ON spaces(user_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS space_runs (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        user_id TEXT,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result_json TEXT,
+        summary TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_space_runs_space
+        ON space_runs(space_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_space_runs_user
+        ON space_runs(user_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS scheduled_tasks (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('cron', 'hook')),
+        schedule_expr TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        prompt TEXT NOT NULL,
+        check_script TEXT,
+        verify_script TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused')),
+        last_check_hash TEXT,
+        last_check_output TEXT,
+        last_check_at INTEGER,
+        check_count INTEGER NOT NULL DEFAULT 0,
+        wake_count INTEGER NOT NULL DEFAULT 0,
+        last_run_at INTEGER,
+        next_run_at INTEGER,
+        last_run_status TEXT,
+        last_run_summary TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_user
+        ON scheduled_tasks(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
+        ON scheduled_tasks(status, next_run_at);
+      CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+        user_id TEXT,
+        trigger_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        agent_awakened INTEGER NOT NULL DEFAULT 0,
+        check_output_before TEXT,
+        check_output_after TEXT,
+        now_then_verdict TEXT,
+        now_then_reason TEXT,
+        report_event_id TEXT,
+        summary TEXT,
+        error TEXT,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task
+        ON scheduled_task_runs(task_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_user
+        ON scheduled_task_runs(user_id, started_at DESC);
     `)
     this.migrateSchema()
     this.migrateLegacySandboxesSync()
@@ -1261,6 +1361,660 @@ export class SqliteStore implements Store {
       this.db.exec('ROLLBACK')
       throw e
     }
+  }
+
+  // ── Spaces 交互空间（CAS-280 Stage 4） ──
+
+  async spaceOwner(id: string): Promise<string | null | undefined> {
+    const row = this.db.prepare('SELECT user_id FROM spaces WHERE id = ?').get(id) as unknown as
+      | { user_id: string | null }
+      | undefined
+    return row ? row.user_id : undefined
+  }
+
+  async createSpace(input: CreateSpaceInput): Promise<SpaceRecord> {
+    const now = input.now ?? Date.now()
+    const id = input.id ?? nid()
+    const html = sanitizeSpaceHtml(input.html)
+    const data = sanitizeSpaceData(input.data ?? {})
+    this.db
+      .prepare(
+        `INSERT INTO spaces
+           (id, user_id, title, description, icon, html, data_json, revision, source_session_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.userId,
+        input.title,
+        input.description ?? null,
+        input.icon ?? null,
+        html,
+        JSON.stringify(data),
+        input.sourceSessionId ?? null,
+        now,
+        now,
+      )
+    return {
+      id,
+      userId: input.userId ?? undefined,
+      title: input.title,
+      description: input.description,
+      icon: input.icon,
+      html,
+      data,
+      revision: 1,
+      sourceSessionId: input.sourceSessionId,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  async getSpace(id: string, expectedUserId: string | null): Promise<SpaceRecord | undefined> {
+    const row = (
+      expectedUserId !== null
+        ? this.db.prepare('SELECT * FROM spaces WHERE id = ? AND user_id = ?').get(id, expectedUserId)
+        : this.db.prepare('SELECT * FROM spaces WHERE id = ? AND user_id IS NULL').get(id)
+    ) as unknown as SpaceRow | undefined
+    return row ? toSpace(row) : undefined
+  }
+
+  async listSpaces(userId: string | null): Promise<SpaceSummary[]> {
+    const rows = (
+      userId !== null
+        ? this.db.prepare('SELECT * FROM spaces WHERE user_id = ? ORDER BY updated_at DESC').all(userId)
+        : this.db.prepare('SELECT * FROM spaces WHERE user_id IS NULL ORDER BY updated_at DESC').all()
+    ) as unknown as SpaceRow[]
+    return rows.map((row) => {
+      const active = this.db
+        .prepare("SELECT COUNT(*) AS n FROM space_runs WHERE space_id = ? AND status IN ('queued', 'running')")
+        .get(row.id) as unknown as { n: number }
+      const last = this.db
+        .prepare('SELECT * FROM space_runs WHERE space_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(row.id) as unknown as SpaceRunRow | undefined
+      return {
+        id: row.id,
+        title: row.title,
+        description: row.description ?? undefined,
+        icon: row.icon ?? undefined,
+        revision: row.revision,
+        sourceSessionId: row.source_session_id ?? undefined,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        activeRunCount: Number(active?.n ?? 0),
+        lastRun: last ? toSpaceRun(last) : undefined,
+      }
+    })
+  }
+
+  async updateSpace(
+    id: string,
+    expectedUserId: string | null,
+    patch: UpdateSpaceInput,
+  ): Promise<SpaceRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = (
+        expectedUserId !== null
+          ? this.db.prepare('SELECT * FROM spaces WHERE id = ? AND user_id = ?').get(id, expectedUserId)
+          : this.db.prepare('SELECT * FROM spaces WHERE id = ? AND user_id IS NULL').get(id)
+      ) as unknown as SpaceRow | undefined
+      if (!row) {
+        this.db.exec('COMMIT')
+        return undefined
+      }
+      const curData = safeJsonObj(row.data_json)
+      const nextData =
+        patch.data === undefined
+          ? curData
+          : patch.mergeData
+            ? sanitizeSpaceData({ ...curData, ...patch.data })
+            : sanitizeSpaceData(patch.data)
+      const nextTitle = patch.title !== undefined ? patch.title : row.title
+      const nextDesc = patch.description !== undefined ? patch.description : row.description
+      const nextIcon = patch.icon !== undefined ? patch.icon : row.icon
+      const nextHtml = patch.html !== undefined ? sanitizeSpaceHtml(patch.html) : row.html
+      const nextRev = row.revision + 1
+      this.db
+        .prepare(
+          `UPDATE spaces
+           SET title = ?, description = ?, icon = ?, html = ?, data_json = ?, revision = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextTitle, nextDesc, nextIcon, nextHtml, JSON.stringify(nextData), nextRev, now, id)
+      const updated = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(id) as unknown as SpaceRow
+      this.db.exec('COMMIT')
+      return toSpace(updated)
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async deleteSpace(id: string, expectedUserId: string | null): Promise<boolean> {
+    const owned = await this.getSpace(id, expectedUserId)
+    if (!owned) return false
+    this.db.prepare('DELETE FROM space_runs WHERE space_id = ?').run(id)
+    const res = this.db.prepare('DELETE FROM spaces WHERE id = ?').run(id)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  async createSpaceRun(run: SpaceRunRecord): Promise<SpaceRunRecord> {
+    const payload = sanitizeSpaceData(run.payload ?? {})
+    this.db
+      .prepare(
+        `INSERT INTO space_runs
+           (id, space_id, user_id, action, payload_json, prompt, status, result_json, summary, error, created_at, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.id,
+        run.spaceId,
+        run.userId ?? null,
+        run.action,
+        JSON.stringify(payload),
+        run.prompt,
+        run.status,
+        run.result ? JSON.stringify(sanitizeSpaceData(run.result)) : null,
+        run.summary ?? null,
+        run.error ?? null,
+        run.createdAt,
+        run.startedAt ?? null,
+        run.finishedAt ?? null,
+      )
+    return { ...run, payload }
+  }
+
+  async updateSpaceRun(runId: string, patch: UpdateSpaceRunInput): Promise<SpaceRunRecord | undefined> {
+    const row = this.db.prepare('SELECT * FROM space_runs WHERE id = ?').get(runId) as unknown as
+      | SpaceRunRow
+      | undefined
+    if (!row) return undefined
+    const status = patch.status ?? row.status
+    const resultJson =
+      patch.result !== undefined ? JSON.stringify(sanitizeSpaceData(patch.result)) : row.result_json
+    const summary = patch.summary !== undefined ? patch.summary : row.summary
+    const error = patch.error !== undefined ? patch.error : row.error
+    const startedAt = patch.startedAt !== undefined ? patch.startedAt : row.started_at
+    const finishedAt = patch.finishedAt !== undefined ? patch.finishedAt : row.finished_at
+    this.db
+      .prepare(
+        `UPDATE space_runs
+         SET status = ?, result_json = ?, summary = ?, error = ?, started_at = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, resultJson, summary, error, startedAt, finishedAt, runId)
+    const updated = this.db.prepare('SELECT * FROM space_runs WHERE id = ?').get(runId) as unknown as SpaceRunRow
+    return toSpaceRun(updated)
+  }
+
+  async getSpaceRun(runId: string): Promise<SpaceRunRecord | undefined> {
+    const row = this.db.prepare('SELECT * FROM space_runs WHERE id = ?').get(runId) as unknown as
+      | SpaceRunRow
+      | undefined
+    return row ? toSpaceRun(row) : undefined
+  }
+
+  async listSpaceRuns(spaceId: string, expectedUserId: string | null, limit = 25): Promise<SpaceRunRecord[]> {
+    const space = await this.getSpace(spaceId, expectedUserId)
+    if (!space) return []
+    const cap = Math.max(1, Math.min(100, limit))
+    const rows = this.db
+      .prepare('SELECT * FROM space_runs WHERE space_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(spaceId, cap) as unknown as SpaceRunRow[]
+    return rows.map(toSpaceRun)
+  }
+
+  // ── 定时任务 + 条件型 Hook（CAS-280 Stage 4） ──
+
+  async scheduleOwner(id: string): Promise<string | null | undefined> {
+    const row = this.db.prepare('SELECT user_id FROM scheduled_tasks WHERE id = ?').get(id) as unknown as
+      | { user_id: string | null }
+      | undefined
+    return row ? row.user_id : undefined
+  }
+
+  async createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTaskRecord> {
+    const now = input.now ?? Date.now()
+    const id = input.id ?? nid()
+    const status = input.status ?? 'active'
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_tasks (
+           id, user_id, title, kind, schedule_expr, timezone, prompt,
+           check_script, verify_script, status,
+           check_count, wake_count, next_run_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.userId,
+        input.title,
+        input.kind,
+        input.scheduleExpr,
+        input.timezone,
+        input.prompt,
+        input.checkScript ?? null,
+        input.verifyScript ?? null,
+        status,
+        input.nextRunAt ?? null,
+        now,
+        now,
+      )
+    const row = this.db.prepare('SELECT * FROM scheduled_tasks WHERE id = ?').get(id) as unknown as ScheduledTaskRow
+    return toScheduledTask(row)
+  }
+
+  async getScheduledTask(id: string, expectedUserId: string | null): Promise<ScheduledTaskRecord | undefined> {
+    const row = (
+      expectedUserId !== null
+        ? this.db.prepare('SELECT * FROM scheduled_tasks WHERE id = ? AND user_id = ?').get(id, expectedUserId)
+        : this.db.prepare('SELECT * FROM scheduled_tasks WHERE id = ? AND user_id IS NULL').get(id)
+    ) as unknown as ScheduledTaskRow | undefined
+    return row ? toScheduledTask(row) : undefined
+  }
+
+  async listScheduledTasks(userId: string | null): Promise<ScheduledTaskRecord[]> {
+    const rows = (
+      userId !== null
+        ? this.db.prepare('SELECT * FROM scheduled_tasks WHERE user_id = ? ORDER BY updated_at DESC').all(userId)
+        : this.db.prepare('SELECT * FROM scheduled_tasks WHERE user_id IS NULL ORDER BY updated_at DESC').all()
+    ) as unknown as ScheduledTaskRow[]
+    return rows.map(toScheduledTask)
+  }
+
+  async listDueScheduledTasks(now = Date.now()): Promise<ScheduledTaskRecord[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_tasks
+         WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= ?)
+         ORDER BY COALESCE(next_run_at, 0) ASC`,
+      )
+      .all(now) as unknown as ScheduledTaskRow[]
+    return rows.map(toScheduledTask)
+  }
+
+  async updateScheduledTask(
+    id: string,
+    expectedUserId: string | null,
+    patch: UpdateScheduledTaskInput,
+  ): Promise<ScheduledTaskRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = (
+        expectedUserId !== null
+          ? this.db.prepare('SELECT * FROM scheduled_tasks WHERE id = ? AND user_id = ?').get(id, expectedUserId)
+          : this.db.prepare('SELECT * FROM scheduled_tasks WHERE id = ? AND user_id IS NULL').get(id)
+      ) as unknown as ScheduledTaskRow | undefined
+      if (!row) {
+        this.db.exec('COMMIT')
+        return undefined
+      }
+      const nextTitle = patch.title !== undefined ? patch.title : row.title
+      const nextExpr = patch.scheduleExpr !== undefined ? patch.scheduleExpr : row.schedule_expr
+      const nextTz = patch.timezone !== undefined ? patch.timezone : row.timezone
+      const nextPrompt = patch.prompt !== undefined ? patch.prompt : row.prompt
+      const nextCheck = patch.checkScript !== undefined ? patch.checkScript : row.check_script
+      const nextVerify = patch.verifyScript !== undefined ? patch.verifyScript : row.verify_script
+      const nextStatus = patch.status !== undefined ? patch.status : row.status
+      const nextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at
+      const nextHash = patch.resetBaseline ? null : row.last_check_hash
+      const nextOut = patch.resetBaseline ? null : row.last_check_output
+
+      this.db
+        .prepare(
+          `UPDATE scheduled_tasks
+           SET title = ?, schedule_expr = ?, timezone = ?, prompt = ?,
+               check_script = ?, verify_script = ?, status = ?, next_run_at = ?,
+               last_check_hash = ?, last_check_output = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextExpr,
+          nextTz,
+          nextPrompt,
+          nextCheck,
+          nextVerify,
+          nextStatus,
+          nextRunAt,
+          nextHash,
+          nextOut,
+          now,
+          id,
+        )
+      const updated = this.db
+        .prepare('SELECT * FROM scheduled_tasks WHERE id = ?')
+        .get(id) as unknown as ScheduledTaskRow
+      this.db.exec('COMMIT')
+      return toScheduledTask(updated)
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async updateScheduledTaskRuntimeState(
+    id: string,
+    patch: UpdateScheduledTaskRuntimeInput,
+  ): Promise<ScheduledTaskRecord | undefined> {
+    const now = patch.now ?? Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM scheduled_tasks WHERE id = ?')
+        .get(id) as unknown as ScheduledTaskRow | undefined
+      if (!row) {
+        this.db.exec('COMMIT')
+        return undefined
+      }
+      const nextHash = patch.lastCheckHash !== undefined ? patch.lastCheckHash : row.last_check_hash
+      const nextOut = patch.lastCheckOutput !== undefined ? patch.lastCheckOutput : row.last_check_output
+      const nextCheckAt = patch.lastCheckAt !== undefined ? patch.lastCheckAt : row.last_check_at
+      const nextCheckCount = row.check_count + (patch.checkCountDelta ?? 0)
+      const nextWakeCount = row.wake_count + (patch.wakeCountDelta ?? 0)
+      const nextLastRunAt = patch.lastRunAt !== undefined ? patch.lastRunAt : row.last_run_at
+      const nextNextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at
+      const nextLastStatus = patch.lastRunStatus !== undefined ? patch.lastRunStatus : row.last_run_status
+      const nextLastSummary = patch.lastRunSummary !== undefined ? patch.lastRunSummary : row.last_run_summary
+      this.db
+        .prepare(
+          `UPDATE scheduled_tasks
+           SET last_check_hash = ?, last_check_output = ?, last_check_at = ?,
+               check_count = ?, wake_count = ?, last_run_at = ?, next_run_at = ?,
+               last_run_status = ?, last_run_summary = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextHash,
+          nextOut,
+          nextCheckAt,
+          nextCheckCount,
+          nextWakeCount,
+          nextLastRunAt,
+          nextNextRunAt,
+          nextLastStatus,
+          nextLastSummary,
+          now,
+          id,
+        )
+      const updated = this.db
+        .prepare('SELECT * FROM scheduled_tasks WHERE id = ?')
+        .get(id) as unknown as ScheduledTaskRow
+      this.db.exec('COMMIT')
+      return toScheduledTask(updated)
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async deleteScheduledTask(id: string, expectedUserId: string | null): Promise<boolean> {
+    const owned = await this.getScheduledTask(id, expectedUserId)
+    if (!owned) return false
+    this.db.prepare('DELETE FROM scheduled_task_runs WHERE task_id = ?').run(id)
+    const res = this.db.prepare('DELETE FROM scheduled_tasks WHERE id = ?').run(id)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  async createScheduledTaskRun(run: ScheduledTaskRunRecord): Promise<ScheduledTaskRunRecord> {
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_task_runs (
+           id, task_id, user_id, trigger_type, status, agent_awakened,
+           check_output_before, check_output_after, now_then_verdict, now_then_reason,
+           report_event_id, summary, error, started_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.id,
+        run.taskId,
+        run.userId ?? null,
+        run.triggerType,
+        run.status,
+        run.agentAwakened ? 1 : 0,
+        run.checkOutputBefore ?? null,
+        run.checkOutputAfter ?? null,
+        run.nowThenVerdict ?? null,
+        run.nowThenReason ?? null,
+        run.reportEventId ?? null,
+        run.summary ?? null,
+        run.error ?? null,
+        run.startedAt,
+        run.finishedAt ?? null,
+      )
+    return run
+  }
+
+  async updateScheduledTaskRun(
+    runId: string,
+    patch: UpdateScheduledTaskRunInput,
+  ): Promise<ScheduledTaskRunRecord | undefined> {
+    const row = this.db
+      .prepare('SELECT * FROM scheduled_task_runs WHERE id = ?')
+      .get(runId) as unknown as ScheduledTaskRunRow | undefined
+    if (!row) return undefined
+    this.db
+      .prepare(
+        `UPDATE scheduled_task_runs
+         SET status = ?, agent_awakened = ?, check_output_before = ?, check_output_after = ?,
+             now_then_verdict = ?, now_then_reason = ?, report_event_id = ?, summary = ?, error = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? row.status,
+        patch.agentAwakened !== undefined ? (patch.agentAwakened ? 1 : 0) : row.agent_awakened,
+        patch.checkOutputBefore !== undefined ? patch.checkOutputBefore : row.check_output_before,
+        patch.checkOutputAfter !== undefined ? patch.checkOutputAfter : row.check_output_after,
+        patch.nowThenVerdict !== undefined ? patch.nowThenVerdict : row.now_then_verdict,
+        patch.nowThenReason !== undefined ? patch.nowThenReason : row.now_then_reason,
+        patch.reportEventId !== undefined ? patch.reportEventId : row.report_event_id,
+        patch.summary !== undefined ? patch.summary : row.summary,
+        patch.error !== undefined ? patch.error : row.error,
+        patch.finishedAt !== undefined ? patch.finishedAt : row.finished_at,
+        runId,
+      )
+    const updated = this.db
+      .prepare('SELECT * FROM scheduled_task_runs WHERE id = ?')
+      .get(runId) as unknown as ScheduledTaskRunRow
+    return toScheduledTaskRun(updated)
+  }
+
+  async listScheduledTaskRuns(
+    taskId: string,
+    expectedUserId: string | null,
+    limit = 20,
+  ): Promise<ScheduledTaskRunRecord[]> {
+    const task = await this.getScheduledTask(taskId, expectedUserId)
+    if (!task) return []
+    const cap = Math.max(1, Math.min(100, limit))
+    const rows = this.db
+      .prepare('SELECT * FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?')
+      .all(taskId, cap) as unknown as ScheduledTaskRunRow[]
+    return rows.map(toScheduledTaskRun)
+  }
+
+  async listRecentScheduledRunsByUser(
+    userId: string | null,
+    limit = 40,
+  ): Promise<ScheduledTaskRunRecord[]> {
+    const cap = Math.max(1, Math.min(100, limit))
+    const rows = (
+      userId !== null
+        ? this.db
+            .prepare('SELECT * FROM scheduled_task_runs WHERE user_id = ? ORDER BY started_at DESC LIMIT ?')
+            .all(userId, cap)
+        : this.db
+            .prepare('SELECT * FROM scheduled_task_runs WHERE user_id IS NULL ORDER BY started_at DESC LIMIT ?')
+            .all(cap)
+    ) as unknown as ScheduledTaskRunRow[]
+    return rows.map(toScheduledTaskRun)
+  }
+}
+
+function safeJsonObj(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+interface SpaceRow {
+  id: string
+  user_id: string | null
+  title: string
+  description: string | null
+  icon: string | null
+  html: string
+  data_json: string
+  revision: number
+  source_session_id: string | null
+  created_at: number
+  updated_at: number
+}
+
+interface SpaceRunRow {
+  id: string
+  space_id: string
+  user_id: string | null
+  action: string
+  payload_json: string
+  prompt: string
+  status: SpaceRunStatus
+  result_json: string | null
+  summary: string | null
+  error: string | null
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+}
+
+interface ScheduledTaskRow {
+  id: string
+  user_id: string | null
+  title: string
+  kind: ScheduledTaskKind
+  schedule_expr: string
+  timezone: string
+  prompt: string
+  check_script: string | null
+  verify_script: string | null
+  status: ScheduledTaskStatus
+  last_check_hash: string | null
+  last_check_output: string | null
+  last_check_at: number | null
+  check_count: number
+  wake_count: number
+  last_run_at: number | null
+  next_run_at: number | null
+  last_run_status: ScheduledRunStatus | null
+  last_run_summary: string | null
+  created_at: number
+  updated_at: number
+}
+
+interface ScheduledTaskRunRow {
+  id: string
+  task_id: string
+  user_id: string | null
+  trigger_type: ScheduledRunTrigger
+  status: ScheduledRunStatus
+  agent_awakened: number
+  check_output_before: string | null
+  check_output_after: string | null
+  now_then_verdict: NowThenVerdict | null
+  now_then_reason: string | null
+  report_event_id: string | null
+  summary: string | null
+  error: string | null
+  started_at: number
+  finished_at: number | null
+}
+
+function toSpace(r: SpaceRow): SpaceRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    title: r.title,
+    description: r.description ?? undefined,
+    icon: r.icon ?? undefined,
+    html: r.html,
+    data: safeJsonObj(r.data_json),
+    revision: r.revision,
+    sourceSessionId: r.source_session_id ?? undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }
+}
+
+function toSpaceRun(r: SpaceRunRow): SpaceRunRecord {
+  return {
+    id: r.id,
+    spaceId: r.space_id,
+    userId: r.user_id ?? undefined,
+    action: r.action,
+    payload: safeJsonObj(r.payload_json),
+    prompt: r.prompt,
+    status: r.status,
+    result: r.result_json ? safeJsonObj(r.result_json) : undefined,
+    summary: r.summary ?? undefined,
+    error: r.error ?? undefined,
+    createdAt: r.created_at,
+    startedAt: r.started_at ?? undefined,
+    finishedAt: r.finished_at ?? undefined,
+  }
+}
+
+function toScheduledTask(r: ScheduledTaskRow): ScheduledTaskRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    title: r.title,
+    kind: r.kind,
+    scheduleExpr: r.schedule_expr,
+    timezone: r.timezone,
+    prompt: r.prompt,
+    checkScript: r.check_script ?? undefined,
+    verifyScript: r.verify_script ?? undefined,
+    status: r.status,
+    lastCheckHash: r.last_check_hash ?? undefined,
+    lastCheckOutput: r.last_check_output ?? undefined,
+    lastCheckAt: r.last_check_at ?? undefined,
+    checkCount: r.check_count,
+    wakeCount: r.wake_count,
+    lastRunAt: r.last_run_at ?? undefined,
+    nextRunAt: r.next_run_at ?? undefined,
+    lastRunStatus: r.last_run_status ?? undefined,
+    lastRunSummary: r.last_run_summary ?? undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }
+}
+
+function toScheduledTaskRun(r: ScheduledTaskRunRow): ScheduledTaskRunRecord {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    userId: r.user_id ?? undefined,
+    triggerType: r.trigger_type,
+    status: r.status,
+    agentAwakened: r.agent_awakened === 1,
+    checkOutputBefore: r.check_output_before ?? undefined,
+    checkOutputAfter: r.check_output_after ?? undefined,
+    nowThenVerdict: r.now_then_verdict ?? undefined,
+    nowThenReason: r.now_then_reason ?? undefined,
+    reportEventId: r.report_event_id ?? undefined,
+    summary: r.summary ?? undefined,
+    error: r.error ?? undefined,
+    startedAt: r.started_at,
+    finishedAt: r.finished_at ?? undefined,
   }
 }
 

@@ -191,15 +191,16 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   if (opts.sharedSandbox) parts.push(SHARED_SANDBOX_PROMPT)
   if (opts.sessionKind === 'main') {
     parts.push(MAIN_SESSION_PROMPT)
-    if (opts.cwd && opts.memoryFilesEnabled !== false) {
-      const mem = loadMainMemoryFiles(opts.cwd)
-      if (mem) parts.push(mem)
-    }
   } else if (opts.sessionKind === 'side') {
     parts.push(SIDE_SESSION_PROMPT)
   }
   if (opts.spacesEnabled !== false) parts.push(SPACES_PROMPT)
   if (opts.schedulerEnabled !== false) parts.push(SCHEDULER_PROMPT)
   if (opts.hasDisplay) parts.push(BROWSER_PROMPT)
+  // 动态记忆区块始终放在末尾，确保静态前缀最大化且与 replaceMemoryBlock 位置严格一致
+  if (opts.sessionKind === 'main' && opts.cwd && opts.memoryFilesEnabled !== false) {
+    const mem = loadMainMemoryFiles(opts.cwd)
+    if (mem) parts.push(mem)
+  }
   return parts.join('\n\n')
 }

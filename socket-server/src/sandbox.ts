@@ -45,6 +45,14 @@ export interface RuntimeHandle {
   deleteFile(rel: string): Promise<boolean>
   fileExists(rel: string): Promise<boolean>
   listFiles(): Promise<{ path: string; size: number; mtime: number }[]>
+  /**
+   * 轻量命令执行（Stage 4 条件型 Hook 轮询与今昔对比复核）：
+   * 直接在用户沙箱内以非特权 user 执行，不唤醒 pi、不消耗 LLM token，不注入模型密钥。
+   */
+  execCommand(
+    command: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }>
 }
 
 export interface ProvisionOptions {
@@ -140,6 +148,45 @@ export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> 
         }
         await walk(base, '', 0)
         return out.sort((a, b) => b.mtime - a.mtime)
+      },
+      async execCommand(command, cmdOpts) {
+        const { execFile } = await import('node:child_process')
+        const fs = await import('node:fs/promises')
+        const base = localPath(root, scopeDir, '.')
+        await fs.mkdir(base, { recursive: true })
+        const timeoutMs = Math.max(1_000, Math.min(60_000, cmdOpts?.timeoutMs ?? 15_000))
+        return new Promise((resolve) => {
+          execFile(
+            '/bin/bash',
+            ['-lc', command],
+            {
+              cwd: base,
+              timeout: timeoutMs,
+              maxBuffer: 64 * 1024,
+              // 绝不把控制面的模型/云 API 密钥透传给轻量轮询脚本
+              env: {
+                PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+                HOME: base,
+                LANG: 'C.UTF-8',
+                LC_ALL: 'C.UTF-8',
+              },
+            },
+            (err, stdout, stderr) => {
+              if (!err) {
+                resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 })
+                return
+              }
+              const code = typeof (err as { code?: unknown }).code === 'number'
+                ? Number((err as { code: number }).code)
+                : 1
+              resolve({
+                stdout: String(stdout ?? ''),
+                stderr: String(stderr ?? '') || err.message,
+                exitCode: code,
+              })
+            },
+          )
+        })
       },
     }
   }
@@ -343,6 +390,35 @@ function sandboxHandle(
         }
       }
       return out.sort((a, b) => b.mtime - a.mtime)
+    },
+    async execCommand(command, cmdOpts) {
+      const timeoutMs = Math.max(1_000, Math.min(60_000, cmdOpts?.timeoutMs ?? 15_000))
+      try {
+        const res = await sbx.commands.run(command, {
+          user: 'user',
+          cwd: rootDir,
+          timeoutMs,
+        })
+        return {
+          stdout: String(res.stdout ?? ''),
+          stderr: String(res.stderr ?? ''),
+          exitCode: typeof res.exitCode === 'number' ? res.exitCode : 0,
+        }
+      } catch (e) {
+        const err = e as {
+          result?: { stdout?: string; stderr?: string; exitCode?: number }
+          stdout?: string
+          stderr?: string
+          exitCode?: number
+          message?: string
+        }
+        const r = err.result ?? err
+        return {
+          stdout: String(r.stdout ?? ''),
+          stderr: String(r.stderr ?? '') || String(err.message ?? 'command failed'),
+          exitCode: typeof r.exitCode === 'number' ? r.exitCode : 1,
+        }
+      }
     },
   }
 }
