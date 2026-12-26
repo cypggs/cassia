@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 复用桌面模板。额外的多阶段 COPY 只给 Docker 使用，E2B CLI 不支持。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+{
+  cat sandbox-desktop/e2b.Dockerfile
+  cat <<'DOCKERFILE'
+
+COPY --from=ccr.ccs.tencentyun.com/ags-image/envd:v0.5.14 --chmod=755 /usr/bin/envd /usr/bin/envd
+# E2B 构建器会自动创建 user，普通 Docker 构建需要显式创建。
+RUN useradd --create-home --shell /bin/bash user && chown -R user:user /home/user
+COPY --chmod=755 sandbox-ags/start.sh /opt/cassia-desktop/start-ags.sh
+EXPOSE 49983
+CMD ["/opt/cassia-desktop/start-ags.sh"]
+DOCKERFILE
+} | docker build --platform linux/amd64 -f - -t "${1:-cassia-ags:local}" .

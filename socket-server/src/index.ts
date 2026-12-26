@@ -10,7 +10,9 @@ import type {
   SessionSummary,
   UsageReportEvent,
 } from '@cassia/shared'
+import { AgsScreen, isAgs, preserveAgsSandbox, serveAgsScreens } from './ags.js'
 import { RuntimeBridge } from './bridge.js'
+import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
 import { createStore } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
@@ -19,12 +21,12 @@ import { compactHistory } from './compact.js'
 /**
  * 控制面。三件事：会话 CRUD、事件流广播、沙箱生命周期。
  *
- * 视频流**不经过这里** —— 前端拿到 sandboxUpdate 里的 vncUrl 后直连沙箱。
- * 控制面只搬事件（KB 级），不搬画面（MB/s 级）—— 成本和延迟都省。
+ * E2B 画面直连。AGS 的端口和管理 API 共用令牌，仅此模式中转 VNC。
  */
 
 const PORT = Number(process.env.SOCKET_PORT ?? 4000)
-const MODEL = process.env.PI_MODEL ?? 'deepseek/deepseek-flash'
+const MODEL = resolveModel()
+const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 /** 空闲多久回收沙箱。沙箱是按时间计费的，忘了关就是一直在烧。 */
 const IDLE_MS = Number(process.env.SANDBOX_IDLE_MS ?? 15 * 60 * 1000)
 /**
@@ -56,6 +58,7 @@ const store = await createStore()
 
 interface Live {
   handle: RuntimeHandle
+  screen?: AgsScreen
   bridge: RuntimeBridge | null
   /** 沙箱落进 live 表的时刻（新建/唤醒/接回）—— 寿命硬超时的起点 */
   createdAt: number
@@ -349,6 +352,8 @@ const commercial: Commercial = createCommercial({
   abortBridge: (sessionId) => live.get(sessionId)?.bridge?.abort(),
 })
 
+if (isAgs()) serveAgsScreens(http, (id) => live.get(id)?.screen)
+
 io.use((socket, next) => commercial.authMiddleware(socket, next))
 
 function emit(sessionId: string, event: AgentEvent): void {
@@ -371,6 +376,7 @@ function openBridge(sessionId: string, handle: RuntimeHandle): RuntimeBridge {
     model: MODEL,
     env: pickApiKeys(),
     token: RUNTIME_AUTH_TOKEN,
+    headers: handle.headers,
   })
   bridge.on('event', (e: AgentEvent) => {
     // Agent 自己在干活也算活跃 —— 否则长任务跑到一半会被休眠掉
@@ -411,6 +417,18 @@ function openBridge(sessionId: string, handle: RuntimeHandle): RuntimeBridge {
   return bridge
 }
 
+function announceRunning(sessionId: string, l: Live): void {
+  const { sandboxId, headers, vncUrl, webRTCUrl } = l.handle
+  if (headers && vncUrl) l.screen = new AgsScreen(sessionId, vncUrl, headers)
+  const event: AgentEvent = {
+    id: nid(), type: 'sandboxUpdate', timestamp: Date.now(), sandboxId, status: 'running',
+    vncUrl: l.screen ? undefined : vncUrl, webRTCUrl,
+  }
+  // 转发地址只在当前运行周期有效，不落库。
+  store.append(sessionId, event)
+  io.to(sessionId).emit('event', { sessionId, event: l.screen ? { ...event, vncUrl: l.screen.url } : event })
+}
+
 async function ensureRuntime(sessionId: string): Promise<Live> {
   const existing = live.get(sessionId)
   if (existing && !existing.dormant) return existing
@@ -426,17 +444,11 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
         existing.bridge = openBridge(sessionId, existing.handle)
         existing.dormant = false
         existing.lastActive = Date.now()
-        emit(sessionId, {
-          id: nid(),
-          type: 'sandboxUpdate',
-          timestamp: Date.now(),
-          sandboxId: existing.handle.sandboxId,
-          status: 'running',
-          vncUrl: existing.handle.vncUrl,
-          webRTCUrl: existing.handle.webRTCUrl,
-        })
+        existing.createdAt = Date.now()
+        announceRunning(sessionId, existing)
         return existing
       } catch (e) {
+        if (preserveAgsSandbox(e)) throw e
         // 快照有保留期，睡太久的沙箱会被彻底清掉 —— 退回「起一台新的」
         console.warn(`[${sessionId}] 唤醒失败，改为新建沙箱:`, e instanceof Error ? e.message : e)
         await existing.handle.kill().catch(() => {})
@@ -452,19 +464,14 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
       const remembered = (await store.getSession(sessionId))?.sandboxId
       if (remembered) {
         try {
-          const handle = await reconnect(remembered, sessionId)
-          emit(sessionId, {
-            id: nid(),
-            type: 'sandboxUpdate',
-            timestamp: Date.now(),
-            sandboxId: handle.sandboxId,
-            status: 'running',
-          })
+          const handle = await reconnect(remembered, sessionId, MODEL)
           const bridge = openBridge(sessionId, handle)
           const l: Live = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           live.set(sessionId, l)
+          announceRunning(sessionId, l)
           return l
         } catch (e) {
+          if (preserveAgsSandbox(e)) throw e
           console.warn(`[${sessionId}] 接回沙箱 ${remembered} 失败，改为新建:`, e instanceof Error ? e.message : e)
           // DB 里过期的 sandbox_id 不用清 —— 新建后的 sandboxUpdate 会覆盖它
         }
@@ -475,20 +482,11 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
 
     const handle = await provision({ model: MODEL, sessionId })
 
-    emit(sessionId, {
-      id: nid(),
-      type: 'sandboxUpdate',
-      timestamp: Date.now(),
-      sandboxId: handle.sandboxId,
-      status: 'running',
-      vncUrl: handle.vncUrl,
-      webRTCUrl: handle.webRTCUrl,
-    })
-
     const bridge = openBridge(sessionId, handle)
 
-    const l: Live = { handle, bridge, lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
+    const l: Live = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
     live.set(sessionId, l)
+    announceRunning(sessionId, l)
     return l
   })()
 
@@ -511,6 +509,7 @@ function pickApiKeys(): Record<string, string> {
     'ANTHROPIC_API_KEY',
     'OPENAI_API_KEY',
     'MOONSHOT_API_KEY',
+    'KIMI_API_KEY',
     'OPENROUTER_API_KEY',
     'ZAI_API_KEY',
     'PI_API_KEY',
@@ -554,6 +553,9 @@ function markDormant(sessionId: string, l: Live): void {
   l.consoleActive = false
   l.bridge?.close()
   l.bridge = null
+  l.screen?.close()
+  l.screen = undefined
+  void l.handle.pause?.().catch(() => console.warn(`[${sessionId}] 腾讯云暂停失败，实例仍受超时限制`))
   console.log(`[${sessionId}] 休眠 sandbox=${l.handle.sandboxId}`)
   // 唤醒可能在等的补投逻辑 —— 沙箱死了要尽快重投，不能干等 agent_start
   dormantWaiters.get(sessionId)?.forEach((fn) => fn())
@@ -677,6 +679,7 @@ io.on('connection', (socket) => {
     const l = live.get(p.sessionId)
     if (l) {
       l.bridge?.close()
+      l.screen?.close()
       live.delete(p.sessionId)
       await l.handle.kill().catch(() => {})
     }
@@ -707,6 +710,13 @@ io.on('connection', (socket) => {
         `[join] ${p.sessionId} ${raw.length}→${events.length} events, ` +
           `${(JSON.stringify(events).length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms`,
       )
+      const current = live.get(p.sessionId)
+      if (current?.screen) {
+        events.push({
+          id: nid(), type: 'sandboxUpdate', timestamp: Date.now(), noPersistent: true,
+          sandboxId: current.handle.sandboxId, status: 'running', vncUrl: current.screen.url,
+        })
+      }
       ack?.({ sessionId: p.sessionId, session, events })
     } catch (e) {
       // PG/TLS 抖动时 ack 必须回（哪怕是 null）—— 不然前端永远停在空时间线
@@ -948,7 +958,9 @@ http.listen(PORT, () => {
   console.log('配置:', JSON.stringify({
     model: MODEL,
     provider: process.env.PI_PROVIDER ?? '(从模型前缀解析)',
+    anthropicBaseUrl: ANTHROPIC_BASE_URL_LOG,
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
+    domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
     idle: fmtHours(IDLE_MS),
     stuck: fmtHours(STUCK_RUN_MS),
     hardTimeout: fmtHours(HARD_TIMEOUT_MS),

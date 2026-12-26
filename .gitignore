@@ -4,6 +4,8 @@ next-env.d.ts
 *.tsbuildinfo
 .env
 .env.local
+.env.production
+.env.ags
 .DS_Store
 .workspace/
 

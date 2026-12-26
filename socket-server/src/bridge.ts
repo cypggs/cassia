@@ -12,6 +12,7 @@ import type { AgentEvent } from '@cassia/shared'
  * 是正常路径。
  */
 export interface BridgeOptions {
+  headers?: Record<string, string>
   model?: string
   /**
    * 下发给沙箱内 pi 的环境变量（provider key）。
@@ -44,7 +45,7 @@ export class RuntimeBridge extends EventEmitter {
 
   connect(): void {
     if (this.closed) return
-    const ws = new WebSocket(this.url)
+    const ws = new WebSocket(this.url, { headers: this.opts.headers })
     this.ws = ws
 
     ws.on('open', () => {

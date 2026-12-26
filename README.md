@@ -91,9 +91,7 @@ VM_HOST=1.2.3.4 ./scripts/deploy.sh
 ```bash
 E2B_API_KEY=e2b_...
 DEEPSEEK_API_KEY=sk-...
-# pi 0.87 的坑：model 写成 deepseek/xxx 它不会反推 provider，
-# 会去 openrouter 找 key。必须显式 PI_PROVIDER + 裸模型 ID。
-PI_MODEL=deepseek-flash
+PI_MODEL=deepseek/deepseek-flash
 PI_PROVIDER=deepseek
 E2B_TEMPLATE=cassia-lite        # 你构建的模板名
 NEXT_PUBLIC_SOCKET_URL=https://your-domain.com
@@ -104,6 +102,8 @@ CORS_ORIGIN=https://your-domain.com
 注意：`NEXT_PUBLIC_*` 在构建时 baked 进前端，改了要重跑 `deploy.sh`。
 
 ### 构建沙箱模板
+
+使用腾讯云 Agent Sandbox 时请按[腾讯云部署指南](docs/tencent-ags.md)构建并注册自定义桌面工具，配置 `E2B_DOMAIN`、`E2B_API_KEY` 和 `E2B_TEMPLATE`。以下命令适用于原生 E2B。
 
 E2B 的 `base` 模板**不能用** —— node 20.9 低于 pi 要求的 22.19。
 所以要自己构建，二选一（都在仓库根目录跑，需要 `E2B_API_KEY`）：
@@ -141,8 +141,8 @@ agent-runtime 对「自己在哪」无感知 —— 本机跑和沙箱里跑是�
 
 ## 三个关键设计
 
-**画面直连沙箱。** `wss://<port>-<sandboxId>.<region>/vnc` ——
-浏览器直接连沙箱的 websockify，控制面不中转视频流。
+**原生 E2B 画面直连沙箱。** `wss://<port>-<sandboxId>.<region>/vnc` ——
+浏览器直接连沙箱的 websockify，控制面不中转视频流。腾讯云模式由控制面转发 VNC，实例管理令牌仅在服务端使用。
 
 **一个事件两种表示。** `toolUsed` 同时带 `message`（给对话气泡）和
 `detail`（给右侧面板的原始数据）。中间栏不需要知道终端输出长什么样。

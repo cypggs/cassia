@@ -13,7 +13,7 @@ import { useI18n, type I18nKey } from '@/lib/i18n'
  * xterm.js —— 事件里的 ANSI 转义序列是保留的，颜色、光标、进度条都能正常工作。
  * 这是「真终端」和「假终端」的分界线。
  *
- * 画面 tab 用 sandboxUpdate 里的 vncUrl 直连沙箱，不经控制面中转。
+ * 画面 tab 用 sandboxUpdate 里的 vncUrl 连接桌面。
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
@@ -97,6 +97,7 @@ function lastSandboxUpdate(events: AgentEvent[]) {
     const e = events[i]
     if (e.type !== 'sandboxUpdate') continue
     if (!latest) latest = e
+    if (latest.sandboxId !== e.sandboxId) break // 换实例后不能回退到旧桌面
     if (!withUrls && (e.vncUrl || e.webRTCUrl)) withUrls = e
   }
   if (!latest) return undefined
