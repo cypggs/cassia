@@ -18,6 +18,129 @@ export type PlanTaskStatus = 'todo' | 'doing' | 'done' | 'failed'
 export type SandboxStatus = 'starting' | 'running' | 'paused' | 'stopped'
 export type SessionKind = 'main' | 'side'
 
+// ── Stage 3：作业注册表 / 审批卡 / 记忆文件类型 ──────────────────────
+
+export type JobStatus =
+  | 'queued'
+  | 'running'
+  | 'steering'
+  | 'awaiting_approval'
+  | 'stopping'
+  | 'completed'
+  | 'aborted'
+  | 'failed'
+
+export type JobInterruptPoint =
+  | 'queued'
+  | 'preparing'
+  | 'between_turns'
+  | 'during_tool'
+  | 'awaiting_approval'
+  | 'none'
+
+export interface JobSnapshot {
+  jobId: string
+  sessionId: string
+  status: JobStatus
+  /** 当前所处阶段的可读摘要（如「执行命令」「思考中」「等待审批」） */
+  phase: string
+  /** 当前正在执行的工具摘要 */
+  currentTool?: string
+  /** 当前是否可插话/可中止 */
+  interruptible: boolean
+  /** 当前可中断点类型 */
+  interruptPoint: JobInterruptPoint
+  /** 本作业已注入的插话条数 */
+  steerCount: number
+  /** 等待注入/排队的插话条数 */
+  pendingSteers: number
+  /** 若处于 awaiting_approval，关联的审批单 ID */
+  pendingApprovalId?: string
+  /** 任务目标简述（脱敏截断） */
+  goalPreview: string
+  startedAt: number
+  updatedAt: number
+  endedAt?: number
+}
+
+export type ApprovalCategory =
+  | 'delete_file'
+  | 'external_send'
+  | 'spend_money'
+  | 'prod_config'
+  | 'circuit_breaker'
+
+export type ApprovalRiskLevel = 'high' | 'critical'
+
+export type ApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'denied'
+  | 'timed_out'
+  | 'aborted'
+  | 'circuit_broken'
+
+export type ApprovalOutcome = 'executed_ok' | 'executed_error' | 'blocked'
+
+/** 审批绑定的具体动作规格（换了任何关键参数 specHash 必然变化，旧批准自动失效） */
+export interface ApprovalSpec {
+  category: ApprovalCategory
+  riskLevel: ApprovalRiskLevel
+  toolName: string
+  action: string
+  title: string
+  target: string
+  paramsSummary: string
+  matchedRule: string
+  specHash: string
+  hardDeny?: boolean
+  hardDenyReason?: string
+}
+
+/** 持久化可审计审批记录（谁、何时、批了什么、结果） */
+export interface ApprovalAuditRecord {
+  id: string
+  userId?: string
+  sessionId: string
+  jobId?: string
+  toolCallId: string
+  category: ApprovalCategory
+  riskLevel: ApprovalRiskLevel
+  toolName: string
+  action: string
+  title: string
+  target: string
+  paramsSummary: string
+  specHash: string
+  status: ApprovalStatus
+  decidedBy?: string
+  decisionReason?: string
+  outcome?: ApprovalOutcome
+  outcomeSummary?: string
+  createdAt: number
+  expiresAt: number
+  decidedAt?: number
+  executedAt?: number
+}
+
+export interface ApprovalDecisionResult {
+  ok: boolean
+  code?: 'not_found' | 'already_resolved' | 'expired' | 'spec_mismatch' | 'unauthorized' | 'disabled'
+  error?: string
+  record?: ApprovalAuditRecord
+}
+
+export type MemoryFileName = 'SOUL.md' | 'USER.md' | 'MEMORY.md'
+
+export interface MemoryFileEntry {
+  name: MemoryFileName
+  exists: boolean
+  content: string
+  size: number
+  updatedAt?: number
+  template: string
+}
+
 export interface EventBase {
   /** 22 位 nanoid，同时充当客户端续传游标 */
   id: string
@@ -48,6 +171,10 @@ export interface ChatEvent extends EventBase {
   attachments?: { name: string; path: string; size: number }[]
   /** 跨会话来源标记（如从旁聊一键发回主聊天的摘要卡片） */
   origin?: ChatOrigin
+  /** true = 任务运行中的高优先级插话（steer）消息 */
+  steer?: boolean
+  /** 关联的运行中作业 ID */
+  jobId?: string
 }
 
 /** Agent 对当前进展的自述，在计划步骤之间承上启下 */
@@ -153,6 +280,33 @@ export interface LiveStatusEvent extends EventBase {
   text: string
 }
 
+/** 作业注册表状态推送（全量快照，noPersistent=true，供运行状态条实时渲染） */
+export interface JobUpdateEvent extends EventBase {
+  type: 'jobUpdate'
+  job: JobSnapshot
+}
+
+/**
+ * 审批卡生命周期事件（按 approvalId 原地更新）：
+ * pending → approved/denied/timed_out/aborted/circuit_broken → outcome（executed_ok/executed_error/blocked）。
+ * 持久化到事件流，刷新页面后仍可查看待处理审批卡及历史审批结论。
+ */
+export interface ApprovalUpdateEvent extends EventBase {
+  type: 'approvalUpdate'
+  approvalId: string
+  jobId?: string
+  toolCallId: string
+  spec: ApprovalSpec
+  status: ApprovalStatus
+  expiresAt: number
+  decidedBy?: string
+  decisionReason?: string
+  decidedAt?: number
+  outcome?: ApprovalOutcome
+  outcomeSummary?: string
+  executedAt?: number
+}
+
 export interface SandboxUpdateEvent extends EventBase {
   type: 'sandboxUpdate'
   sandboxId: string
@@ -195,6 +349,8 @@ export type AgentEvent =
   | NewPlanStepEvent
   | StatusUpdateEvent
   | LiveStatusEvent
+  | JobUpdateEvent
+  | ApprovalUpdateEvent
   | SandboxUpdateEvent
   | UsageReportEvent
 
@@ -258,6 +414,12 @@ export interface SendToMainResult {
 export interface ServerFeatures {
   sharedSandbox: boolean
   mainSideChat: boolean
+  /** Stage 3：统一事件队列 + 作业注册表 + 插话状态条 */
+  steerControlPlane?: boolean
+  /** Stage 3：危险动作确定性审批卡 + 熔断 + 审计 */
+  approvalGate?: boolean
+  /** Stage 3：共享 home 记忆与人格文件（SOUL/USER/MEMORY） */
+  memoryFiles?: boolean
 }
 
 // ── 传输封装 ────────────────────────────────────────────────────────
@@ -278,6 +440,8 @@ export interface JoinSessionAck {
   sessionId: string
   events: AgentEvent[]
   session: SessionSummary
+  /** 若当前会话存在运行中作业，随 join 立即下发状态快照 */
+  activeJob?: JobSnapshot | null
   /** 拒绝原因（不存在/无权访问）。有 error 时 events 为空 */
   error?: string
 }
