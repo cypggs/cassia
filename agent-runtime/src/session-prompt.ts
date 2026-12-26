@@ -65,6 +65,15 @@ playwright-core 是全局安装的，脚本里可能要设 NODE_PATH=$(npm root 
 但脚本结尾**必须调 \`await browser.disconnect()\`** 再退出 —— CDP 连接会
 撑住 node 事件循环，不断开的话脚本打印完输出也不退出，命令一直挂到超时。
 close 杀浏览器，disconnect 只断开连接，浏览器照常开着。
+
+浏览时撞上登录页（页面要求登录）有两条确定性的路：
+1. 先查 \`ls ~/.cassia-vault/<host>.env\`（host 为站点域名，如 github.com；
+   没有就让用户在「保险箱」保存，凭据内容两行：LOGIN_USER=… / LOGIN_PASS=…，
+   再 vault_inject 注入）。有凭据就执行
+   \`node /opt/cassia-desktop/bin/relogin.cjs <当前URL>\` 自动重登，
+   退出码 0 即成功；退出码 3 是无凭据、退出码 1 是重登失败（看 stderr JSON 的卡点）。
+2. 没有凭据或重登失败时，明确告知用户具体卡点（哪个站、失败原因），请其在
+   「画面」接管登录后再继续，不要反复盲目重试密码。
 `.trim()
 
 /** Stage 3 记忆/人格文件列表（保持导出兼容 Stage 2 测试） */

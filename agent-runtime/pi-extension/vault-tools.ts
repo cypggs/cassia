@@ -56,7 +56,9 @@ export default function (pi: ExtensionAPI): void {
       '把用户在凭据保险箱中保存的密钥安全地注入沙箱文件（~/.cassia-vault/<name>）。' +
       '凭据明文永远不会出现在本工具的返回结果里 —— 返回值只有文件路径。' +
       '后续用 bash 读取该文件使用凭据（如 `source ~/.cassia-vault/<name>` 或 $(cat ~/.cassia-vault/<name>)），' +
-      '不要把凭据值写进回复、代码或任何会展示给用户的内容里。',
+      '不要把凭据值写进回复、代码或任何会展示给用户的内容里。' +
+      '浏览器自动重登约定：保存名为站点域名的凭据（如 github.com），内容为两行 ' +
+      'LOGIN_USER=… / LOGIN_PASS=… —— 撞登录页时可经 relogin.cjs 自动重登。',
     promptSnippet: 'vault_inject: 需要用户的 API 密钥/凭据时调用 —— 注入沙箱文件后用 bash 读取，明文不进上下文',
     promptGuidelines: [
       '用户说「用我的某某 key / 凭据」时，先 vault_inject 注入，再经 bash 读取使用',

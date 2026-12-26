@@ -2,23 +2,28 @@
  * pi 扩展：浏览器会话守卫（CAS-281 Stage 5，浏览器会话亲和的检测半）。
  *
  * 亲和本身由共享沙箱架构保证：一用户一沙箱，浏览器 profile / Cookie 全部落在
- * 共享 home，后续任务天然亲和（Stage 1）。本扩展补齐的是 Muse Gemini 教训的
- * 另一半 —— agent 浏览时撞上登录墙，要「报具体卡点」而不是默默卡死或瞎试：
+ * 共享 home，后续任务天然亲和（Stage 1）。本扩展补齐 Muse Gemini 教训的
+ * 另一半 —— agent 浏览时撞上登录墙的处理流水线（两阶段）：
  *
- *   1. 订阅全部 `tool_result`，抽取文本扫描登录墙签名（URL 路径 + 文案双确认，
- *      防代码内容误报）；
- *   2. 命中后按 URL 限频（同一 URL 5 分钟只报一次），经 `ctx.ui.notify` 上报
- *      agent-runtime → 转成会话内 explanation 事件，用户看到具体 URL 与
- *      「画面接管登录后发『继续』」的指引；
- *   3. agent 侧同时收到 promptSnippet 提示，优先引导用户接管登录而不是反复重试。
+ *   1. 已保存登录优先：检测到登录墙时先查 ~/.cassia-vault/<host>.env
+ *      （用户经保险箱 vault_inject 注入的 LOGIN_USER/LOGIN_PASS）。
+ *      有凭据 → 通知「正在自动重登」，并在 promptSnippet 里引导 agent 跑
+ *      relogin.cjs；观察后续 tool_result，确认重登被尝试。
+ *   2. 失败报具体卡点：凭据缺失立即报卡点（附保存指引）；重登尝试后登录墙
+ *      仍在（2 次复检）→ 报卡点（附具体原因）。同 URL 5 分钟只报一次。
  *
  * 仅在 `CASSIA_BROWSER_GUARD !== '0'` 时启用（`BROWSER_GUARD=0` 一键回滚）。
  */
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { ExtensionAPI, ToolResultEvent } from '@earendil-works/pi-coding-agent'
 
 const ENABLED = process.env.CASSIA_BROWSER_GUARD !== '0'
 /** 同一 URL 重复上报的最小间隔 */
 const REPEAT_MS = 5 * 60_000
+/** 自动重登尝试后，登录墙仍在的复检次数上限（超过即判失败报卡点） */
+const POST_ATTEMPT_GRACE = 2
 const SNIPPET_LEN = 160
 
 /** 先抽 URL，再在校验过的 URL 串上查登录签名 —— 路径后必须跟分隔符/结尾，
@@ -30,6 +35,55 @@ const LOGIN_HOST_RE = /(?:accounts\.google\.com|github\.com\/login|login\.[\w.-]
 const LOGIN_TEXT_RE = /sign in to|log in to|create an account|enter your password|登录|登入|登陆|注册账号|创建账户/i
 
 const lastReport = new Map<string, number>()
+
+/** 每个登录墙 URL 的处理状态（两阶段状态机，纯数据便于单测） */
+export interface WallState {
+  /** 已通知「自动重登中」 */
+  reloginNotified: boolean
+  /** 观察到 agent 尝试过重登（tool_result 里出现 relogin.cjs） */
+  attemptSeen: boolean
+  /** 重登尝试后登录墙仍出现的次数 */
+  postAttemptHits: number
+}
+
+export type WallAction =
+  | { kind: 'auto_relogin' }
+  | { kind: 'blocked'; reason: 'no_credential' | 'relogin_failed' }
+  | { kind: 'silent' }
+
+/**
+ * 两阶段决策（导出供单测）：
+ * - 已保存凭据 + 还没通知 → auto_relogin；
+ * - 已保存凭据 + 已通知 + 已见尝试 + 墙仍在超 grace 次 → blocked(relogin_failed)；
+ * - 无凭据 → blocked(no_credential)（首次即报，不折腾用户）。
+ * 重复 blocked 的限频在调用侧用 lastBlockedAt 门控（不放进决策函数，
+ * 否则会吞掉「重登失败」的首次上报）。
+ */
+export function planLoginWallAction(credSaved: boolean, state: WallState): WallAction {
+  if (!credSaved) return { kind: 'blocked', reason: 'no_credential' }
+  if (!state.reloginNotified) return { kind: 'auto_relogin' }
+  if (state.attemptSeen && state.postAttemptHits >= POST_ATTEMPT_GRACE) {
+    return { kind: 'blocked', reason: 'relogin_failed' }
+  }
+  return { kind: 'silent' }
+}
+
+function credPathForHost(host: string): string {
+  return join(homedir(), '.cassia-vault', `${host}.env`)
+}
+
+const wallStates = new Map<string, WallState>()
+/** 重复 blocked 上报的限频时间戳 */
+const lastBlockedAt = new Map<string, number>()
+
+function getWallState(url: string): WallState {
+  let st = wallStates.get(url)
+  if (!st) {
+    st = { reloginNotified: false, attemptSeen: false, postAttemptHits: 0 }
+    wallStates.set(url, st)
+  }
+  return st
+}
 
 function extractText(content: ToolResultEvent['content']): string {
   if (!Array.isArray(content)) return ''
@@ -57,11 +111,38 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on('tool_result', (event: ToolResultEvent, ctx) => {
     try {
-      const hit = detectLoginWall(extractText(event.content))
+      const text = extractText(event.content)
+      // 观察 agent 是否按指引尝试了自动重登（bash 结果里出现 relogin.cjs）
+      if (text.includes('relogin.cjs')) {
+        for (const [url, st] of wallStates) {
+          if (st.reloginNotified) st.attemptSeen = true
+        }
+        return
+      }
+      const hit = detectLoginWall(text)
       if (!hit) return
       const now = Date.now()
-      const prev = lastReport.get(hit.url) ?? 0
-      if (now - prev < REPEAT_MS) return
+      const st = getWallState(hit.url)
+
+      if (st.attemptSeen || st.reloginNotified) {
+        // 已通知过重登后又撞见同一堵墙 → 计数，超 grace 判失败
+        if (st.attemptSeen) st.postAttemptHits++
+      }
+
+      let host = hit.url
+      try {
+        host = new URL(hit.url).hostname
+      } catch { /* 保留原样 */ }
+      const credSaved = existsSync(credPathForHost(host))
+      const action = planLoginWallAction(credSaved, st)
+      if (action.kind === 'silent') return
+      // 重复 blocked 限频（5 分钟窗口）；auto_relogin 天然只发一次（状态翻转）
+      if (action.kind === 'blocked') {
+        if (now - (lastBlockedAt.get(hit.url) ?? 0) < REPEAT_MS) return
+        lastBlockedAt.set(hit.url, now)
+      }
+
+      st.reloginNotified = st.reloginNotified || action.kind === 'auto_relogin'
       lastReport.set(hit.url, now)
       // 缓冲只留最近 200 条，长跑不膨胀
       if (lastReport.size > 200) {
@@ -72,11 +153,14 @@ export default function (pi: ExtensionAPI): void {
       ctx.ui?.notify?.(
         JSON.stringify({
           __cassiaBrowser: 'login_wall',
+          phase: action.kind,
+          reason: action.kind === 'blocked' ? action.reason : undefined,
+          credSaved,
           url: hit.url,
           snippet: hit.snippet,
           toolCallId: event.toolCallId,
         }),
-        'warning',
+        action.kind === 'blocked' ? 'warning' : 'info',
       )
     } catch {
       // 检测器绝不拖死工具链 —— 报错静默丢弃

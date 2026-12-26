@@ -800,20 +800,44 @@ function handleExtensionUiRequest(sessionId: string, agent: Agent, ev: PiEvent):
         reason?: string
         url?: string
         snippet?: string
+        phase?: string
+        credSaved?: boolean
       }
       if (data.__cassiaApproval === 'ready') {
         agent.approvalGuardReady = true
         return
       }
-      // Stage 5 浏览器登录墙：转成会话内 explanation 事件 —— 用户看到具体卡点与指引
+      // Stage 5 浏览器登录墙（两阶段）：先自动重登（有已保存凭据），失败/无凭据才报卡点
       if (data.__cassiaBrowser === 'login_wall' && data.url) {
+        if (data.phase === 'auto_relogin') {
+          broadcast(sessionId, {
+            id: nid(),
+            type: 'explanation',
+            timestamp: Date.now(),
+            content:
+              `🔐 浏览器遇到登录页：${data.url}\n` +
+              '已找到该站保存的凭据，正在自动重登…（重登失败会再提醒你）',
+            status: 'end',
+          })
+          return
+        }
+        const reasonText =
+          data.reason === 'no_credential'
+            ? '未找到该站已保存的凭据。'
+            : data.reason === 'relogin_failed'
+              ? '已保存凭据自动重登后仍停在登录页（可能需要验证码/二次验证或站点风控）。'
+              : ''
+        const credHint =
+          data.reason === 'no_credential'
+            ? '可以在「保险箱」tab 保存一条名为该域名（如 github.com）的凭据（内容两行：LOGIN_USER=… / LOGIN_PASS=…），下次会自动重登；'
+            : ''
         broadcast(sessionId, {
           id: nid(),
           type: 'explanation',
           timestamp: Date.now(),
           content:
-            `🔐 浏览器遇到登录页拦截：${data.url}\n` +
-            '请在右侧「画面」接管浏览器完成登录，然后回来说「继续」。',
+            `🔐 浏览器被登录页拦截：${data.url}\n` +
+            `${reasonText}${credHint}也可以在右侧「画面」接管浏览器完成登录，然后回来说「继续」。`,
           status: 'end',
         })
         return
