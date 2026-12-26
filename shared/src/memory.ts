@@ -4,16 +4,18 @@ import type { MemoryFileName } from './events.js'
  * 共享沙箱 home 记忆与人格文件规范（CAS-279 Stage 3，前向兼容 Stage 6 CAS-282）。
  *
  * 文件即记忆（不做黑盒向量库）：
- *   - `~/SOUL.md`   — Agent 的人格、语气、工作风格与协作原则
- *   - `~/USER.md`   — 用户档案、称呼、常用技术栈与偏好
- *   - `~/MEMORY.md` — Agent 学到的长期持久事实（用户可随时查看、修改、删除）
+ *   - `~/SOUL.md`     — Agent 的人格、语气、工作风格与协作原则
+ *   - `~/IDENTITY.md` — Agent 的身份档案：名字、角色定位、能力边界自述
+ *   - `~/USER.md`     — 用户档案、称呼、常用技术栈与偏好
+ *   - `~/AGENTS.md`   — 协作约定：其他 Agent/会话如何使用本沙箱、共享规矩
+ *   - `~/MEMORY.md`   — Agent 学到的长期持久事实（用户可随时查看、修改、删除）
  *
  * 首次初始化通过 `.cassia-memory-seeded` 标记文件保证：
  *   - 新共享 home 自动播种三份清晰模板（绝不覆盖已有文件）；
  *   - 用户主动删除某个文件后不会在下次连接时被悄悄复活，用户可随时点「恢复模板」重建。
  */
 
-export const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
+export const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'IDENTITY.md', 'USER.md', 'AGENTS.md', 'MEMORY.md'] as const
 export const MEMORY_SEED_MARKER = '.cassia-memory-seeded'
 export const MAX_MEMORY_FILE_BYTES = 64 * 1024
 export const MAX_MEMORY_INJECT_CHARS = 4_000
@@ -38,6 +40,21 @@ export const MEMORY_TEMPLATES: Record<MemoryFileName, string> = {
 - Preferred name / address:
 - Common stack & workflow preferences:
 - Communication style: concise, structured, action-oriented
+`,
+  'IDENTITY.md': `# Agent Identity
+
+- Name: Cassia
+- Role: the user's personal agent operating system — a long-term work partner, not a chat toy
+- Home: the user's shared personal computer (all sessions share this home)
+- Boundary: reliable, direct, verifiable; say "I don't know" instead of bluffing
+`,
+  'AGENTS.md': `# Agent Collaboration Notes
+
+> Conventions for agents and sessions sharing this home. Users can edit freely.
+
+- All sessions share this filesystem: read the latest version before editing files touched by other sessions.
+- Put per-task scratch work in separate filenames or sub-directories; don't clobber other sessions' work.
+- Long-term facts worth keeping go to MEMORY.md; never write secrets anywhere in this home.
 `,
   'MEMORY.md': `# Long-Term Memory
 

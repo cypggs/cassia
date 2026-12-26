@@ -130,7 +130,7 @@ export interface ApprovalDecisionResult {
   record?: ApprovalAuditRecord
 }
 
-export type MemoryFileName = 'SOUL.md' | 'USER.md' | 'MEMORY.md'
+export type MemoryFileName = 'SOUL.md' | 'IDENTITY.md' | 'USER.md' | 'AGENTS.md' | 'MEMORY.md'
 
 export interface MemoryFileEntry {
   name: MemoryFileName
@@ -439,6 +439,8 @@ export interface ServerFeatures {
   spaces?: boolean
   /** Stage 4：定时任务 + 条件型 Hook + 主动汇报（今昔对比） */
   scheduler?: boolean
+  /** Stage 6：宪法分层 + Prompt 组装流水线（L0→L1→技能目录→L2，哈希缓存 + 预算截断 + 冲突隔离） */
+  promptPipeline?: boolean
 }
 
 // ── 传输封装 ────────────────────────────────────────────────────────
