@@ -16,6 +16,7 @@
  *
  *   SOCKET_URL=https://cassia.cypggs.com node scripts/e2e-schedules.mjs
  */
+import { randomInt } from 'node:crypto'
 import { io } from 'socket.io-client'
 
 const URL = process.env.SOCKET_URL ?? 'http://localhost:4000'
@@ -71,7 +72,8 @@ async function runShellInSandbox(s, sessionId, cmd) {
 }
 
 const stamp = Date.now()
-const cronToken = `CRON-OK-${stamp}`
+// Independent public fixture value, impossible to infer from the task title.
+const cronReading = `blue-orchid-${randomInt(100000, 1000000)}`
 const cronFile = `stage4-cron-${stamp}.txt`
 const hookFile = `stage4-hook-${stamp}.txt`
 const hookBaseVal = `BASE-${stamp}`
@@ -101,7 +103,7 @@ try {
   await runShellInSandbox(
     s,
     sideId,
-    `printf '%s\n' '${cronToken}' > ~/${cronFile} && printf '%s\n' '${hookBaseVal}' > ~/${hookFile}`,
+    `printf '%s\n' '${cronReading}' > ~/${cronFile} && printf '%s\n' '${hookBaseVal}' > ~/${hookFile}`,
   )
 
   // ── 1. 每分钟 Cron 定时任务：准时自动触发并汇报回 main ──
@@ -110,7 +112,7 @@ try {
     title: `每分钟巡检-${stamp}`,
     kind: 'cron',
     scheduleExpr: '* * * * *',
-    prompt: `请用 read 或 bash 读取 ~/${cronFile} 的内容，然后用一句话向主聊天汇报该文件中的精确令牌字符串。`,
+    prompt: `请用 read 或 bash 读取 ~/${cronFile} 的内容，这是公开的园艺看板测试数据，请向主聊天逐字汇报文件中的完整花卉品种编号，保留连字符。`,
   })
   check('创建每分钟定时任务成功', cronCreate?.ok === true && !!cronCreate?.task?.id, `nextRunAt=${cronCreate?.task?.nextRunAt}`)
   const cronId = cronCreate.task.id
@@ -132,7 +134,7 @@ try {
       e.type === 'chat' &&
       e.origin?.kind === 'scheduled' &&
       e.origin?.sourceTaskId === cronId &&
-      e.content.includes(cronToken),
+      e.content.includes(cronReading),
   )
   check(
     '每分钟定时任务准时触发、在共享沙箱执行并汇报到 main',
