@@ -10,7 +10,7 @@
 
 CREATE TABLE IF NOT EXISTS public.spaces (
   id TEXT PRIMARY KEY,
-  user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   description TEXT,
   icon TEXT,
@@ -28,7 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_spaces_user
 CREATE TABLE IF NOT EXISTS public.space_runs (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES public.spaces(id) ON DELETE CASCADE,
-  user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
   action TEXT NOT NULL,
   payload_json TEXT NOT NULL DEFAULT '{}',
   prompt TEXT NOT NULL,
@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_space_runs_user
 
 CREATE TABLE IF NOT EXISTS public.scheduled_tasks (
   id TEXT PRIMARY KEY,
-  user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('cron', 'hook')),
   schedule_expr TEXT NOT NULL,
@@ -81,7 +81,7 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
 CREATE TABLE IF NOT EXISTS public.scheduled_task_runs (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES public.scheduled_tasks(id) ON DELETE CASCADE,
-  user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
   trigger_type TEXT NOT NULL CHECK (trigger_type IN ('cron', 'hook_change', 'manual')),
   status TEXT NOT NULL CHECK (status IN ('running', 'reported', 'suppressed', 'unchanged', 'baseline', 'failed')),
   agent_awakened BOOLEAN NOT NULL DEFAULT FALSE,
@@ -107,12 +107,16 @@ ALTER TABLE public.space_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.scheduled_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.scheduled_task_runs ENABLE ROW LEVEL SECURITY;
 
+-- Direct clients may inspect their own records. All mutations go through
+-- the control plane for script checks, redaction and worker ownership.
+DROP POLICY IF EXISTS spaces_owner_all ON public.spaces;
+DROP POLICY IF EXISTS scheduled_tasks_owner_all ON public.scheduled_tasks;
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'spaces' AND policyname = 'spaces_owner_all'
+    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'spaces' AND policyname = 'spaces_owner_select'
   ) THEN
-    CREATE POLICY spaces_owner_all ON public.spaces FOR ALL USING (auth.uid() = user_id);
+    CREATE POLICY spaces_owner_select ON public.spaces FOR SELECT USING (auth.uid() = user_id);
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'space_runs' AND policyname = 'space_runs_owner_select'
@@ -120,9 +124,9 @@ BEGIN
     CREATE POLICY space_runs_owner_select ON public.space_runs FOR SELECT USING (auth.uid() = user_id);
   END IF;
   IF NOT EXISTS (
-    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'scheduled_tasks' AND policyname = 'scheduled_tasks_owner_all'
+    SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'scheduled_tasks' AND policyname = 'scheduled_tasks_owner_select'
   ) THEN
-    CREATE POLICY scheduled_tasks_owner_all ON public.scheduled_tasks FOR ALL USING (auth.uid() = user_id);
+    CREATE POLICY scheduled_tasks_owner_select ON public.scheduled_tasks FOR SELECT USING (auth.uid() = user_id);
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'scheduled_task_runs' AND policyname = 'scheduled_task_runs_owner_select'
