@@ -45,6 +45,8 @@ export interface RuntimeHandle {
   deleteFile(rel: string): Promise<boolean>
   fileExists(rel: string): Promise<boolean>
   listFiles(): Promise<{ path: string; size: number; mtime: number }[]>
+  /** uploads/ 目录当前总字节数（上传配额硬限制用；目录不存在返回 0） */
+  uploadsSize(): Promise<number>
   /**
    * 轻量命令执行（Stage 4 条件型 Hook 轮询与今昔对比复核）：
    * 直接在用户沙箱内以非特权 user 执行，不唤醒 pi、不消耗 LLM token，不注入模型密钥。
@@ -148,6 +150,20 @@ export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> 
         }
         await walk(base, '', 0)
         return out.sort((a, b) => b.mtime - a.mtime)
+      },
+      async uploadsSize() {
+        const fs = await import('node:fs/promises')
+        const dir = localPath(root, scopeDir, 'uploads')
+        let total = 0
+        const walk = async (d: string): Promise<void> => {
+          for (const ent of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
+            const p = `${d}/${ent.name}`
+            if (ent.isDirectory()) await walk(p)
+            else total += (await fs.stat(p)).size
+          }
+        }
+        await walk(dir)
+        return total
       },
       async execCommand() {
         // A local runtime URL does not imply a sandbox on the control-plane host.
@@ -355,6 +371,15 @@ function sandboxHandle(
         }
       }
       return out.sort((a, b) => b.mtime - a.mtime)
+    },
+    async uploadsSize() {
+      try {
+        const entries = await sbx.files.list(`${rootDir}/uploads`, { depth: 4, user: 'user' })
+        return entries.filter((e) => e.type === 'file').reduce((sum, e) => sum + e.size, 0)
+      } catch {
+        // uploads 目录不存在（从未上传过）按 0 计
+        return 0
+      }
     },
     async execCommand(command, cmdOpts) {
       const timeoutMs = Math.max(1_000, Math.min(60_000, cmdOpts?.timeoutMs ?? 15_000))

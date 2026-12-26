@@ -193,6 +193,8 @@ const startWaiters = new Map<string, Set<() => void>>()
 const dormantWaiters = new Map<string, Set<() => void>>()
 
 const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB ?? 100) * 1024 * 1024
+/** 上传磁盘配额：每用户沙箱 uploads/ 目录总量硬上限（Stage 5，服务端强制） */
+const UPLOAD_QUOTA = Number(process.env.UPLOAD_QUOTA_MB ?? 1024) * 1024 * 1024
 
 // ── 沙箱日志回传（CAS-281 Stage 5） ─────────────────────────────────────
 // 控制面侧会话日志环形缓冲：runtime 每秒推 log_batch，断线重连后对账用
@@ -432,6 +434,24 @@ async function uploadFile(
     return json(res, 502, { error: `计算环境不可用：${e instanceof Error ? e.message : e}` })
   }
 
+  // ── Stage 5 硬限制 1：单文件大小（Content-Length 预检，流式上传仍走下面的计数器）
+  const declared = Number(req.headers['content-length'] ?? 0)
+  if (declared > MAX_UPLOAD) {
+    return json(res, 413, { error: `文件超过 ${MAX_UPLOAD / 1024 / 1024}MB 上限` })
+  }
+
+  // ── Stage 5 硬限制 2：磁盘配额（上传前预检已声明大小）
+  try {
+    const used = await rt.handle.uploadsSize()
+    if (used + Math.max(declared, 0) > UPLOAD_QUOTA) {
+      return json(res, 413, {
+        error: `上传空间已用尽（配额 ${UPLOAD_QUOTA / 1024 / 1024}MB，已用 ${(used / 1024 / 1024).toFixed(1)}MB）`,
+      })
+    }
+  } catch {
+    // 配额预检失败不挡上传（写后还有一次强制结算）
+  }
+
   let size = 0
   const counter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctrl) {
@@ -446,8 +466,18 @@ async function uploadFile(
       Readable.toWeb(req).pipeThrough(counter) as ReadableStream<Uint8Array>,
     )
     touchSession(sessionId)
+    // ── Stage 5 硬限制 2 结算：实际落盘字节超配额 → 删掉刚写的文件，不留超限残留
+    const used = await rt.handle.uploadsSize().catch(() => 0)
+    if (used > UPLOAD_QUOTA) {
+      await rt.handle.deleteFile(`uploads/${name}`).catch(() => {})
+      return json(res, 413, {
+        error: `上传超出空间配额（${UPLOAD_QUOTA / 1024 / 1024}MB），已拒绝本次上传`,
+      })
+    }
   } catch (e) {
     req.destroy()
+    // 超限/中断会留半截文件 —— 尽力清掉
+    await rt.handle.deleteFile(`uploads/${name}`).catch(() => {})
     const msg = e instanceof Error ? e.message : String(e)
     return json(res, size > MAX_UPLOAD ? 413 : 502, { error: msg })
   }

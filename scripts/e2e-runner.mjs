@@ -28,6 +28,7 @@ const SUITES = [
   { name: 'e2e-smoke', file: 'e2e-smoke.mjs', smoke: true, timeout: 120_000 },
   { name: 'e2e-persistence', file: 'e2e-persistence.mjs', selfContained: true, timeout: 120_000 },
   { name: 'e2e-vault', file: 'e2e-vault.mjs', timeout: 120_000 },
+  { name: 'e2e-upload-limits', file: 'e2e-upload-limits.mjs', selfContained: true, timeout: 120_000 },
   { name: 'e2e', file: 'e2e.mjs', timeout: 240_000 },
   { name: 'e2e-console', file: 'e2e-console.mjs', timeout: 180_000 },
   { name: 'e2e-isolation', file: 'e2e-isolation.mjs', timeout: 300_000 },
