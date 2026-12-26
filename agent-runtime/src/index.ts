@@ -6,9 +6,10 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, type WebSocket } from 'ws'
 import * as pty from 'node-pty'
-import { nid, type AgentEvent } from '@cassia/shared'
+import { nid, type AgentEvent, type SessionKind } from '@cassia/shared'
 import { FileConflictTracker } from './file-guard.js'
 import { PiClient } from './pi-client.js'
+import { buildSystemPrompt } from './session-prompt.js'
 import { Translator } from './translate.js'
 
 /**
@@ -46,45 +47,6 @@ const THINKING = process.env.PI_THINKING ?? 'off'
 /** pi 工具集增量调整(逗号分隔,如 "+codemode")。默认空 = pi 默认工具 */
 const TOOLS_ADJUST = (process.env.PI_TOOLS_ADJUST ?? '').split(',').map((s) => s.trim()).filter(Boolean)
 
-const BASE_PROMPT = `
-你在一个可视化的 Agent 平台里工作，用户能实时看到你的每一步操作。
-调用工具前先用一句话说明你要做什么以及为什么 —— 这句话会显示在用户的任务时间线上。
-用用户提问所使用的语言作答。
-3 步以上的任务必须用 plan 工具建计划并随进展更新 —— 用户有一个专门的计划面板在盯着它。
-`.trim()
-
-const SHARED_SANDBOX_PROMPT = `
-你运行在用户的个人共享电脑（home 目录）里：用户的多个会话共享同一文件系统、已装工具和浏览器登录态，但每个会话的对话上下文完全独立。
-如果发现文件刚被其他会话修改，先用 read 读取最新版本再编辑，或把本会话的临时产物放到独立文件名/子目录，避免覆盖其他会话的工作。
-`.trim()
-
-const BROWSER_PROMPT = `
-这台机器有图形桌面，用户能在「画面」面板里实时看到它。
-桌面上已经有一个常驻的 Chromium 在跑，CDP 端口是 9222。
-需要浏览网页时，**接管这个实例**，不要另开 headless 浏览器 ——
-只有这个实例的画面用户看得见。用 playwright-core 连上去：
-
-  const { chromium } = require('playwright-core')
-  const browser = await chromium.connectOverCDP('http://localhost:9222')
-  const page = browser.contexts()[0].pages()[0]
-  await page.goto('https://example.com')
-
-playwright-core 是全局安装的，脚本里可能要设 NODE_PATH=$(npm root -g)。
-简单场景也可以直接用 xdotool 操作桌面。
-
-用完**不要调 browser.close()**，那会把用户正看着的浏览器关掉，画面会黑一下。
-但脚本结尾**必须调 \`await browser.disconnect()\`** 再退出 —— CDP 连接会
-撑住 node 事件循环，不断开的话脚本打印完输出也不退出，命令一直挂到超时。
-close 杀浏览器，disconnect 只断开连接，浏览器照常开着。
-`.trim()
-
-function buildSystemPrompt(sharedSandbox?: boolean): string {
-  const parts = [BASE_PROMPT]
-  if (sharedSandbox) parts.push(SHARED_SANDBOX_PROMPT)
-  if (process.env.DISPLAY) parts.push(BROWSER_PROMPT)
-  return parts.join('\n\n')
-}
-
 const SHELL_EXTENSION = fileURLToPath(new URL('../pi-extension/persistent-shell.ts', import.meta.url))
 const PLAN_EXTENSION = fileURLToPath(new URL('../pi-extension/plan.ts', import.meta.url))
 const FILE_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/file-guard.ts', import.meta.url))
@@ -121,6 +83,8 @@ interface AttachOpts {
   env?: Record<string, string>
   sharedSandbox?: boolean
   userId?: string
+  /** 会话语义类型：main（主聊天，注入记忆/人格文件）| side（轻量隔离旁聊） */
+  sessionKind?: SessionKind
 }
 
 const agents = new Map<string, Agent>()
@@ -266,6 +230,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
     ...(agent.opts.env ?? {}),
     CASSIA_SESSION_ID: sessionId,
     ...(agent.opts.sharedSandbox ? { CASSIA_SHARED_SANDBOX: '1' } : {}),
+    ...(agent.opts.sessionKind ? { CASSIA_SESSION_KIND: agent.opts.sessionKind } : {}),
   }
 
   const pi = new PiClient({
@@ -273,7 +238,12 @@ function spawnPi(sessionId: string, agent: Agent): void {
     sessionDir: agent.sessionDir,
     model: agent.opts.model ?? MODEL,
     thinking: THINKING,
-    systemPromptAppend: buildSystemPrompt(agent.opts.sharedSandbox),
+    systemPromptAppend: buildSystemPrompt({
+      sharedSandbox: agent.opts.sharedSandbox,
+      sessionKind: agent.opts.sessionKind,
+      cwd: agent.cwd,
+      hasDisplay: !!process.env.DISPLAY,
+    }),
     env: childEnv,
     extensions,
     toolsAdjust: TOOLS_ADJUST,
@@ -286,7 +256,11 @@ function spawnPi(sessionId: string, agent: Agent): void {
   })
   pi.on('stderr', (s: string) => console.error(`[pi ${sessionId}]`, s.trimEnd()))
   pi.on('error', (e: Error) => console.error(`[pi ${sessionId}] spawn error:`, e.message))
-  pi.on('ready', () => console.log(`[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox}`))
+  pi.on('ready', () =>
+    console.log(
+      `[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} kind=${agent.opts.sessionKind ?? 'legacy'}`,
+    ),
+  )
   pi.on('exit', (code: number | null) => {
     console.error(`[pi ${sessionId}] exited with ${code}`)
     agent.activeFileTools.clear()
@@ -468,6 +442,7 @@ const wss = new WebSocketServer({ server, path: '/ws' })
 
 wss.on('connection', (ws, req) => {
   let sessionId: string | null = null
+  let closedBySessionClose = false
 
   const want = process.env.RUNTIME_AUTH_TOKEN
   const subprotocol = req.headers['sec-websocket-protocol']
@@ -502,6 +477,7 @@ wss.on('connection', (ws, req) => {
       token?: string
       sharedSandbox?: boolean
       userId?: string
+      sessionKind?: SessionKind
       data?: string
       cols?: number
       rows?: number
@@ -513,6 +489,7 @@ wss.on('connection', (ws, req) => {
     }
 
     try {
+      if (closedBySessionClose) return
       if (msg.type === 'attach') {
         if (want && !authed && msg.token === want) markAuthed()
         if (want && !authed) {
@@ -528,15 +505,19 @@ wss.on('connection', (ws, req) => {
           env: msg.env,
           sharedSandbox: msg.sharedSandbox,
           userId: msg.userId,
+          sessionKind: msg.sessionKind === 'main' || msg.sessionKind === 'side' ? msg.sessionKind : undefined,
         }).clients.add(ws)
-        console.log(`[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox})`)
+        console.log(`[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'})`)
         return
       }
 
       if (!sessionId || !authed) return
 
       if (msg.type === 'session_close') {
-        closeSessionResources(sessionId)
+        const closingId = sessionId
+        closedBySessionClose = true
+        sessionId = null
+        closeSessionResources(closingId)
         return
       }
 
