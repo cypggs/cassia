@@ -1,10 +1,20 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AgentEvent, SandboxUpdateEvent, TerminalDetail, TextEditorDetail, ToolUsedEvent } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalAuditRecord,
+  MemoryFileEntry,
+  MemoryFileName,
+  SandboxUpdateEvent,
+  TerminalDetail,
+  TextEditorDetail,
+  ToolUsedEvent,
+} from '@cassia/shared'
 import { SOCKET_URL } from '@/lib/useCassia'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n, type I18nKey } from '@/lib/i18n'
+import { ApprovalAuditView, MemoryView } from './MemoryPanel'
 
 /**
  * 右侧：Agent 的计算环境。
@@ -17,7 +27,7 @@ import { useI18n, type I18nKey } from '@/lib/i18n'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -27,12 +37,37 @@ export interface ConsoleOps {
   consoleClose: (sessionId: string) => void
 }
 
+export interface Stage3PanelOps {
+  memoryFilesEnabled?: boolean
+  approvalGateEnabled?: boolean
+  memoryFiles: MemoryFileEntry[]
+  memoryRevision: number
+  loadMemoryFiles: () => Promise<{ ok: boolean; files?: MemoryFileEntry[]; error?: string }>
+  saveMemoryFile: (name: MemoryFileName, content: string) => Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }>
+  deleteMemoryFile: (name: MemoryFileName) => Promise<{ ok: boolean; error?: string }>
+  resetMemoryFile: (name: MemoryFileName) => Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }>
+  approvalAudits: ApprovalAuditRecord[]
+  pendingApprovalCount: number
+  refreshApprovals: (sessionOnly?: boolean) => void
+}
+
 export function ComputerPanel({
   events,
   sessionId,
   sandboxShared,
   stickySharedSandbox,
   onClose,
+  memoryFilesEnabled,
+  approvalGateEnabled,
+  memoryFiles,
+  memoryRevision,
+  loadMemoryFiles,
+  saveMemoryFile,
+  deleteMemoryFile,
+  resetMemoryFile,
+  approvalAudits,
+  pendingApprovalCount,
+  refreshApprovals,
   ...consoleOps
 }: {
   events: AgentEvent[]
@@ -40,7 +75,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps) {
+} & ConsoleOps & Stage3PanelOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -53,18 +88,36 @@ export function ComputerPanel({
     <div className="panel computer">
       <div className="panel-head">
         <div className="tabs">
-          <button className={tab === 'screen' ? 'tab on' : 'tab'} onClick={() => setTab('screen')}>
+          <button className={tab === 'screen' ? 'tab on' : 'tab'} data-tab="screen" onClick={() => setTab('screen')}>
             {t('tab.screen')}
           </button>
-          <button className={tab === 'terminal' ? 'tab on' : 'tab'} onClick={() => setTab('terminal')}>
+          <button className={tab === 'terminal' ? 'tab on' : 'tab'} data-tab="terminal" onClick={() => setTab('terminal')}>
             {t('tab.terminal')}
           </button>
-          <button className={tab === 'console' ? 'tab on' : 'tab'} onClick={() => setTab('console')}>
+          <button className={tab === 'console' ? 'tab on' : 'tab'} data-tab="console" onClick={() => setTab('console')}>
             {t('tab.console')}
           </button>
-          <button className={tab === 'files' ? 'tab on' : 'tab'} onClick={() => setTab('files')}>
+          <button className={tab === 'files' ? 'tab on' : 'tab'} data-tab="files" onClick={() => setTab('files')}>
             {t('tab.files')}
           </button>
+          {memoryFilesEnabled !== false && (
+            <button className={tab === 'memory' ? 'tab on' : 'tab'} data-tab="memory" onClick={() => setTab('memory')}>
+              {t('tab.memory')}
+            </button>
+          )}
+          {approvalGateEnabled !== false && (
+            <button
+              className={tab === 'audit' ? 'tab on' : 'tab'}
+              data-tab="audit"
+              onClick={() => {
+                setTab('audit')
+                refreshApprovals(false)
+              }}
+            >
+              {t('tab.audit')}
+              {pendingApprovalCount > 0 && <span className="tab-badge">{pendingApprovalCount}</span>}
+            </button>
+          )}
         </div>
         {onClose && (
           <button className="pc-close" onClick={onClose} title={t('mobile.close')}>
@@ -105,6 +158,28 @@ export function ComputerPanel({
         <div className={tab === 'files' ? 'view' : 'view off'}>
           <FilesView events={events} sessionId={sessionId} shared={isShared} />
         </div>
+        {memoryFilesEnabled !== false && (
+          <div className={tab === 'memory' ? 'view' : 'view off'}>
+            <MemoryView
+              active={tab === 'memory'}
+              files={memoryFiles}
+              revision={memoryRevision}
+              onLoad={loadMemoryFiles}
+              onSave={saveMemoryFile}
+              onDelete={deleteMemoryFile}
+              onReset={resetMemoryFile}
+            />
+          </div>
+        )}
+        {approvalGateEnabled !== false && (
+          <div className={tab === 'audit' ? 'view' : 'view off'}>
+            <ApprovalAuditView
+              audits={approvalAudits}
+              sessionId={sessionId}
+              onRefresh={refreshApprovals}
+            />
+          </div>
+        )}
       </div>
     </div>
   )
