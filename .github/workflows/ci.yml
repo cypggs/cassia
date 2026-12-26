@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# CAS-281 Stage 5：CI 门 —— 红了不许合。
+# 三层：
+#   unit   类型检查 + 单元测试（无外部依赖，永远跑）
+#   smoke  控制面 + 真实 agent-runtime + 故意配错的模型 —— 全链路除 LLM 外真实，
+#          断言事件流转、日志回传拿到真实 pi 报错、看门狗自愈（无密钥，永远跑）
+#   live   全量核心套件打真实沙箱 + 真实模型（需仓库 Secrets，缺省跳过不挡 PR）
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: pnpm install --frozen-lockfile
+      - name: typecheck
+        run: pnpm typecheck
+      - name: unit tests
+        run: pnpm test:unit
+
+  smoke:
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: pnpm install --frozen-lockfile
+      # node-pty 原生模块：模板镜像里预编译，CI 裸机要现 build
+      - name: rebuild node-pty
+        run: npm rebuild node-pty
+      - name: start agent-runtime
+        env:
+          WORKSPACE: ${{ runner.temp }}/cassia-ws
+          PI_MODEL: deepseek/deepseek-flash
+          # 冒烟不用等默认 60s 的看门狗轮询
+          PI_WATCHDOG_MS: '10000'
+        run: |
+          mkdir -p "$WORKSPACE"
+          pnpm dev:runtime > runtime.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8330/healthz && break || sleep 1
+          done
+      - name: start socket-server（故意配错的模型 → pi 真实报错）
+        env:
+          AGENT_RUNTIME_URL: http://localhost:8330
+          WORKSPACE: ${{ runner.temp }}/cassia-ws
+          PI_MODEL: ci-invalid-provider/invalid-model
+          SOCKET_PORT: '4000'
+        run: |
+          (cd socket-server && npx tsx src/index.ts > ../socket.log 2>&1) &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:4000/healthz && break || sleep 1
+          done
+      - name: e2e smoke
+        env:
+          SOCKET_URL: http://localhost:4000
+        run: node scripts/e2e-smoke.mjs
+      - name: 服务日志（失败时定位用）
+        if: always()
+        run: |
+          echo '── runtime.log ──'; tail -50 runtime.log || true
+          echo '── socket.log ──'; tail -50 socket.log || true
+
+  live:
+    needs: smoke
+    runs-on: ubuntu-latest
+    steps:
+      - id: secrets-check
+        env:
+          HAS_LIVE_SECRETS: ${{ secrets.E2E_SOCKET_URL != '' }}
+        run: echo "has=${HAS_LIVE_SECRETS}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.secrets-check.outputs.has == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.secrets-check.outputs.has == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: pnpm/action-setup@v4
+        if: steps.secrets-check.outputs.has == 'true'
+        with:
+          version: 10
+      - if: steps.secrets-check.outputs.has == 'true'
+        run: pnpm install --frozen-lockfile
+      # 仓库配好 E2E_SOCKET_URL 才跑全量（真实沙箱 + 真实模型）；否则整 job 跳过，不挡 PR
+      - name: 全量核心套件（SOCKET_URL 指向预览环境）
+        if: steps.secrets-check.outputs.has == 'true'
+        env:
+          SOCKET_URL: ${{ secrets.E2E_SOCKET_URL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+        run: pnpm test:e2e
