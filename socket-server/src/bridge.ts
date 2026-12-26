@@ -1,6 +1,12 @@
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
-import type { AgentEvent, SessionKind } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalOutcome,
+  ApprovalSpec,
+  MemoryFileName,
+  SessionKind,
+} from '@cassia/shared'
 
 /**
  * 控制面 ↔ 沙箱内 agent-runtime 的连接。
@@ -14,22 +20,49 @@ import type { AgentEvent, SessionKind } from '@cassia/shared'
 export interface BridgeOptions {
   headers?: Record<string, string>
   model?: string
-  /**
-   * 下发给沙箱内 pi 的环境变量（provider key）。
-   *
-   * 密钥不烤进镜像，也不靠 E2B 创建时的 `envs` —— 那条路依赖 start_cmd
-   * 与环境注入的先后顺序，不保证。走 attach 就没有这个时序窗口，
-   * 而且同一个镜像可以服务不同 provider 的会话。
-   */
+  /** 下发给沙箱内 pi 的环境变量（provider key）。 */
   env?: Record<string, string>
   /** 发给 runtime WS 的鉴权 token（agent-runtime 的 RUNTIME_AUTH_TOKEN） */
   token?: string
-  /** 是否运行在共享沙箱模式（一用户一沙箱，默认 home 目录、按 sessionId 隔离 pi 会话目录） */
+  /** 是否运行在共享沙箱模式 */
   sharedSandbox?: boolean
   /** 所属用户键（本地开发模式下用于区分不同用户的共享目录） */
   userId?: string
   /** 会话语义类型：main | side（MAIN_SIDE_CHAT=0 时省略） */
   sessionKind?: SessionKind
+  /** Stage 3 feature flags */
+  approvalGate?: boolean
+  memoryFiles?: boolean
+  steerControlPlane?: boolean
+  approvalTimeoutMs?: number
+}
+
+export interface BridgeApprovalRequest {
+  approvalId: string
+  toolCallId: string
+  spec: ApprovalSpec
+  timeoutMs: number
+}
+
+export interface BridgeApprovalResult {
+  approvalId: string
+  specHash?: string
+  toolCallId?: string
+  outcome: ApprovalOutcome
+  summary?: string
+}
+
+export interface BridgeCircuitBroken {
+  approvalId: string
+  toolCallId: string
+  spec: ApprovalSpec
+  reason: string
+}
+
+export interface BridgeSteerAck {
+  steerId: string
+  ok: boolean
+  disposition?: string
 }
 
 export class RuntimeBridge extends EventEmitter {
@@ -57,8 +90,6 @@ export class RuntimeBridge extends EventEmitter {
     ws.on('open', () => {
       this.retry = 0
       this.waitingPong = false
-      // 先认领会话，runtime 才知道把这条连接的指令和事件归到哪个 pi 进程。
-      // 本机开发时多个会话共用一个 runtime，不认领就会串台。
       ws.send(JSON.stringify({
         type: 'attach',
         sessionId: this.sessionId,
@@ -68,24 +99,74 @@ export class RuntimeBridge extends EventEmitter {
         sharedSandbox: this.opts.sharedSandbox,
         userId: this.opts.userId,
         sessionKind: this.opts.sessionKind,
+        approvalGate: this.opts.approvalGate,
+        memoryFiles: this.opts.memoryFiles,
+        steerControlPlane: this.opts.steerControlPlane,
+        approvalTimeoutMs: this.opts.approvalTimeoutMs,
       }))
       this.startHeartbeat()
       this.emit('open')
     })
 
     ws.on('message', (raw) => {
-      // 任何下行数据都证明连接是活的
       this.waitingPong = false
-      let msg: { type?: string; event?: AgentEvent; data?: string; code?: number }
+      let msg: {
+        type?: string
+        event?: AgentEvent
+        data?: string
+        code?: number
+        approvalId?: string
+        toolCallId?: string
+        spec?: ApprovalSpec
+        specHash?: string
+        timeoutMs?: number
+        outcome?: ApprovalOutcome
+        summary?: string
+        reason?: string
+        steerId?: string
+        ok?: boolean
+        disposition?: string
+        file?: MemoryFileName
+      }
       try {
         msg = JSON.parse(raw.toString())
       } catch {
         return
       }
       if (msg.type === 'event' && msg.event) this.emit('event', msg.event)
-      // console 帧是用户独立 shell 的原始字节/退出码，转发给 Socket.IO 层
       else if (msg.type === 'console' && typeof msg.data === 'string') this.emit('console', msg.data)
       else if (msg.type === 'console_exit') this.emit('console_exit', msg.code ?? 0)
+      else if (msg.type === 'approval_request' && msg.approvalId && msg.spec) {
+        this.emit('approval_request', {
+          approvalId: msg.approvalId,
+          toolCallId: msg.toolCallId ?? '',
+          spec: msg.spec,
+          timeoutMs: Number(msg.timeoutMs) || 60_000,
+        } satisfies BridgeApprovalRequest)
+      } else if (msg.type === 'approval_result' && msg.approvalId && msg.outcome) {
+        this.emit('approval_result', {
+          approvalId: msg.approvalId,
+          specHash: msg.specHash,
+          toolCallId: msg.toolCallId,
+          outcome: msg.outcome,
+          summary: msg.summary,
+        } satisfies BridgeApprovalResult)
+      } else if (msg.type === 'approval_circuit_broken' && msg.approvalId && msg.spec) {
+        this.emit('approval_circuit_broken', {
+          approvalId: msg.approvalId,
+          toolCallId: msg.toolCallId ?? '',
+          spec: msg.spec,
+          reason: msg.reason ?? '熔断拦截',
+        } satisfies BridgeCircuitBroken)
+      } else if (msg.type === 'steer_ack' && msg.steerId) {
+        this.emit('steer_ack', {
+          steerId: msg.steerId,
+          ok: msg.ok === true,
+          disposition: msg.disposition,
+        } satisfies BridgeSteerAck)
+      } else if (msg.type === 'memory_file_changed' && msg.file) {
+        this.emit('memory_file_changed', msg.file)
+      }
     })
     ws.on('pong', () => {
       this.waitingPong = false
@@ -95,26 +176,16 @@ export class RuntimeBridge extends EventEmitter {
     ws.on('close', () => {
       this.stopHeartbeat()
       if (this.closed) return
-      // 连不上了（沙箱被外部暂停/回收的 502 循环）——重连没有指望，
-      // 上报给控制面走「标记休眠 → 下条消息唤醒」的路，不要在这里空转到永远
-      // （线上踩过：沙箱被 E2B 超时暂停后这里 502 循环几小时，会话假活）。
       if (++this.retry > MAX_RETRY) {
         this.emit('unreachable')
         return
       }
-      // 1s → 2s → 4s … 封顶 10s
       const delay = Math.min(1000 * 2 ** (this.retry - 1), 10_000)
       this.emit('warn', `runtime 连接断开，${delay}ms 后重试`)
       this.timer = setTimeout(() => this.connect(), delay)
     })
   }
 
-  /**
-   * 心跳探活。TCP 半开连接（对端消失但没有 RST —— 沙箱 pause/resume 后的
-   * 典型状态）不会触发 close，write 进去的字节进黑洞，不重连永远好不了。
-   * ping/pong 是 ws 自带的探活：一个周期没 pong 就 terminate，
-   * close 事件会带我们走进上面的重连逻辑。
-   */
   private startHeartbeat(): void {
     this.stopHeartbeat()
     this.heartbeat = setInterval(() => {
@@ -144,8 +215,17 @@ export class RuntimeBridge extends EventEmitter {
     return this.send({ type: 'prompt', text })
   }
 
-  steer(text: string): boolean {
-    return this.send({ type: 'steer', text })
+  steer(text: string, steerId?: string): boolean {
+    return this.send({ type: 'steer', text, ...(steerId ? { steerId } : {}) })
+  }
+
+  approvalDecision(payload: {
+    approvalId: string
+    decision: 'approve' | 'deny'
+    specHash: string
+    reason?: string
+  }): boolean {
+    return this.send({ type: 'approval_decision', ...payload })
   }
 
   abort(): boolean {
@@ -181,12 +261,5 @@ export class RuntimeBridge extends EventEmitter {
   }
 }
 
-/** 心跳周期。两个周期（30s）没 pong 就判半开，terminate 重连 */
 const HEARTBEAT_MS = 15_000
-/**
- * 连续重连失败的上限（~25 秒：1+2+4+8+10）。
- * 冷启动由 waitHealthy 兜底过第一道，bridge 建起来之后的 502 只有一种
- * 解释：沙箱没了。判错了也不要紧 —— 标记休眠后下条消息走 resume
- * （connect 自动唤醒），代价只是一次无害的暂停/恢复。
- */
 const MAX_RETRY = 6

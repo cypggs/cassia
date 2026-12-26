@@ -41,6 +41,9 @@ export interface RuntimeHandle {
   /** 附件通道：工作区根内的相对路径读写与列表 */
   writeFile(rel: string, data: Buffer | ReadableStream<Uint8Array>): Promise<void>
   readFile(rel: string): Promise<ReadableStream<Uint8Array>>
+  readTextFile(rel: string): Promise<string | null>
+  deleteFile(rel: string): Promise<boolean>
+  fileExists(rel: string): Promise<boolean>
   listFiles(): Promise<{ path: string; size: number; mtime: number }[]>
 }
 
@@ -92,6 +95,32 @@ export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> 
       async readFile(rel) {
         const fs = await import('node:fs/promises')
         return bufferStream(await fs.readFile(localPath(root, scopeDir, rel)))
+      },
+      async readTextFile(rel) {
+        const fs = await import('node:fs/promises')
+        try {
+          return await fs.readFile(localPath(root, scopeDir, rel), 'utf8')
+        } catch {
+          return null
+        }
+      },
+      async deleteFile(rel) {
+        const fs = await import('node:fs/promises')
+        try {
+          await fs.rm(localPath(root, scopeDir, rel), { force: true })
+          return true
+        } catch {
+          return false
+        }
+      },
+      async fileExists(rel) {
+        const fs = await import('node:fs/promises')
+        try {
+          await fs.access(localPath(root, scopeDir, rel))
+          return true
+        } catch {
+          return false
+        }
       },
       async listFiles() {
         const fs = await import('node:fs/promises')
@@ -255,6 +284,28 @@ function sandboxHandle(
     },
     async readFile(rel) {
       return sbx.files.read(`${rootDir}/${rel}`, { format: 'stream', user: 'user' })
+    },
+    async readTextFile(rel) {
+      try {
+        return await sbx.files.read(`${rootDir}/${rel}`, { format: 'text', user: 'user' })
+      } catch {
+        return null
+      }
+    },
+    async deleteFile(rel) {
+      try {
+        await sbx.files.remove(`${rootDir}/${rel}`, { user: 'user' })
+        return true
+      } catch {
+        return false
+      }
+    },
+    async fileExists(rel) {
+      try {
+        return await sbx.files.exists(`${rootDir}/${rel}`, { user: 'user' })
+      } catch {
+        return false
+      }
     },
     async listFiles() {
       if (!sharedSandbox) {
