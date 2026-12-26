@@ -41,7 +41,7 @@ test('Space HTML sandbox builder injects strict CSP, strips author CSP/base, esc
       <base href="https://evil.example/">
     </head><body><div id="app">secret sk-live1234567890abcdef</div></body></html>`,
     data: {
-      note: 'Bearer supersecrettoken12345',
+      note: 'Bearer supersecrettoken12345 token=secretval987654',
       apiKey: 'sk-should-not-leak-999999',
       nested: { items: ['ok', 'e2b_040e085c885abd90d826'] },
       xss: '</script><script>alert(1)</script>',
@@ -54,6 +54,7 @@ test('Space HTML sandbox builder injects strict CSP, strips author CSP/base, esc
   const cleanData = redactSecretsDeep(space.data)
   assert.equal((cleanData as Record<string, unknown>).apiKey, '***')
   assert.ok(!JSON.stringify(cleanData).includes('supersecrettoken12345'))
+  assert.ok(!JSON.stringify(cleanData).includes('secretval987654'))
   assert.ok(!JSON.stringify(cleanData).includes('040e085c885abd90d826'))
 
   const srcDoc = buildSandboxedSpaceSrcDoc({

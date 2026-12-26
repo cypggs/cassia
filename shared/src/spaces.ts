@@ -91,7 +91,7 @@ export function redactSecretString(raw: string, maxLen = 16_000): string {
     .replace(/\b(AKIA[0-9A-Z]{6})[0-9A-Z]{6,}\b/g, '$1***')
     .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***')
     .replace(
-      /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|x-api-key)\s*[:=]\s*['"]?)[^\s'",&;]{4,}/gi,
+      /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|x-api-key)\s*[:=]\s*['"]?)[^\s'",&;]{4,}/gi,
       '$1***',
     )
     .replace(/(https?:\/\/[^:@/\s]+:)[^@/\s]+@/gi, '$1***@')
