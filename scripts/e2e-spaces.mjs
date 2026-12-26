@@ -96,8 +96,9 @@ try {
     sideId,
     `请立刻调用 \`space_create\` 工具创建一个名为「${boardTitle}」的交互式 HTML 空间（图标 📊）：
 1. 初始 data 包含 {"quotaUsed": 12, "quotaLimit": 100, "todos": [{"text": "初始化看板", "done": true}]}；
-2. HTML 使用自包含内联 CSS 与 JS，通过 \`window.cassiaSpace.getData()\` 渲染列表和额度进度条，监听 \`window.cassiaSpace.onUpdate(s => render(s.data))\` 自动刷新，并提供输入框和按钮调用 \`window.cassiaSpace.submit('add_todo', { text }, '添加待办并更新统计')\`；
-3. 创建完成后简短回复空间 ID。`,
+2. HTML 使用自包含内联 CSS 与 JS，通过 \`window.cassiaSpace.getData()\` 同步获取 data 直接渲染列表和额度进度条（getData 不返回 Promise，初始化用 render(window.cassiaSpace.getData())），监听 \`window.cassiaSpace.onUpdate(s => render(s.data))\` 自动刷新，并提供输入框和按钮调用 \`window.cassiaSpace.submit('add_todo', { text }, '添加待办并更新统计')\`；
+3. 请为待办输入框使用 id="newTodo"，提交按钮使用 id="addTodo"，待办文字按原文显示。
+4. 创建完成后简短回复空间 ID。`,
   )
 
   const listAfterCreate = await emit(s, 'space_list', {})
@@ -182,6 +183,11 @@ try {
       pushReceived,
     `runStatus=${finalRun?.status} rev=${revBeforeAction}→${finalSpace?.revision} push=${pushReceived}`,
   )
+
+  if (process.env.E2E_BROWSER === '1') {
+    const { verifySpaceBrowser } = await import('./verify-space-browser.mjs')
+    await verifySpaceBrowser(createdSpaceId, 'Review weekly quota ' + stamp, process.env.WEB_URL ?? URL)
+  }
 
   // ── 4. 不存在 / 越权 ID 拒绝访问 ──
   log('[4/4] 校验未知/越权空间 ID 拒绝读写与派发…')

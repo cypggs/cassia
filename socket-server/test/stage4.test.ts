@@ -362,6 +362,14 @@ test('Stage4Manager Spaces loop: submit action -> background agent calls space_s
       },
     })
 
+    const broken = await mgr.handleToolRpc('user-a', 'side-a', {
+      callId: 'invalid', tool: 'space_create',
+      args: { title: 'Broken', html: '<script>window.cassiaSpace.getData().then(render)</script>' },
+    }) as { ok: boolean; error?: string }
+    assert.equal(broken.ok, false)
+    assert.match(broken.error!, /同步读取/)
+    assert.equal((await mgr.listSpaces('user-a')).length, 0)
+
     // User A creates Space via Tool RPC
     const created = (await mgr.handleToolRpc('user-a', undefined, {
       callId: 'c0',

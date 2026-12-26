@@ -1247,6 +1247,15 @@ export class Stage4Manager {
     const owner = ownerOf(ownerUserId)
     const args = req.args ?? {}
 
+    // A common generation error aborts initialization before onUpdate is registered.
+    // Return actionable feedback to pi so it can correct the document in this turn.
+    if (req.tool.startsWith('space_') && typeof args.html === 'string' &&
+        /\bcassiaSpace\s*\.\s*get(?:Data|Space|Runs)\s*\(\s*\)\s*\.\s*then\s*\(/.test(args.html)) {
+      return {
+        ok: false,
+        error: '请修正 HTML 后重试。getData()、getSpace()、getRuns() 均为同步读取，不能使用 .then()。初始化用 render(window.cassiaSpace.getData())，更新用 window.cassiaSpace.onUpdate(s => render(s.data))。',
+      }
+    }
     switch (req.tool) {
       case 'space_create':
         return this.createSpace(owner, {
