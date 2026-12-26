@@ -109,6 +109,12 @@ function upsertScheduleRun(list: ScheduledTaskRunRecord[], run: ScheduledTaskRun
  *   - `approvalAudits`：审批与熔断审计记录，随 `approval_audit_updated` 实时刷新；
  *   - `memoryFiles` / `memoryRevision`：共享 home 下 SOUL/USER/MEMORY 文件 CRUD 与变更通知。
  */
+export interface VaultSecretMeta {
+  name: string
+  createdAt: number
+  updatedAt: number
+}
+
 /** 成本看板汇总（get_usage_summary 应答；类型与 commercial/store.ts 对齐） */
 export interface UsageRecordItem {
   id: string
@@ -753,6 +759,48 @@ export function useCassia() {
     })
   }, [])
 
+  // ── Stage 5：凭据保险箱（用户级；agent 侧只能经 vault_inject 受控注入） ──
+  const [vaultSecrets, setVaultSecrets] = useState<VaultSecretMeta[]>([])
+  const loadVault = useCallback((): Promise<VaultSecretMeta[]> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve([])
+    return new Promise((resolve) => {
+      s.emit('vault_list', {}, (res: { ok?: boolean; secrets?: VaultSecretMeta[] }) => {
+        const list = res?.ok && Array.isArray(res.secrets) ? res.secrets : []
+        setVaultSecrets(list)
+        resolve(list)
+      })
+    })
+  }, [])
+
+  const saveVaultSecret = useCallback(
+    (name: string, value: string): Promise<{ ok: boolean; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: '未连接' })
+      return new Promise((resolve) => {
+        s.emit('vault_put', { name, value }, (res: { ok?: boolean; error?: string }) => {
+          if (res?.ok) void loadVault()
+          resolve({ ok: res?.ok === true, error: res?.error })
+        })
+      })
+    },
+    [loadVault],
+  )
+
+  const deleteVaultSecret = useCallback(
+    (name: string): Promise<boolean> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve(false)
+      return new Promise((resolve) => {
+        s.emit('vault_delete', { name }, (res: { ok?: boolean }) => {
+          if (res?.ok) void loadVault()
+          resolve(res?.ok === true)
+        })
+      })
+    },
+    [loadVault],
+  )
+
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
@@ -983,6 +1031,7 @@ export function useCassia() {
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,
     logs, loadLogs,
     usageSummary, loadUsageSummary,
+    vaultSecrets, loadVault, saveVaultSecret, deleteVaultSecret,
     wallet, sessionCredits, createCheckout, refreshWallet,
     rechargeOpen, setRechargeOpen, loadError,
   }

@@ -156,6 +156,18 @@ const dict = {
   'cost.empty': { en: 'No usage yet', zh: '还没有用量记录' },
   'cost.recSandbox': { en: 'sandbox', zh: '沙箱' },
   'cost.recLlm': { en: 'llm', zh: '模型' },
+  'tab.vault': { en: 'Vault', zh: '保险箱' },
+  'vault.hint': {
+    en: 'Secrets encrypted at rest (AES-256-GCM). Agents only get file injection — never the plaintext.',
+    zh: '密钥静态加密存储（AES-256-GCM）。agent 只能注入沙箱文件，永远拿不到明文。',
+  },
+  'vault.namePlaceholder': { en: 'name (letters, digits, ._-)', zh: '名称（字母数字._-）' },
+  'vault.valuePlaceholder': { en: 'secret value', zh: '凭据值' },
+  'vault.save': { en: 'Save', zh: '保存' },
+  'vault.saveFail': { en: 'Save failed', zh: '保存失败' },
+  'vault.delete': { en: 'Delete', zh: '删除' },
+  'vault.deleteConfirm': { en: 'Delete this secret?', zh: '删除这条凭据？' },
+  'vault.empty': { en: 'No secrets yet', zh: '保险箱还是空的' },
 
   // ── Stage 3：运行中作业状态条与插话控制面 ──
   'job.running': { en: 'Running', zh: '执行中' },

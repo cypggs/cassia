@@ -41,6 +41,8 @@ export interface BridgeOptions {
   schedulerEnabled?: boolean
   /** Stage 5：浏览器登录墙检测上报开关 */
   browserGuard?: boolean
+  /** Stage 5：凭据保险箱工具开关 */
+  vaultEnabled?: boolean
 }
 
 export interface BridgeToolRpcRequest {
@@ -127,6 +129,7 @@ export class RuntimeBridge extends EventEmitter {
         spacesEnabled: this.opts.spacesEnabled,
         schedulerEnabled: this.opts.schedulerEnabled,
         browserGuard: this.opts.browserGuard,
+        vaultEnabled: this.opts.vaultEnabled,
       }))
       this.startHeartbeat()
       this.emit('open')

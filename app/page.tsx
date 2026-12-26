@@ -705,6 +705,10 @@ function Workspace({
         loadLogs={os.loadLogs}
         usageSummary={os.usageSummary}
         loadUsageSummary={os.loadUsageSummary}
+        vaultSecrets={os.vaultSecrets}
+        loadVault={os.loadVault}
+        saveVaultSecret={os.saveVaultSecret}
+        deleteVaultSecret={os.deleteVaultSecret}
         memoryFiles={os.memoryFiles}
         memoryRevision={os.memoryRevision}
         loadMemoryFiles={os.loadMemoryFiles}

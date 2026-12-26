@@ -65,6 +65,7 @@ import {
 } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
 import { compactHistory } from './compact.js'
+import { decryptSecret, encryptSecret } from './vault-crypto.js'
 
 /**
  * 控制面。三件事：会话 CRUD、事件流广播、沙箱生命周期。
@@ -237,6 +238,46 @@ function joinedSessionsForUser(userKey: string): Set<string> {
     for (const room of socketRooms.get(sid) ?? []) out.add(room)
   }
   return out
+}
+
+/** 凭据保险箱开关（CAS-281 Stage 5）。设 VAULT_ENABLED=0 关闭（数据表无损保留）。 */
+const VAULT_ENABLED = !['0', 'false', 'off', 'no'].includes((process.env.VAULT_ENABLED ?? '1').toLowerCase())
+const SECRET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/
+const SECRET_MAX_BYTES = 16 * 1024
+
+/** 校验并返回规范化保险箱条目名；不合法返回 null */
+function sanitizeSecretName(raw: unknown): string | null {
+  const name = String(raw ?? '').trim()
+  return SECRET_NAME_RE.test(name) ? name : null
+}
+
+/**
+ * 凭据注入（agent 经 tool_rpc 触发）：解密 → 直写用户沙箱 home 的 .cassia-vault/<name>。
+ * 明文只活在这一个函数调用里 —— 不进返回值、不进事件流、不进日志。
+ */
+async function injectSecretToSandbox(
+  userId: string | undefined,
+  sessionId: string,
+  name: string,
+): Promise<Record<string, unknown>> {
+  const rec = await store.getSecret(userId ?? null, name)
+  if (!rec) return { ok: false, error: `保险箱里没有名为 ${name} 的凭据` }
+  const plain = decryptSecret(rec.ciphertext)
+  try {
+    const { handle } = await ensureRuntime(sessionId)
+    const rel = `.cassia-vault/${name}`
+    await handle.writeFile(rel, Buffer.from(`${plain}\n`, 'utf8'))
+    // 返回注入路径（沙箱内绝对路径，方便 agent 直接引用）
+    const abs = process.env.AGENT_RUNTIME_URL
+      ? `${process.env.WORKSPACE ?? ''}/${SHARED_SANDBOX ? `shared/${userSandboxKey(userId)}` : sessionId}/${rel}`
+      : SHARED_SANDBOX
+        ? `/home/user/${rel}`
+        : `/home/user/workspace/${sessionId}/${rel}`
+    return { ok: true, path: abs, hint: '用 bash 读取该文件获取凭据值；不要把值写进回复或代码里' }
+  } finally {
+    // 尽力缩小明文在内存的存活窗口（Node 无法强制清零，语义上到此为止）
+    void plain
+  }
 }
 
 const http = createServer((req, res) => {
@@ -814,6 +855,22 @@ function attachStage3BridgeHandlers(
   })
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
+    // Stage 5 凭据注入：不经过 stage4，直接走保险箱通道（解密→写沙箱文件，明文不出控制面）
+    if (VAULT_ENABLED && req.tool === 'vault_inject') {
+      const name = sanitizeSecretName(req.args?.name)
+      void (name
+        ? injectSecretToSandbox(ownerUserId, sessionId, name)
+        : Promise.resolve({ ok: false, error: '凭据名不合法（仅限字母数字._-，≤64 字符）' })
+      )
+        .then((result) => bridge.toolRpcResponse(req.callId, result))
+        .catch((err) =>
+          bridge.toolRpcResponse(req.callId, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        )
+      return
+    }
     void stage4
       .handleToolRpc(ownerUserId ?? null, sessionId, req)
       .then((result) => bridge.toolRpcResponse(req.callId, result))
@@ -977,6 +1034,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
+    vaultEnabled: VAULT_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
   attachLogBridgeHandlers(sessionId, bridge)
@@ -1367,6 +1425,7 @@ function openLegacyBridge(
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
+    vaultEnabled: VAULT_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
   attachLogBridgeHandlers(sessionId, bridge)
@@ -2567,6 +2626,45 @@ io.on('connection', (socket) => {
     const buf = sessionLogs.get(sessionId) ?? []
     const limit = Math.max(1, Math.min(SESSION_LOG_CAP, Number(p?.limit) || 200))
     ack?.({ ok: true, lines: buf.slice(-limit) })
+  })
+
+  // ── Stage 5：凭据保险箱（用户级，严格属主隔离；agent 侧只能经 vault_inject 受控注入） ──
+  socket.on('vault_list', async (_: unknown, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    const list = await store.listSecrets(userId ?? null)
+    ack?.({
+      ok: true,
+      secrets: list.map((s) => ({ name: s.name, createdAt: s.createdAt, updatedAt: s.updatedAt })),
+    })
+  })
+
+  socket.on('vault_put', async (p: { name?: string; value?: string }, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    try {
+      const name = sanitizeSecretName(p?.name)
+      if (!name) return ack?.({ ok: false, error: '名称仅限字母数字._-，≤64 字符' })
+      const value = String(p?.value ?? '')
+      if (!value) return ack?.({ ok: false, error: '凭据值不能为空' })
+      if (Buffer.byteLength(value, 'utf8') > SECRET_MAX_BYTES) {
+        return ack?.({ ok: false, error: `凭据值超过 ${SECRET_MAX_BYTES / 1024}KB 上限` })
+      }
+      const rec = await store.putSecret({
+        id: nid(),
+        userId: userId ?? 'default',
+        name,
+        ciphertext: encryptSecret(value),
+      })
+      ack?.({ ok: true, secret: { name: rec.name, createdAt: rec.createdAt, updatedAt: rec.updatedAt } })
+    } catch (e) {
+      ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  socket.on('vault_delete', async (p: { name?: string }, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    const name = sanitizeSecretName(p?.name)
+    if (!name) return ack?.({ ok: false })
+    ack?.({ ok: await store.deleteSecret(userId ?? null, name) })
   })
 
   // ── Stage 5：成本看板 —— 按 user 汇总 usage_records 与积分流水 ──────

@@ -64,6 +64,7 @@ const MEMORY_CONTEXT_EXTENSION = fileURLToPath(new URL('../pi-extension/memory-c
 const SPACE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/space-tools.ts', import.meta.url))
 const SCHEDULE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/schedule-tools.ts', import.meta.url))
 const BROWSER_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/browser-guard.ts', import.meta.url))
+const VAULT_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/vault-tools.ts', import.meta.url))
 const SHELL_EXTENSION = fileURLToPath(new URL('../pi-extension/persistent-shell.ts', import.meta.url))
 const PLAN_EXTENSION = fileURLToPath(new URL('../pi-extension/plan.ts', import.meta.url))
 const FILE_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/file-guard.ts', import.meta.url))
@@ -145,6 +146,8 @@ interface AttachOpts {
   schedulerEnabled?: boolean
   /** Stage 5：浏览器登录墙检测上报开关 */
   browserGuard?: boolean
+  /** Stage 5：凭据保险箱工具开关 */
+  vaultEnabled?: boolean
 }
 
 const agents = new Map<string, Agent>()
@@ -231,6 +234,7 @@ function runtimeConfigKey(opts: AttachOpts): string {
     spacesEnabled: opts.spacesEnabled !== false,
     schedulerEnabled: opts.schedulerEnabled !== false,
     browserGuard: opts.browserGuard !== false,
+    vaultEnabled: opts.vaultEnabled !== false,
     approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
     sharedSandbox: !!opts.sharedSandbox,
     sessionKind: opts.sessionKind ?? '',
@@ -571,6 +575,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   const spacesEnabled = agent.opts.spacesEnabled !== false
   const schedulerEnabled = agent.opts.schedulerEnabled !== false
   const browserGuard = agent.opts.browserGuard !== false
+  const vaultEnabled = agent.opts.vaultEnabled !== false
   agent.approvalGuardReady = false
   agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
@@ -601,6 +606,9 @@ function spawnPi(sessionId: string, agent: Agent): void {
   if (browserGuard && existsSync(BROWSER_GUARD_EXTENSION)) {
     extensions.push(BROWSER_GUARD_EXTENSION)
   }
+  if (vaultEnabled && existsSync(VAULT_TOOLS_EXTENSION)) {
+    extensions.push(VAULT_TOOLS_EXTENSION)
+  }
   if (agent.opts.sharedSandbox && existsSync(FILE_GUARD_EXTENSION)) {
     extensions.push(FILE_GUARD_EXTENSION)
   }
@@ -615,6 +623,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
     CASSIA_SPACES: spacesEnabled ? '1' : '0',
     CASSIA_SCHEDULER: schedulerEnabled ? '1' : '0',
     CASSIA_BROWSER_GUARD: browserGuard ? '1' : '0',
+    CASSIA_VAULT: vaultEnabled ? '1' : '0',
     CASSIA_APPROVAL_TIMEOUT_MS: String(agent.opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS),
     ...(agent.opts.sharedSandbox ? { CASSIA_SHARED_SANDBOX: '1' } : {}),
     ...(agent.opts.sessionKind ? { CASSIA_SESSION_KIND: agent.opts.sessionKind } : {}),
@@ -1069,6 +1078,7 @@ wss.on('connection', (ws, req) => {
       spacesEnabled?: boolean
       schedulerEnabled?: boolean
       browserGuard?: boolean
+      vaultEnabled?: boolean
       approvalId?: string
       decision?: 'approve' | 'deny'
       specHash?: string
@@ -1112,6 +1122,7 @@ wss.on('connection', (ws, req) => {
             spacesEnabled: msg.spacesEnabled,
             schedulerEnabled: msg.schedulerEnabled,
             browserGuard: msg.browserGuard,
+            vaultEnabled: msg.vaultEnabled,
           },
           ws,
         )

@@ -12,7 +12,7 @@ import type {
   TextEditorDetail,
   ToolUsedEvent,
 } from '@cassia/shared'
-import { SOCKET_URL, type UsageRecordItem, type UsageSummary } from '@/lib/useCassia'
+import { SOCKET_URL, type UsageRecordItem, type UsageSummary, type VaultSecretMeta } from '@/lib/useCassia'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 import { ApprovalAuditView, MemoryView } from './MemoryPanel'
@@ -28,7 +28,7 @@ import { ApprovalAuditView, MemoryView } from './MemoryPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost' | 'vault'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -48,6 +48,14 @@ export interface LogsOps {
 export interface CostOps {
   usageSummary: UsageSummary | null
   loadUsageSummary: () => Promise<UsageSummary | null>
+}
+
+/** Stage 5 凭据保险箱（useCassia 持有） */
+export interface VaultOps {
+  vaultSecrets: VaultSecretMeta[]
+  loadVault: () => Promise<VaultSecretMeta[]>
+  saveVaultSecret: (name: string, value: string) => Promise<{ ok: boolean; error?: string }>
+  deleteVaultSecret: (name: string) => Promise<boolean>
 }
 
 export interface Stage3PanelOps {
@@ -85,6 +93,10 @@ export function ComputerPanel({
   loadLogs,
   usageSummary,
   loadUsageSummary,
+  vaultSecrets,
+  loadVault,
+  saveVaultSecret,
+  deleteVaultSecret,
   ...consoleOps
 }: {
   events: AgentEvent[]
@@ -92,7 +104,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps) {
+} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -154,6 +166,16 @@ export function ComputerPanel({
             }}
           >
             {t('tab.cost')}
+          </button>
+          <button
+            className={tab === 'vault' ? 'tab on' : 'tab'}
+            data-tab="vault"
+            onClick={() => {
+              setTab('vault')
+              void loadVault()
+            }}
+          >
+            {t('tab.vault')}
           </button>
         </div>
         {onClose && (
@@ -222,6 +244,15 @@ export function ComputerPanel({
         </div>
         <div className={tab === 'cost' ? 'view' : 'view off'}>
           <CostView summary={usageSummary} active={tab === 'cost'} onRefresh={() => loadUsageSummary()} />
+        </div>
+        <div className={tab === 'vault' ? 'view' : 'view off'}>
+          <VaultView
+            secrets={vaultSecrets}
+            active={tab === 'vault'}
+            onRefresh={() => loadVault()}
+            onSave={saveVaultSecret}
+            onDelete={deleteVaultSecret}
+          />
         </div>
       </div>
     </div>
@@ -1028,6 +1059,104 @@ function CostView({
                 <span className="dim cost-record-time">
                   {new Date(r.createdAt).toLocaleString(locale, { hour12: false })}
                 </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 凭据保险箱视图（Stage 5）：用户密钥的增删查。
+ * 条目以 AES-256-GCM 密文存控制面；agent 侧永远拿不到明文 ——
+ * 只能经 vault_inject 受控注入沙箱文件。这里只列名字与更新时间，不显示值。
+ */
+function VaultView({
+  secrets,
+  active,
+  onRefresh,
+  onSave,
+  onDelete,
+}: {
+  secrets: VaultSecretMeta[]
+  active: boolean
+  onRefresh: () => void
+  onSave: (name: string, value: string) => Promise<{ ok: boolean; error?: string }>
+  onDelete: (name: string) => Promise<boolean>
+}) {
+  const { t, locale } = useI18n()
+  const [name, setName] = useState('')
+  const [value, setValue] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (active) onRefresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
+
+  const submit = async () => {
+    if (!name.trim() || !value) return
+    setBusy(true)
+    setError(null)
+    const r = await onSave(name.trim(), value)
+    setBusy(false)
+    if (r.ok) {
+      setName('')
+      setValue('')
+    } else {
+      setError(r.error ?? t('vault.saveFail'))
+    }
+  }
+
+  return (
+    <div className="vault-view">
+      <div className="logs-bar">
+        <span className="dim">{t('vault.hint')}</span>
+        <button className="ghost" onClick={onRefresh}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div className="vault-body">
+        <div className="vault-form">
+          <input
+            className="vault-name"
+            placeholder={t('vault.namePlaceholder')}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <input
+            className="vault-value"
+            type="password"
+            placeholder={t('vault.valuePlaceholder')}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+          <button className="send" onClick={() => void submit()} disabled={busy || !name.trim() || !value}>
+            {t('vault.save')}
+          </button>
+        </div>
+        {error && <div className="vault-err">{error}</div>}
+        <div className="vault-list">
+          {secrets.length === 0 ? (
+            <div className="dim cost-empty">{t('vault.empty')}</div>
+          ) : (
+            secrets.map((s) => (
+              <div key={s.name} className="vault-row">
+                <span className="vault-row-name">🔑 {s.name}</span>
+                <span className="dim vault-row-time">
+                  {new Date(s.updatedAt).toLocaleString(locale, { hour12: false })}
+                </span>
+                <button
+                  className="ghost"
+                  onClick={() => {
+                    if (window.confirm(`${t('vault.deleteConfirm')} ${s.name}?`)) void onDelete(s.name)
+                  }}
+                >
+                  {t('vault.delete')}
+                </button>
               </div>
             ))
           )}

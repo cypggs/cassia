@@ -50,6 +50,7 @@ import {
   type UpdateSpaceRunInput,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
+  type UserSecretRecord,
 } from './store.js'
 import type {
   CreditOrder,
@@ -314,6 +315,66 @@ export class PgStore implements Store {
       if (total.rows[0].n > 0) return this.eventsSince(sessionId)
     }
     return rows.map((r) => r.payload as AgentEvent)
+  }
+
+  // ── 凭据保险箱（CAS-281 Stage 5） ──────────────────────────────────
+  async listSecrets(userId: string | null): Promise<UserSecretRecord[]> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM user_secrets WHERE user_key = $1 ORDER BY updated_at DESC',
+      [userSandboxKey(userId)],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_key,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: num(r.created_at),
+      updatedAt: num(r.updated_at),
+    }))
+  }
+
+  async putSecret(rec: { id: string; userId: string; name: string; ciphertext: string; now?: number }): Promise<UserSecretRecord> {
+    const now = rec.now ?? Date.now()
+    await this.pool.query(
+      `INSERT INTO user_secrets (id, user_key, user_id, name, ciphertext, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)
+       ON CONFLICT (user_key, name)
+       DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at`,
+      [rec.id, userSandboxKey(rec.userId), rec.userId?.trim() || null, rec.name, rec.ciphertext, now],
+    )
+    return {
+      id: rec.id,
+      userId: userSandboxKey(rec.userId),
+      name: rec.name,
+      ciphertext: rec.ciphertext,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  async getSecret(userId: string | null, name: string): Promise<UserSecretRecord | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM user_secrets WHERE user_key = $1 AND name = $2',
+      [userSandboxKey(userId), name],
+    )
+    if (!rows.length) return undefined
+    const r = rows[0]
+    return {
+      id: r.id,
+      userId: r.user_key,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: num(r.created_at),
+      updatedAt: num(r.updated_at),
+    }
+  }
+
+  async deleteSecret(userId: string | null, name: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      'DELETE FROM user_secrets WHERE user_key = $1 AND name = $2',
+      [userSandboxKey(userId), name],
+    )
+    return (rowCount ?? 0) > 0
   }
 
   async close(): Promise<void> {

@@ -294,6 +294,16 @@ export interface UserSandboxRecord {
   activeSince?: number
 }
 
+/** 凭据保险箱条目（CAS-281 Stage 5）。ciphertext 是 AES-256-GCM 密文，明文永不落库 */
+export interface UserSecretRecord {
+  id: string
+  userId: string
+  name: string
+  ciphertext: string
+  createdAt: number
+  updatedAt: number
+}
+
 export interface UpsertUserSandboxInput {
   userId?: string | null
   /** undefined = 保持现有 sandbox_id；null = 清空；string = 写入（带 provider 前缀） */
@@ -413,6 +423,12 @@ export interface CoreStore {
   updateScheduledTaskRun(runId: string, patch: UpdateScheduledTaskRunInput): Promise<ScheduledTaskRunRecord | undefined>
   listScheduledTaskRuns(taskId: string, expectedUserId: string | null, limit?: number): Promise<ScheduledTaskRunRecord[]>
   listRecentScheduledRunsByUser(userId: string | null, limit?: number): Promise<ScheduledTaskRunRecord[]>
+
+  // ── 凭据保险箱（CAS-281 Stage 5，按 userId 严格隔离；存 AES-256-GCM 密文） ──
+  listSecrets(userId: string | null): Promise<UserSecretRecord[]>
+  putSecret(rec: { id: string; userId: string; name: string; ciphertext: string; now?: number }): Promise<UserSecretRecord>
+  getSecret(userId: string | null, name: string): Promise<UserSecretRecord | undefined>
+  deleteSecret(userId: string | null, name: string): Promise<boolean>
 
   close(): Promise<void>
 }
