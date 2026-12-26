@@ -517,7 +517,7 @@ const stage4 = new Stage4Manager({
   postReportToMain,
   emitToUser(ownerUserId, eventName, payload) {
     if (ownerUserId) io.to(`user:${ownerUserId}`).emit(eventName, payload)
-    else io.emit(eventName, payload)
+    else if (!commercial.enabled) io.emit(eventName, payload)
   },
 })
 stage4.startScheduler()

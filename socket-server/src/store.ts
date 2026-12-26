@@ -186,6 +186,8 @@ export interface UpdateScheduledTaskInput {
 }
 
 export interface UpdateScheduledTaskRuntimeInput {
+  /** Only claim the same active firing observed by the due-task scan. */
+  expectedDueAt?: number | null
   lastCheckHash?: string | null
   lastCheckOutput?: string | null
   lastCheckAt?: number

@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
+import { MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -1027,6 +1027,9 @@ export class PgStore implements Store {
           : patch.mergeData
             ? sanitizeSpaceData({ ...curData, ...patch.data })
             : sanitizeSpaceData(patch.data)
+      if (Buffer.byteLength(JSON.stringify(nextData)) > MAX_SPACE_DATA_BYTES) {
+        throw new Error('空间合并数据超出大小上限')
+      }
       const nextTitle = patch.title !== undefined ? patch.title : row.title
       const nextDesc = patch.description !== undefined ? patch.description : row.description
       const nextIcon = patch.icon !== undefined ? patch.icon : row.icon
@@ -1222,6 +1225,10 @@ export class PgStore implements Store {
       const cur = await q('SELECT * FROM scheduled_tasks WHERE id = $1 FOR UPDATE', [id])
       if (!cur.rows.length) return undefined
       const row = cur.rows[0] as PgScheduledTaskRow
+      if (patch.expectedDueAt !== undefined &&
+          (row.status !== 'active' || (row.next_run_at == null ? null : Number(row.next_run_at)) !== patch.expectedDueAt)) {
+        return undefined
+      }
       const upd = await q(
         `UPDATE scheduled_tasks
          SET last_check_hash = $2, last_check_output = $3, last_check_at = $4,

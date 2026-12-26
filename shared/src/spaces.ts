@@ -79,7 +79,7 @@ export interface SpaceMutationResult {
 }
 
 const SENSITIVE_KEY_RE =
-  /^(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|client[_-]?secret|password|passwd|private[_-]?key|authorization|cookie|set[_-]?cookie|e2b[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|deepseek[_-]?api[_-]?key|openai[_-]?api[_-]?key|deploy[_-]?token)$/i
+  /^(token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|client[_-]?secret|password|passwd|private[_-]?key|authorization|cookie|set[_-]?cookie|e2b[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|deepseek[_-]?api[_-]?key|openai[_-]?api[_-]?key|deploy[_-]?token)$/i
 
 /** 保留多行格式，但对所有常见密钥/凭据形态做确定性脱敏 */
 export function redactSecretString(raw: string, maxLen = 16_000): string {
@@ -101,7 +101,8 @@ export function redactSecretString(raw: string, maxLen = 16_000): string {
 
 /** 递归脱敏任意 JSON 值中的敏感字段名与凭据串 */
 export function redactSecretsDeep<T>(value: T, depth = 0): T {
-  if (depth > 12 || value === null || value === undefined) return value
+  if (depth > 12) return '***' as T
+  if (value === null || value === undefined) return value
   if (typeof value === 'string') {
     return redactSecretString(value, 32_000) as unknown as T
   }
@@ -111,6 +112,7 @@ export function redactSecretsDeep<T>(value: T, depth = 0): T {
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === '__proto__') continue
       if (SENSITIVE_KEY_RE.test(k)) {
         out[k] = '***'
       } else {
@@ -208,7 +210,8 @@ export function buildSandboxedSpaceSrcDoc(opts: {
   }
 
   window.addEventListener('message', function(ev) {
-    var msg = ev && ev.data;
+    if (ev.source !== window.parent) return;
+    var msg = ev.data;
     if (!msg || msg.__cassiaSpace !== TOKEN) return;
     if (msg.type === 'reply' && msg.reqId && pending[msg.reqId]) {
       var fn = pending[msg.reqId];
@@ -270,23 +273,11 @@ export function buildSandboxedSpaceSrcDoc(opts: {
     .replace(/<meta[^>]+http-equiv\s*=\s*['"]?content-security-policy['"]?[^>]*>/gi, '')
     .replace(/<base\b[^>]*>/gi, '')
 
-  if (/<head\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<head\b[^>]*>/i, (m) => `${m}\n${headInject}\n`)
-  }
-  if (/<html\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${headInject}\n</head>\n`)
-  }
-  return `<!doctype html>
-<html>
-<head>
+  // Install CSP before *any* author-controlled markup, including malformed
+  // documents with scripts ahead of their first <head>. The HTML parser
+  // merges duplicate html/head tags into this document.
+  return `<!doctype html><html><head>
 ${headInject}
-<style>
-  :root { color-scheme: dark light; }
-  body { margin: 0; padding: 16px; font-family: system-ui, -apple-system, sans-serif; line-height: 1.5; }
-</style>
-</head>
-<body>
 ${cleaned}
-</body>
-</html>`
+`
 }

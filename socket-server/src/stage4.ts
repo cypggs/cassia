@@ -136,9 +136,10 @@ function validateSafeScript(script: string): string | null {
     return `脚本长度超过上限（${Math.round(MAX_CHECK_SCRIPT_BYTES / 1024)}KB）`
   }
   const check = classifyToolApproval('bash', { command: trimmed })
-  if (check?.hardDeny) {
-    return check.hardDenyReason ?? '脚本包含高危破坏性命令，已拒绝保存'
+  if (check) {
+    return check.hardDenyReason ?? '无人值守脚本不能执行需要审批的操作'
   }
+  if (redactSecretString(trimmed, trimmed.length) !== trimmed) return '脚本不能包含明文凭据'
   return null
 }
 
@@ -148,6 +149,8 @@ export class Stage4Manager {
   /** 按任务 ID 串行防重入，避免同一任务前一次尚未跑完又被下一次 tick 叠加唤醒 */
   private runningTaskIds = new Set<string>()
   private disposed = false
+  // One writer per board. Each worker reads the preceding action's committed data.
+  private spaceQueues = new Map<string, Promise<void>>()
 
   constructor(private deps: Stage4Deps) {}
 
@@ -203,7 +206,7 @@ export class Stage4Manager {
     if (!this.deps.spacesEnabled) {
       return { ok: false, code: 'disabled', error: 'Spaces 功能未开启' }
     }
-    const title = String(input.title ?? '').trim().slice(0, MAX_SPACE_TITLE_LEN)
+    const title = redactSecretString(String(input.title ?? '').trim(), MAX_SPACE_TITLE_LEN)
     const html = String(input.html ?? '')
     if (!title) return { ok: false, code: 'invalid', error: '空间标题不能为空' }
     if (!html.trim()) return { ok: false, code: 'invalid', error: '空间 HTML 不能为空' }
@@ -218,8 +221,8 @@ export class Stage4Manager {
     const space = await this.deps.store.createSpace({
       userId: owner,
       title,
-      description: input.description ? String(input.description).trim().slice(0, MAX_SPACE_DESC_LEN) : undefined,
-      icon: input.icon ? String(input.icon).trim().slice(0, 8) : '⊞',
+      description: input.description ? redactSecretString(String(input.description).trim(), MAX_SPACE_DESC_LEN) : undefined,
+      icon: input.icon ? redactSecretString(String(input.icon).trim(), 8) : '⊞',
       html: sanitizeSpaceHtml(html),
       data: safeData,
       sourceSessionId: input.sourceSessionId,
@@ -252,10 +255,10 @@ export class Stage4Manager {
     }
     const owner = ownerOf(userId)
     const updated = await this.deps.store.updateSpace(spaceId, owner, {
-      title: patch.title !== undefined ? String(patch.title).trim().slice(0, MAX_SPACE_TITLE_LEN) : undefined,
+      title: patch.title !== undefined ? redactSecretString(String(patch.title).trim(), MAX_SPACE_TITLE_LEN) : undefined,
       description:
-        patch.description !== undefined ? String(patch.description).trim().slice(0, MAX_SPACE_DESC_LEN) : undefined,
-      icon: patch.icon !== undefined ? String(patch.icon).trim().slice(0, 8) : undefined,
+        patch.description !== undefined ? redactSecretString(String(patch.description).trim(), MAX_SPACE_DESC_LEN) : undefined,
+      icon: patch.icon !== undefined ? redactSecretString(String(patch.icon).trim(), 8) : undefined,
       html: patch.html !== undefined ? sanitizeSpaceHtml(patch.html) : undefined,
       data: patch.data !== undefined ? sanitizeSpaceData(patch.data) : undefined,
       mergeData: patch.mergeData,
@@ -293,6 +296,12 @@ export class Stage4Manager {
     const existing = await this.deps.store.getSpace(input.spaceId, owner)
     if (!existing) return { ok: false, error: '空间不存在或无权访问' }
 
+    if (input.runId) {
+      const run = await this.deps.store.getSpaceRun(input.runId)
+      if (!run || run.spaceId !== input.spaceId || ownerOf(run.userId) !== owner || run.status !== 'running') {
+        return { ok: false, error: '空间任务不存在或已经结束' }
+      }
+    }
     const summary = sanitizeSpaceSummaryText(String(input.summary ?? '已完成'), 400)
     const hasReplace = input.data && typeof input.data === 'object' && !Array.isArray(input.data)
     const hasPatch = input.patch && typeof input.patch === 'object' && !Array.isArray(input.patch)
@@ -317,15 +326,12 @@ export class Stage4Manager {
 
     let updatedRun: SpaceRunRecord | undefined
     if (input.runId) {
-      const existingRun = await this.deps.store.getSpaceRun(input.runId)
-      if (existingRun && existingRun.spaceId === input.spaceId && ownerOf(existingRun.userId) === owner) {
-        updatedRun = await this.deps.store.updateSpaceRun(input.runId, {
-          status: 'completed',
-          result: dataToWrite ?? updatedSpace.data,
-          summary,
-          finishedAt: Date.now(),
-        })
-      }
+      updatedRun = await this.deps.store.updateSpaceRun(input.runId, {
+        status: 'completed',
+        result: dataToWrite ?? updatedSpace.data,
+        summary,
+        finishedAt: Date.now(),
+      })
     }
 
     this.deps.emitToUser(owner, 'space_updated', { space: updatedSpace, latestRun: updatedRun })
@@ -351,7 +357,7 @@ export class Stage4Manager {
     const space = await this.deps.store.getSpace(spaceId, owner)
     if (!space) return { ok: false, code: 'not_found', error: '空间不存在或无权访问' }
 
-    const action = String(input.action ?? 'action').trim().slice(0, 64) || 'action'
+    const action = redactSecretString(String(input.action ?? 'action').trim(), 64) || 'action'
     const payload = sanitizeSpaceData(input.payload ?? {})
     if (jsonBytes(payload) > MAX_SPACE_PAYLOAD_BYTES) {
       return { ok: false, code: 'invalid', error: '动作参数体积超出上限' }
@@ -362,7 +368,7 @@ export class Stage4Manager {
       return { ok: false, code: 'insufficient_credits', error: '积分不足，请充值后再试' }
     }
 
-    const userPrompt = String(input.prompt ?? '').trim().slice(0, 4_000)
+    const userPrompt = redactSecretString(String(input.prompt ?? '').trim(), 4_000)
     const now = Date.now()
     const run: SpaceRunRecord = {
       id: nid(),
@@ -378,9 +384,13 @@ export class Stage4Manager {
     this.deps.emitToUser(owner, 'space_run_updated', { spaceId: space.id, run })
 
     // 异步在共享沙箱内执行，立即把 queued run 回给前端
-    void this.executeSpaceActionRun(owner, space.id, run).catch((e) =>
-      console.error(`[space:${space.id}] run=${run.id} 异常:`, e),
-    )
+    const previous = this.spaceQueues.get(space.id) ?? Promise.resolve()
+    const pending = previous.then(() => this.executeSpaceActionRun(owner, space.id, run))
+      .catch(() => console.error(`[space:${space.id}] run=${run.id} 执行异常`))
+      .finally(() => {
+        if (this.spaceQueues.get(space.id) === pending) this.spaceQueues.delete(space.id)
+      })
+    this.spaceQueues.set(space.id, pending)
 
     return { ok: true, run }
   }
@@ -425,7 +435,7 @@ export class Stage4Manager {
         '3. 严禁在写回数据或摘要中泄露任何 API Key、Token、密码或环境变量。',
       ].join('\n')
 
-      const result = await this.runBackgroundAgent(owner, workerId, fullPrompt)
+      const result = await this.runBackgroundAgent(owner, workerId, fullPrompt, undefined, run)
 
       // 若 Agent 已经调用了 space_save_result 完成写回，不覆盖它的结构化结果
       const curRun = await this.deps.store.getSpaceRun(run.id)
@@ -500,7 +510,7 @@ export class Stage4Manager {
     if (!this.deps.schedulerEnabled) {
       return { ok: false, code: 'disabled', error: '定时任务调度未开启' }
     }
-    const title = String(input.title ?? '').trim().slice(0, 100)
+    const title = redactSecretString(String(input.title ?? '').trim(), 100)
     if (!title) return { ok: false, code: 'invalid', error: '任务标题不能为空' }
     const kind: ScheduledTaskKind = input.kind === 'hook' ? 'hook' : 'cron'
     const parsed = parseScheduleExpr(String(input.scheduleExpr ?? ''))
@@ -511,7 +521,7 @@ export class Stage4Manager {
         error: '调度表达式不合法（支持 5 段 cron 如 "* * * * *" / "0 * * * *" 或 "every 1m" / "every 1h" / "every 30s"）',
       }
     }
-    const prompt = String(input.prompt ?? '').trim()
+    const prompt = redactSecretString(String(input.prompt ?? '').trim(), Number.MAX_SAFE_INTEGER)
     if (!prompt) return { ok: false, code: 'invalid', error: '任务指令不能为空' }
     if (Buffer.byteLength(prompt, 'utf8') > MAX_SCHEDULE_PROMPT_BYTES) {
       return { ok: false, code: 'invalid', error: '任务指令过长' }
@@ -543,6 +553,9 @@ export class Stage4Manager {
         : undefined
     const owner = ownerOf(userId)
 
+    if (nextRunAt === undefined && status === 'active') {
+      return { ok: false, code: 'invalid', error: '调度周期内没有有效日期' }
+    }
     const task = await this.deps.store.createScheduledTask({
       userId: owner,
       title,
@@ -613,11 +626,14 @@ export class Stage4Manager {
           ? computeNextRunAt(nextExpr, now, nextTz)
           : cur.nextRunAt ?? computeNextRunAt(nextExpr, now, nextTz)
 
+    if (nextRunAt == null && nextStatus === 'active') {
+      return { ok: false, code: 'invalid', error: '调度周期内没有有效日期' }
+    }
     const updated = await this.deps.store.updateScheduledTask(taskId, owner, {
-      title: patch.title !== undefined ? String(patch.title).trim().slice(0, 100) || cur.title : undefined,
+      title: patch.title !== undefined ? redactSecretString(String(patch.title).trim(), 100) || cur.title : undefined,
       scheduleExpr: patch.scheduleExpr !== undefined ? nextExpr : undefined,
       timezone: patch.timezone !== undefined ? nextTz : undefined,
-      prompt: patch.prompt !== undefined ? String(patch.prompt).trim().slice(0, MAX_SCHEDULE_PROMPT_BYTES) : undefined,
+      prompt: patch.prompt !== undefined ? redactSecretString(String(patch.prompt).trim(), MAX_SCHEDULE_PROMPT_BYTES) : undefined,
       checkScript: patch.checkScript !== undefined ? (patch.checkScript?.trim() || null) : undefined,
       verifyScript: patch.verifyScript !== undefined ? (patch.verifyScript?.trim() || null) : undefined,
       status: nextStatus,
@@ -666,13 +682,19 @@ export class Stage4Manager {
       for (const task of due) {
         if (this.disposed) break
         if (task.status !== 'active') continue
+        // Never run anonymous jobs after switching to authenticated mode or vice versa.
+        if (Boolean(task.userId) !== this.deps.commercial.enabled) continue
         if (this.runningTaskIds.has(task.id)) continue
         const nextRunAt = computeNextRunAt(task.scheduleExpr, now, task.timezone)
+        if (nextRunAt == null) continue
         // 先推进 next_run_at，确保并发或长耗时不会在下一个 tick 重入同一窗口
-        await this.deps.store.updateScheduledTaskRuntimeState(task.id, { nextRunAt, now })
+        const claimed = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
+          nextRunAt, now, expectedDueAt: task.nextRunAt ?? null,
+        })
+        if (!claimed) continue
         triggered++
         const trigger: ScheduledRunTrigger = task.kind === 'hook' ? 'hook_change' : 'cron'
-        void this.executeScheduledTask({ ...task, nextRunAt: nextRunAt ?? undefined }, trigger, false).catch((e) =>
+        void this.executeScheduledTask(claimed, trigger, false).catch((e) =>
           console.error(`[scheduler] task=${task.id} 执行异常:`, e),
         )
       }
@@ -693,16 +715,27 @@ export class Stage4Manager {
     this.runningTaskIds.add(task.id)
     const owner = ownerOf(task.userId)
     const startedAt = Date.now()
+    let runningId: string | undefined
 
     try {
       const handle = await this.deps.ensureSandboxHandle(owner, `schedule:${task.id}`)
 
+      const current = await this.deps.store.getScheduledTask(task.id, owner)
+      if (!current || (trigger !== 'manual' && current.status !== 'active')) {
+        return { ok: false, code: 'not_found', error: '任务已暂停或删除' }
+      }
+      task = current
       // ── 1. 条件型 Hook：先在共享沙箱跑轻量脚本，输出指纹无变化时不唤醒模型（零 token）──
       let beforeHash: string | undefined = task.lastCheckHash
       let beforeOutput: string | undefined = task.lastCheckOutput
       let triggerHash: string | undefined
       let triggerOutput: string | undefined
 
+      for (const script of [task.checkScript, task.verifyScript]) {
+        if (!script) continue
+        const error = validateSafeScript(script)
+        if (error) throw new Error(error)
+      }
       if (task.kind === 'hook' && task.checkScript) {
         const res = await handle.execCommand(task.checkScript, { timeoutMs: 15_000 })
         const norm = normalizeCheckOutput(res.stdout, res.stderr, res.exitCode)
@@ -758,7 +791,6 @@ export class Stage4Manager {
           lastCheckOutput: redactedOut,
           lastCheckAt: startedAt,
           checkCountDelta: 1,
-          wakeCountDelta: 1,
           lastRunAt: startedAt,
           lastRunStatus: 'running',
         })
@@ -775,7 +807,6 @@ export class Stage4Manager {
         await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
           ...(triggerHash ? { lastCheckHash: triggerHash, lastCheckOutput: triggerOutput, lastCheckAt: startedAt } : {}),
           ...(task.checkScript ? { checkCountDelta: 1 } : {}),
-          wakeCountDelta: 1,
           lastRunAt: startedAt,
           lastRunStatus: 'running',
         })
@@ -805,6 +836,10 @@ export class Stage4Manager {
         return { ok: false, code: 'insufficient_credits', error: failedRun.error, run: failedRun, task: updatedTask }
       }
 
+      const active = await this.deps.store.getScheduledTask(task.id, owner)
+      if (!active || (trigger !== 'manual' && active.status !== 'active')) {
+        return { ok: false, code: 'not_found', error: '任务已暂停或删除' }
+      }
       const runId = nid()
       const runningRun: ScheduledTaskRunRecord = {
         id: runId,
@@ -817,7 +852,9 @@ export class Stage4Manager {
         checkOutputAfter: triggerOutput,
         startedAt,
       }
+      await this.deps.store.updateScheduledTaskRuntimeState(task.id, { wakeCountDelta: 1 })
       await this.deps.store.createScheduledTaskRun(runningRun)
+      runningId = runId
       this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: runningRun })
 
       // ── 3. 在共享沙箱内唤醒后台 Agent 执行任务 ──
@@ -933,6 +970,12 @@ export class Stage4Manager {
       return { ok: true, run: reportedRun, task: updatedTask }
     } catch (e) {
       const msg = sanitizeSpaceSummaryText(e instanceof Error ? e.message : String(e), 260)
+      if (runningId) {
+        const run = await this.deps.store.updateScheduledTaskRun(runningId, {
+          status: 'failed', error: msg, finishedAt: Date.now(),
+        })
+        if (run) this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run })
+      }
       const updatedTask = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
         lastRunStatus: 'failed',
         lastRunSummary: msg,
@@ -982,28 +1025,24 @@ export class Stage4Manager {
     // 3. 确定性沙箱现状复查（今 vs 昔）
     let latestHash: string | undefined
     let latestOutput: string | undefined
-    const verifyCmd = opts.task.verifyScript || (opts.task.kind === 'hook' ? opts.task.checkScript : undefined)
-    if (verifyCmd) {
-      const recheck = await opts.handle.execCommand(verifyCmd, { timeoutMs: 15_000 })
+    // The verifier's exit code is a gate, never the hook's next baseline.
+    if (opts.task.verifyScript) {
+      const verify = await opts.handle.execCommand(opts.task.verifyScript, { timeoutMs: 15_000 })
+      if (verify.exitCode !== 0) {
+        return { deliver: false, reason: `复核脚本退出码 ${verify.exitCode}，触发理由已消失` }
+      }
+    }
+    if (opts.task.kind === 'hook' && opts.task.checkScript) {
+      const recheck = await opts.handle.execCommand(opts.task.checkScript, { timeoutMs: 15_000 })
       const norm = normalizeCheckOutput(recheck.stdout, recheck.stderr, recheck.exitCode)
       latestHash = norm.hash
       latestOutput = redactSecretString(norm.normalized, 2_000)
-
-      if (opts.task.verifyScript && recheck.exitCode !== 0) {
-        return {
-          deliver: false,
-          reason: `今昔对比复核脚本退出码 ${recheck.exitCode}，触发理由已消失，不打扰用户`,
-          latestHash,
-          latestOutput,
-        }
+      if (norm.hash === opts.beforeHash && opts.beforeHash !== opts.triggerHash) {
+        return { deliver: false, reason: '监控状态已恢复至变化前基线', latestHash, latestOutput }
       }
-      if (opts.task.kind === 'hook' && opts.beforeHash && norm.hash === opts.beforeHash) {
-        return {
-          deliver: false,
-          reason: '今昔对比发现监控状态已恢复变化前基线，触发理由已消失，不打扰用户',
-          latestHash,
-          latestOutput,
-        }
+      if (norm.hash !== opts.triggerHash) {
+        // Keep the triggering fingerprint so the next poll processes the new value.
+        return { deliver: false, reason: '监控值已再次变化，等待下一轮核实' }
       }
     }
 
@@ -1033,9 +1072,15 @@ export class Stage4Manager {
       // 辅助检查失败默认不阻断有效汇报
     }
 
+    const current = await this.deps.store.getScheduledTask(opts.task.id, opts.owner)
+    if (!current || (opts.trigger !== 'manual' && current.status !== 'active') ||
+        current.prompt !== opts.task.prompt || current.checkScript !== opts.task.checkScript ||
+        current.verifyScript !== opts.task.verifyScript) {
+      return { deliver: false, reason: '任务已暂停、删除或修改，取消旧汇报' }
+    }
     return {
       deliver: true,
-      reason: verifyCmd ? '今昔对比复核通过，触发条件仍然成立' : '复核通过，准予汇报',
+      reason: opts.task.verifyScript || opts.task.checkScript ? '今昔对比复核通过，触发条件仍然成立' : '复核通过，准予汇报',
       latestHash,
       latestOutput,
     }
@@ -1048,19 +1093,30 @@ export class Stage4Manager {
     workerId: string,
     prompt: string,
     existingHandle?: RuntimeHandle,
+    spaceRun?: SpaceRunRecord,
   ): Promise<BackgroundRunResult> {
     const handle = existingHandle ?? (await this.deps.ensureSandboxHandle(owner, workerId))
     return this.deps.trackBackgroundRun(owner, workerId, async () => {
+      // A background prompt (including HTML-supplied text) cannot register jobs
+      // or mutate another board. Bind writes to this dispatch on the server.
+      const onToolRpc = async (req: BridgeToolRpcRequest) => {
+        if (!spaceRun || !['space_get', 'space_save_result'].includes(req.tool)) {
+          return { ok: false, error: '后台任务无权调用此工具' }
+        }
+        return this.handleToolRpc(owner, undefined, {
+          ...req, args: { ...req.args, spaceId: spaceRun.spaceId, runId: spaceRun.id },
+        })
+      }
       if (this.deps.runBackgroundAgentOverride) {
         return this.deps.runBackgroundAgentOverride({
           ownerUserId: owner,
           workerId,
           prompt,
           handle,
-          onToolRpc: (req) => this.handleToolRpc(owner, undefined, req),
+          onToolRpc,
         })
       }
-      return this.runViaRuntimeBridge(owner, workerId, prompt, handle)
+      return this.runViaRuntimeBridge(owner, workerId, prompt, handle, onToolRpc)
     })
   }
 
@@ -1069,6 +1125,7 @@ export class Stage4Manager {
     workerId: string,
     prompt: string,
     handle: RuntimeHandle,
+    onToolRpc: (req: BridgeToolRpcRequest) => Promise<unknown>,
   ): Promise<BackgroundRunResult> {
     const timeoutMs = this.deps.bgTaskTimeoutMs ?? Number(process.env.STAGE4_BG_TIMEOUT_MS ?? 150_000)
     const bridge = new RuntimeBridge(handle.wsUrl, workerId, {
@@ -1079,12 +1136,12 @@ export class Stage4Manager {
       sharedSandbox: this.deps.sharedSandbox,
       userId: userSandboxKey(owner),
       sessionKind: 'side',
-      approvalGate: this.deps.approvalGate,
+      approvalGate: true,
       memoryFiles: this.deps.memoryFiles,
       steerControlPlane: false,
       approvalTimeoutMs: this.deps.approvalTimeoutMs,
-      spacesEnabled: this.deps.spacesEnabled,
-      schedulerEnabled: this.deps.schedulerEnabled,
+      spacesEnabled: this.deps.spacesEnabled && workerId.startsWith('bg-space-'),
+      schedulerEnabled: false,
     })
 
     const assistantParts = new Map<string, string>()
@@ -1123,7 +1180,7 @@ export class Stage4Manager {
       })
 
       bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
-        void this.handleToolRpc(owner, undefined, req)
+        void onToolRpc(req)
           .then((result) => bridge.toolRpcResponse(req.callId, result))
           .catch((err) =>
             bridge.toolRpcResponse(req.callId, {
@@ -1284,11 +1341,11 @@ export class Stage4Manager {
   handleHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
     const p = url.pathname
     if (p === '/spaces' || p.startsWith('/spaces/')) {
-      void this.routeSpacesHttp(req, res, p)
+      void this.routeSpacesHttp(req, res, p).catch(() => jsonRes(res, 400, { error: '空间请求失败' }))
       return true
     }
     if (p === '/schedules' || p.startsWith('/schedules/')) {
-      void this.routeSchedulesHttp(req, res, p)
+      void this.routeSchedulesHttp(req, res, p).catch(() => jsonRes(res, 400, { error: '任务请求失败' }))
       return true
     }
     return false
@@ -1365,7 +1422,8 @@ export class Stage4Manager {
 
     const mRun = path.match(/^\/schedules\/([^/]+)\/run$/)
     if (mRun && req.method === 'POST') {
-      const body = (await readJsonBody(req)) ?? {}
+      const body = await readJsonBody(req)
+      if (!body) return jsonRes(res, 400, { error: '请求体非法' })
       const r = await this.runScheduledTaskNow(owner, mRun[1], { forceWake: body.forceWake === true })
       return jsonRes(res, r.ok ? 200 : r.code === 'not_found' ? 404 : r.code === 'already_running' ? 409 : 400, r)
     }

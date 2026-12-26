@@ -104,7 +104,7 @@ function validateCronField(field: string, min: number, max: number, allowSeven =
         const m = range.match(/^(\d+)(?:-(\d+))?$/)
         if (!m) return false
         const lo = Number(m[1])
-        const hi = Number(m[2] ?? m[1])
+        const hi = Number(m[2] ?? max)
         const effMax = allowSeven ? Math.max(max, 7) : max
         if (lo < min || hi > effMax || lo > hi) return false
       }
@@ -144,7 +144,7 @@ function matchCronField(field: string, value: number, min: number, max: number, 
         const m = range.match(/^(\d+)(?:-(\d+))?$/)
         if (!m) continue
         lo = Number(m[1])
-        hi = Number(m[2] ?? m[1])
+        hi = Number(m[2] ?? max)
       }
       const candidates = isDow && value === 0 ? [0, 7] : [value]
       if (candidates.some((v) => v >= lo && v <= hi && (v - lo) % step === 0)) return true
@@ -169,7 +169,7 @@ function matchCronField(field: string, value: number, min: number, max: number, 
 /** 校验并规范化调度表达式（5 段 cron 或 `every Ns/Nm/Nh/Nd` 或 `@hourly/@daily/@every_minute`） */
 export function parseScheduleExpr(raw: string): ParsedSchedule | null {
   const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ')
-  if (!trimmed) return null
+  if (!trimmed || trimmed.length > 256) return null
   const lower = trimmed.toLowerCase()
 
   if (lower === '@every_minute') {
@@ -300,20 +300,27 @@ export function computeNextRunAt(expr: string, fromMs = Date.now(), timezone = '
           weekday: 'short',
         })
   const [minF, hourF, domF, monF, dowF] = parsed.fields
-  // 从下一整分钟开始探查（最多向后 366 天）
+  // Compile each field once. Skip to the next local hour when a date or
+  // hour cannot match, avoiding hundreds of thousands of Intl calls.
+  const matches = (field: string, min: number, max: number, dow = false) =>
+    Array.from({ length: max + 1 }, (_, n) => matchCronField(field, n, min, max, dow))
+  const minutes = matches(minF, 0, 59)
+  const hours = matches(hourF, 0, 23)
+  const days = matches(domF, 1, 31)
+  const months = matches(monF, 1, 12)
+  const weekdays = matches(dowF, 0, 6, true)
   let probe = Math.floor(fromMs / 60_000) * 60_000 + 60_000
   const limit = fromMs + 366 * 24 * 3_600_000
   while (probe <= limit) {
     const p = getDateParts(probe, tz, fmt)
-    if (
-      matchCronField(minF, p.minute, 0, 59) &&
-      matchCronField(hourF, p.hour, 0, 23) &&
-      matchCronField(domF, p.day, 1, 31) &&
-      matchCronField(monF, p.month, 1, 12) &&
-      matchCronField(dowF, p.dow, 0, 6, true)
-    ) {
-      return probe
+    const dayMatches = domF.startsWith('*') || dowF.startsWith('*')
+      ? days[p.day] && weekdays[p.dow]
+      : days[p.day] || weekdays[p.dow]
+    if (!months[p.month] || !dayMatches || !hours[p.hour]) {
+      probe += (60 - p.minute) * 60_000
+      continue
     }
+    if (minutes[p.minute]) return probe
     probe += 60_000
   }
   return null

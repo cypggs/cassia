@@ -43,7 +43,7 @@ test('Space HTML sandbox builder injects strict CSP, strips author CSP/base, esc
     data: {
       note: 'Bearer supersecrettoken12345 token=secretval987654',
       apiKey: 'sk-should-not-leak-999999',
-      nested: { items: ['ok', 'e2b_040e085c885abd90d826'] },
+      nested: { items: ['ok', 'e2b_syntheticFixtureOnly'] },
       xss: '</script><script>alert(1)</script>',
     },
     revision: 1,
@@ -51,11 +51,21 @@ test('Space HTML sandbox builder injects strict CSP, strips author CSP/base, esc
     updatedAt: 1000,
   }
 
+  assert.equal(redactSecretsDeep({ token: 'fixture-value' }).token, '***')
+  let deep: unknown = { token: 'fixture-value' }
+  for (let i = 0; i < 16; i++) deep = { deep }
+  assert.ok(!JSON.stringify(redactSecretsDeep(deep)).includes('fixture-value'))
+  const early = buildSandboxedSpaceSrcDoc({
+    space: { ...space, html: '<script>window.early=1</script><head></head>' },
+    runs: [], channelToken: 'fixture',
+  })
+  assert.ok(early.indexOf(SPACE_IFRAME_CSP) < early.indexOf('window.early'))
+
   const cleanData = redactSecretsDeep(space.data)
   assert.equal((cleanData as Record<string, unknown>).apiKey, '***')
   assert.ok(!JSON.stringify(cleanData).includes('supersecrettoken12345'))
   assert.ok(!JSON.stringify(cleanData).includes('secretval987654'))
-  assert.ok(!JSON.stringify(cleanData).includes('040e085c885abd90d826'))
+  assert.ok(!JSON.stringify(cleanData).includes('syntheticFixtureOnly'))
 
   const srcDoc = buildSandboxedSpaceSrcDoc({
     space: { ...space, data: cleanData },
@@ -99,6 +109,9 @@ test('schedule expression parser, next-run computation, check output fingerprint
   // Next hourly calculation
   const nextHour = computeNextRunAt('0 * * * *', base, 'UTC')
   assert.equal(nextHour, Date.UTC(2026, 11, 26, 11, 0, 0))
+
+  assert.equal(computeNextRunAt('5/10 * * * *', base, 'UTC'), Date.UTC(2026, 11, 26, 10, 25))
+  assert.equal(computeNextRunAt('0 9 1 * 1', base, 'Asia/Shanghai'), Date.UTC(2026, 11, 28, 1))
 
   // Fingerprinting stability & change detection
   const f1 = normalizeCheckOutput('ok\r\n', '', 0)
@@ -330,6 +343,8 @@ test('Stage4Manager Spaces loop: submit action -> background agent calls space_s
         emitted.push({ owner, event, payload })
       },
       runBackgroundAgentOverride: async ({ prompt, onToolRpc }) => {
+        const blocked = await onToolRpc({ callId: 'forbidden', tool: 'schedule_create', args: {} })
+        assert.deepEqual((blocked as {ok: boolean}).ok, false)
         const sidMatch = prompt.match(/spaceId=([A-Za-z0-9_-]+)/)
         const ridMatch = prompt.match(/runId:\s*([A-Za-z0-9_-]+)/)
         const res = await onToolRpc({
@@ -378,6 +393,11 @@ test('Stage4Manager Spaces loop: submit action -> background agent calls space_s
     }
 
     const detail = await mgr.getSpaceDetail('user-a', spaceId)
+    const replay = await mgr.saveSpaceResult('user-a', {
+      runId: submitted.run!.id, spaceId, patch: { todos: [] }, summary: 'stale result',
+    })
+    assert.equal(replay.ok, false)
+    assert.equal((await mgr.getSpaceDetail('user-a', spaceId))?.space.revision, 2)
     assert.equal(detail?.space.revision, 2)
     assert.deepEqual(detail?.space.data.todos, ['Buy milk', 'Ship Stage 4'])
     assert.equal(detail?.runs[0]?.status, 'completed')
@@ -414,7 +434,7 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
       runtimeAuthToken: 'tok',
       pickApiKeys: () => ({}),
       ensureSandboxHandle: async () =>
-        makeFakeHandle(async () => ({ stdout: sandboxState + '\n', stderr: '', exitCode: 0 })),
+        makeFakeHandle(async (cmd) => ({ stdout: cmd === 'test -f ~/ok' ? '' : sandboxState + '\n', stderr: '', exitCode: 0 })),
       trackBackgroundRun: async (_owner, _w, fn) => fn(),
       postReportToMain: async (uid, r) => {
         reports.push({ userId: uid, origin: r.origin, content: r.content })
@@ -443,6 +463,10 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
       checkScript: 'rm -rf /',
     })
     assert.equal(badScript.ok, false)
+    assert.equal((await mgr.createScheduledTask('user-a', {
+      title: 'Needs approval', kind: 'cron', prompt: 'test', scheduleExpr: '@hourly',
+      verifyScript: 'rm ~/important.txt',
+    })).ok, false)
 
     // 2. Cron task fires on due tick and reports to Main; after pause, NEVER fires again
     const cronRes = await mgr.createScheduledTask('user-a', {
@@ -470,6 +494,9 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
 
     // Owner pauses cron -> future due ticks trigger 0 times
     assert.equal((await mgr.updateScheduledTask('user-a', cronId, { status: 'paused' })).ok, true)
+    assert.equal(await store.updateScheduledTaskRuntimeState(cronId, {
+      expectedDueAt: null, nextRunAt: cronDueAt + 1000,
+    }), undefined)
     assert.equal(await mgr.tickScheduler(cronDueAt + 300_000), 0)
     await new Promise((r) => setTimeout(r, 30))
     assert.equal(agentWakeCalls, 1)
@@ -482,6 +509,7 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
       scheduleExpr: 'every 30s',
       prompt: '分析变化并汇报',
       checkScript: 'cat ~/metric.txt',
+      verifyScript: 'test -f ~/ok',
     })
     assert.equal(hookRes.ok, true)
     const hookId = hookRes.task!.id
@@ -537,7 +565,14 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
     assert.equal(p6.ok, true)
     assert.equal(p6.run?.status, 'suppressed')
     assert.equal(p6.run?.nowThenVerdict, 'obsolete_suppressed')
+    nextAgentReply = 'new report'
+    sandboxState = 'STATE_V4'
+    mutateDuringAgentTo = 'STATE_V5'
+    assert.equal((await mgr.runScheduledTaskNow('user-a', hookId)).run?.status, 'suppressed')
     assert.equal(reports.length, 2)
+    assert.equal((await mgr.runScheduledTaskNow('user-a', hookId)).run?.status, 'reported')
+    assert.equal((await mgr.runScheduledTaskNow('user-a', hookId)).task?.lastRunStatus, 'unchanged')
+    assert.equal(reports.length, 3)
 
     await store.close()
   } finally {

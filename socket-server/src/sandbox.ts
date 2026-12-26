@@ -149,44 +149,9 @@ export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> 
         await walk(base, '', 0)
         return out.sort((a, b) => b.mtime - a.mtime)
       },
-      async execCommand(command, cmdOpts) {
-        const { execFile } = await import('node:child_process')
-        const fs = await import('node:fs/promises')
-        const base = localPath(root, scopeDir, '.')
-        await fs.mkdir(base, { recursive: true })
-        const timeoutMs = Math.max(1_000, Math.min(60_000, cmdOpts?.timeoutMs ?? 15_000))
-        return new Promise((resolve) => {
-          execFile(
-            '/bin/bash',
-            ['-lc', command],
-            {
-              cwd: base,
-              timeout: timeoutMs,
-              maxBuffer: 64 * 1024,
-              // 绝不把控制面的模型/云 API 密钥透传给轻量轮询脚本
-              env: {
-                PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-                HOME: base,
-                LANG: 'C.UTF-8',
-                LC_ALL: 'C.UTF-8',
-              },
-            },
-            (err, stdout, stderr) => {
-              if (!err) {
-                resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 })
-                return
-              }
-              const code = typeof (err as { code?: unknown }).code === 'number'
-                ? Number((err as { code: number }).code)
-                : 1
-              resolve({
-                stdout: String(stdout ?? ''),
-                stderr: String(stderr ?? '') || err.message,
-                exitCode: code,
-              })
-            },
-          )
-        })
+      async execCommand() {
+        // A local runtime URL does not imply a sandbox on the control-plane host.
+        throw new Error('轮询和复核脚本需要隔离沙箱，本机模式不执行脚本')
       },
     }
   }
