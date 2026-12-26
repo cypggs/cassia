@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   ApprovalAuditRecord,
   ApprovalCategory,
@@ -51,7 +51,27 @@ export function MemoryView({
   const [error, setError] = useState<string | null>(null)
   const [savedNotice, setSavedNotice] = useState(false)
 
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const selectedRef = useRef<MemoryFileName>(selected)
+  const prevSelectedRef = useRef<MemoryFileName>(selected)
+  selectedRef.current = selected
+  const pendingSelfUpdatesRef = useRef(0)
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const currentFile = files.find((f) => f.name === selected)
+
+  const flashSaved = useCallback(() => {
+    setSavedNotice(true)
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+    savedTimerRef.current = setTimeout(() => setSavedNotice(false), 2500)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+    }
+  }, [])
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -63,7 +83,7 @@ export function MemoryView({
       } else {
         setLoadedOnce(true)
         setLoadedRevision(revision)
-        const hit = res.files?.find((f) => f.name === selected)
+        const hit = res.files?.find((f) => f.name === selectedRef.current)
         if (hit) {
           setDraft(hit.content)
           setDirty(false)
@@ -72,7 +92,7 @@ export function MemoryView({
     } finally {
       setLoading(false)
     }
-  }, [onLoad, revision, selected])
+  }, [onLoad, revision])
 
   // 首次打开记忆 tab 自动拉取共享 home 文件（并按需播种默认模板）
   useEffect(() => {
@@ -81,34 +101,51 @@ export function MemoryView({
     }
   }, [active, loadedOnce, loading, refresh])
 
-  // 切文件 tab 时同步内容
+  // 切文件 tab 时重置草稿与提示；同 tab 下仅在无未保存修改且非保存中时同步远端内容（保留已保存提示）
   useEffect(() => {
-    if (!currentFile) return
-    setDraft(currentFile.content)
-    setDirty(false)
-    setSavedNotice(false)
-    setError(null)
-  }, [selected, currentFile?.content, currentFile?.exists])
+    const tabChanged = prevSelectedRef.current !== selected
+    prevSelectedRef.current = selected
+    if (tabChanged) {
+      setDraft(currentFile?.content ?? '')
+      setDirty(false)
+      setSavedNotice(false)
+      setError(null)
+      return
+    }
+    if (currentFile && !dirty && !saving) {
+      setDraft(currentFile.content)
+    }
+  }, [selected, currentFile?.content, currentFile?.exists, dirty, saving])
 
-  // 若 Agent 写回了 MEMORY.md 且当前用户没有未保存草稿，切回或处于本 tab 时自动同步
+  // 消费自身 save/delete/reset 触发的 revision 递增；外部（如 Agent 写回 MEMORY.md）触发且无未保存草稿时自动刷新
   useEffect(() => {
-    if (active && loadedOnce && revision > loadedRevision && !dirty && !loading) {
+    if (revision <= loadedRevision) return
+    if (pendingSelfUpdatesRef.current > 0) {
+      pendingSelfUpdatesRef.current -= 1
+      setLoadedRevision(revision)
+      return
+    }
+    if (active && loadedOnce && !dirty && !loading && !saving) {
       void refresh()
     }
-  }, [active, loadedOnce, revision, loadedRevision, dirty, loading, refresh])
+  }, [active, loadedOnce, revision, loadedRevision, dirty, loading, saving, refresh])
 
   const handleSave = async () => {
+    const target = selected
+    const submitted = draft
     setSaving(true)
     setError(null)
+    pendingSelfUpdatesRef.current += 1
     try {
-      const res = await onSave(selected, draft)
+      const res = await onSave(target, submitted)
       if (!res.ok) {
+        pendingSelfUpdatesRef.current = Math.max(0, pendingSelfUpdatesRef.current - 1)
         setError(res.error ?? 'Save failed')
       } else {
-        setDirty(false)
-        setSavedNotice(true)
-        setLoadedRevision(revision)
-        setTimeout(() => setSavedNotice(false), 2500)
+        if (selectedRef.current === target && draftRef.current === submitted) {
+          setDirty(false)
+        }
+        flashSaved()
       }
     } finally {
       setSaving(false)
@@ -116,13 +153,16 @@ export function MemoryView({
   }
 
   const handleDelete = async () => {
+    const target = selected
     setSaving(true)
     setError(null)
+    pendingSelfUpdatesRef.current += 1
     try {
-      const res = await onDelete(selected)
+      const res = await onDelete(target)
       if (!res.ok) {
+        pendingSelfUpdatesRef.current = Math.max(0, pendingSelfUpdatesRef.current - 1)
         setError(res.error ?? 'Delete failed')
-      } else {
+      } else if (selectedRef.current === target) {
         setDraft('')
         setDirty(false)
       }
@@ -132,24 +172,26 @@ export function MemoryView({
   }
 
   const handleReset = async () => {
+    const target = selected
     setSaving(true)
     setError(null)
+    pendingSelfUpdatesRef.current += 1
     try {
-      const res = await onReset(selected)
+      const res = await onReset(target)
       if (!res.ok) {
+        pendingSelfUpdatesRef.current = Math.max(0, pendingSelfUpdatesRef.current - 1)
         setError(res.error ?? 'Reset failed')
-      } else if (res.file) {
+      } else if (res.file && selectedRef.current === target) {
         setDraft(res.file.content)
         setDirty(false)
-        setSavedNotice(true)
-        setTimeout(() => setSavedNotice(false), 2500)
+        flashSaved()
       }
     } finally {
       setSaving(false)
     }
   }
 
-  const staleRemote = loadedOnce && revision > loadedRevision && dirty
+  const staleRemote = loadedOnce && revision > loadedRevision && dirty && pendingSelfUpdatesRef.current === 0
 
   return (
     <div className="memory-panel" data-memory-panel="1">
