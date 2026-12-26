@@ -213,7 +213,8 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const mcpJson = process.env.MCP_SERVERS
   if (mcpJson) {
     try {
-      await sbx.commands.run('mkdir -p /home/user/.pi/agent', { user: 'user' })
+      // AGS 默认 cwd 为 /workspace，桌面镜像只创建了 /home/user/workspace。
+      await sbx.commands.run('mkdir -p /home/user/.pi/agent', { user: 'user', cwd: '/home/user' })
       await sbx.files.write('/home/user/.pi/agent/mcp.json', mcpJson, { user: 'user' })
     } catch (e) {
       console.warn(`[mcp] mcp.json 写入失败(会话不带 MCP 继续):`, e instanceof Error ? e.message : e)

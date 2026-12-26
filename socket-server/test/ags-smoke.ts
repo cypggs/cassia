@@ -33,7 +33,8 @@ if (!local) {
   assert(isAgs() && process.env.E2B_TEMPLATE && process.env.E2B_API_KEY)
   assert(!process.env.AGENT_RUNTIME_URL && !process.env.E2B_API_URL && !process.env.E2B_DEBUG)
   assert(!process.env.E2B_SANDBOX_URL)
-  delete process.env.MCP_SERVERS
+  // 不传生产 MCP 配置。用空列表检测新沙箱能否写入用户目录。
+  process.env.MCP_SERVERS = '{"mcpServers":{}}'
 }
 const handle = local ? await localHandle() : await provision({ sessionId, model })
 const http = createServer()
@@ -51,7 +52,8 @@ try {
   await once(runtime, 'open', { signal: deadline })
   runtime.send(JSON.stringify({ type: 'attach', sessionId, model }))
   runtime.send(JSON.stringify({ type: 'console_start', cols: 80, rows: 24 }))
-  runtime.send(JSON.stringify({ type: 'console_input', data: 'cat probe.txt; echo; id -un\r' }))
+  const checkMcp = local ? '' : 'test -s "$HOME/.pi/agent/mcp.json" && '
+  runtime.send(JSON.stringify({ type: 'console_input', data: checkMcp + 'cat probe.txt; echo; id -un\r' }))
   let output = ''
   while (!output.includes('cassia-ags-ok\r\nuser')) {
     const [frame] = await once(runtime, 'message', { signal: deadline })

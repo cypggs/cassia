@@ -22,7 +22,14 @@ docker push "$IMAGE"
 
 在[控制台创建工具](https://cloud.tencent.com/document/product/1814/123820)，或使用已有 CAM 授权的 [agr CLI](https://cloud.tencent.com/document/product/1814/132205)。镜像推送需要仓库写权限，工具执行角色需要镜像拉取权限。运行时的 E2B 兼容 API Key 用于启动实例。无需把 CAM 密钥放到 Cassia 服务器。
 
-以 `sandbox-ags/tool.example.json` 为准。个人版仓库替换 Image 和 RoleArn，企业版同时按控制台要求修改仓库类型等参数。使用 CLI 时将改好的配置保存在工作树外，运行 `agr --region ap-guangzhou -o json tool create --request @tool.json`，确认工具状态为 ACTIVE。
+以 `sandbox-ags/tool.example.json` 为准。个人版仓库替换 Image 和 RoleArn，企业版同时按控制台要求修改仓库类型等参数。将改好的配置保存在工作树外，执行以下命令并确认状态为 ACTIVE。
+
+```bash
+tccli ags CreateSandboxTool --region ap-guangzhou --cli-input-json file://../tool.json
+tccli ags DescribeSandboxToolList --region ap-guangzhou
+```
+
+广州区实测健康检查 ReadyTimeoutMs 上限为 30000。个人版私有镜像注册时必须提供 RoleArn。专用角色由 `ags.cloud.tencent.com` 扮演，注册时需要 `tcr:DescribeImagePersonal` 和 `tcr:DescribeApplicationTokenPersonal`。后者为操作级权限，工具就绪后可收回，再用精简权限验证新建、暂停和恢复。下次更新镜像时重新核对权限。
 
 - 采用 linux/amd64，建议先用 2 核、4 GiB 内存、10 GiB 磁盘。
 - 启动命令为 `/opt/cassia-desktop/start-ags.sh`。TCP 49983 供 envd 使用，HTTP 探针为该端口的 `/health`。TCP 8330 和 5901 分别用于 runtime 和画面。无需对外开放 Chromium 的 9222 或原始 VNC 的 5900。
@@ -31,7 +38,7 @@ docker push "$IMAGE"
 
 ## 3. 先验收再切换
 
-在独立的、权限为 600 的 `.env.ags` 中设置下面三项。密钥通过受控渠道写入。不要设置 `AGENT_RUNTIME_URL`、`E2B_DEBUG`、`E2B_API_URL` 或 `E2B_SANDBOX_URL`。在没有其他 E2B 环境变量的 shell 里执行测试。
+在独立的、权限为 600 的 `.env.ags` 中设置下面三项。密钥通过受控渠道写入。不要设置 `AGENT_RUNTIME_URL`、`E2B_DEBUG`、`E2B_API_URL` 或 `E2B_SANDBOX_URL`。在没有其他 E2B 环境变量的 shell 里执行测试。使用控制台的 E2B 兼容格式。若云 API 返回 `ark_` 加 40 位十六进制串，当前 JS SDK 需要将前缀改为 `e2b_`，后面的值不变。
 
 ```dotenv
 E2B_DOMAIN=ap-guangzhou.tencentags.com

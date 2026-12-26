@@ -15,11 +15,11 @@
     ],
     "Probe": {
       "HttpGet": { "Path": "/health", "Port": 49983, "Scheme": "HTTP" },
-      "ReadyTimeoutMs": 60000,
+      "ReadyTimeoutMs": 30000,
       "ProbeTimeoutMs": 1000,
       "ProbePeriodMs": 1000,
       "SuccessThreshold": 1,
-      "FailureThreshold": 60
+      "FailureThreshold": 30
     },
     "Resources": { "CPU": "2", "Memory": "4Gi", "Storage": "10Gi" }
   }
