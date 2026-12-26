@@ -12,6 +12,7 @@ import type {
 } from '@cassia/shared'
 import { AgsScreen, isAgs, preserveAgsSandbox, serveAgsScreens } from './ags.js'
 import { RuntimeBridge } from './bridge.js'
+import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
 import { createStore } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
@@ -24,7 +25,8 @@ import { compactHistory } from './compact.js'
  */
 
 const PORT = Number(process.env.SOCKET_PORT ?? 4000)
-const MODEL = process.env.PI_MODEL ?? 'deepseek/deepseek-flash'
+const MODEL = resolveModel()
+const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 /** 空闲多久回收沙箱。沙箱是按时间计费的，忘了关就是一直在烧。 */
 const IDLE_MS = Number(process.env.SANDBOX_IDLE_MS ?? 15 * 60 * 1000)
 /**
@@ -462,7 +464,7 @@ async function ensureRuntime(sessionId: string): Promise<Live> {
       const remembered = (await store.getSession(sessionId))?.sandboxId
       if (remembered) {
         try {
-          const handle = await reconnect(remembered, sessionId)
+          const handle = await reconnect(remembered, sessionId, MODEL)
           const bridge = openBridge(sessionId, handle)
           const l: Live = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           live.set(sessionId, l)
@@ -507,6 +509,7 @@ function pickApiKeys(): Record<string, string> {
     'ANTHROPIC_API_KEY',
     'OPENAI_API_KEY',
     'MOONSHOT_API_KEY',
+    'KIMI_API_KEY',
     'OPENROUTER_API_KEY',
     'ZAI_API_KEY',
     'PI_API_KEY',
@@ -955,6 +958,7 @@ http.listen(PORT, () => {
   console.log('配置:', JSON.stringify({
     model: MODEL,
     provider: process.env.PI_PROVIDER ?? '(从模型前缀解析)',
+    anthropicBaseUrl: ANTHROPIC_BASE_URL_LOG,
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
     idle: fmtHours(IDLE_MS),

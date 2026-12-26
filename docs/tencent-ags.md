@@ -55,6 +55,6 @@ pnpm -F @cassia/socket-server exec tsx --env-file=../.env.ags test/ags-smoke.ts
 
 通过后，在发布前备份配置与数据库，记录当前代码版本。**历史聊天仍在原库，旧 E2B 沙箱内的文件、进程和快照不会跨云迁移**。需要的文件应在旧服务可用时另行导出。切换后的首次使用会创建新环境。
 
-1. 发布本版本。systemd 部署将三项值一起更新到 `.env.production` 并保持权限 600，Compose 更新 `.env`。保留模型密钥和其他业务设置，核对 `PI_MODEL=deepseek/deepseek-flash`、`PI_PROVIDER=deepseek` 及外部 HTTPS 地址 `NEXT_PUBLIC_SOCKET_URL`。清空本地 runtime 覆盖。
+1. 发布本版本。systemd 部署将三项值一起更新到 `.env.production` 并保持权限 600，Compose 更新 `.env`。保留模型密钥和其他业务设置，核对模型配置（例如 DeepSeek `PI_MODEL=deepseek/deepseek-flash`、`PI_PROVIDER=deepseek`，或 Anthropic 兼容网关 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`PI_MODEL=anthropic/k3.2-flash`、`PI_PROVIDER=anthropic`）及外部 HTTPS 地址 `NEXT_PUBLIC_SOCKET_URL`。清空本地 runtime 覆盖。
 2. 重启 `cassia-socket` 或重建 socket 容器。按[部署指南](deploy.md)检查首页、Socket.IO、真实对话的终端增量输出，并手工检查桌面及附件。
 3. 回滚时恢复原代码、域名配置、模板和匹配的 API Key，重启控制面。旧 E2B 账户须有可用额度。对已经切换过的会话，如需原实例映射可查备份，避免用旧数据库覆盖新增对话。核对两端遗留实例和费用。

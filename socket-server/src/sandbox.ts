@@ -27,6 +27,7 @@
 
 import type { Sandbox } from 'e2b'
 import { agsHeaders, isAgs } from './ags.js'
+import { buildSandboxModelsJson, resolveModel } from './models.js'
 
 export interface RuntimeHandle {
   /** AGS 管理凭证只用于服务端到沙箱的请求 */
@@ -163,6 +164,8 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const ags = isAgs()
   if (ags && !process.env.E2B_TEMPLATE) throw new Error('请将 E2B_TEMPLATE 设置为腾讯云自定义桌面工具名')
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
+  // 提前校验 ANTHROPIC_BASE_URL，配置非法时不创建计费沙箱。
+  const modelsJson = buildSandboxModelsJson(opts.model)
 
   // create 本身要有时限：E2B 控制面抖动时这个 promise 可能永远不落，
   // 前端就永远停在「正在准备计算环境…」（线上踩过）。超时要杀得掉就杀，
@@ -200,6 +203,11 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
 
   try {
     await waitHealthy(sbx)
+    // 自定义 ANTHROPIC_BASE_URL 必须写入 models.json 后才能 attach；
+    // 失败即中止并清理新建沙箱，避免把网关密钥误发给默认 api.anthropic.com。
+    if (modelsJson) {
+      await writePiAgentFile(sbx, 'models.json', modelsJson)
+    }
   } catch (e) {
     // 仅清理本次新建失败的实例，接回已有会话时不销毁用户的文件。
     await sbx.kill().catch(() => {})
@@ -213,15 +221,19 @@ async function provisionE2B(opts: { model: string; sessionId: string }): Promise
   const mcpJson = process.env.MCP_SERVERS
   if (mcpJson) {
     try {
-      // AGS 默认 cwd 为 /workspace，桌面镜像只创建了 /home/user/workspace。
-      await sbx.commands.run('mkdir -p /home/user/.pi/agent', { user: 'user', cwd: '/home/user' })
-      await sbx.files.write('/home/user/.pi/agent/mcp.json', mcpJson, { user: 'user' })
+      await writePiAgentFile(sbx, 'mcp.json', mcpJson)
     } catch (e) {
       console.warn(`[mcp] mcp.json 写入失败(会话不带 MCP 继续):`, e instanceof Error ? e.message : e)
     }
   }
 
   return sandboxHandle(sbx, opts.sessionId, timeoutMs, SCREEN_TEMPLATES.has(template) || ags)
+}
+
+async function writePiAgentFile(sbx: Sandbox, filename: string, content: string): Promise<void> {
+  // AGS 默认 cwd 为 /workspace，桌面镜像只创建了 /home/user/workspace。
+  await sbx.commands.run('mkdir -p /home/user/.pi/agent', { user: 'user', cwd: '/home/user' })
+  await sbx.files.write(`/home/user/.pi/agent/${filename}`, content, { user: 'user' })
 }
 
 function sandboxHandle(sbx: Sandbox, sessionId: string, timeoutMs: number, desktop: boolean): RuntimeHandle {
@@ -317,9 +329,17 @@ function makeTouch(
  *
  * AGS 需要重建画面通道，原 E2B 模板继续使用历史事件里的直连地址。
  */
-export async function reconnect(sandboxId: string, sessionId: string): Promise<RuntimeHandle> {
+export async function reconnect(
+  sandboxId: string,
+  sessionId: string,
+  model = resolveModel(),
+): Promise<RuntimeHandle> {
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
+  const modelsJson = buildSandboxModelsJson(model)
   const sbx = await connectSandbox(sandboxId, timeoutMs)
+  if (modelsJson) {
+    await writePiAgentFile(sbx, 'models.json', modelsJson)
+  }
   return sandboxHandle(sbx, sessionId, timeoutMs, isAgs())
 }
 
