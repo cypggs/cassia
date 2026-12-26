@@ -135,6 +135,13 @@ const dict = {
   'tab.files': { en: 'Files', zh: '文件' },
   'tab.memory': { en: 'Memory', zh: '记忆' },
   'tab.audit': { en: 'Audit', zh: '审计' },
+  'tab.logs': { en: 'Logs', zh: '日志' },
+  'logs.empty': { en: 'No sandbox logs yet', zh: '还没有沙箱日志' },
+  'logs.hint': {
+    en: 'pi stderr and runtime lifecycle, streamed from the sandbox.',
+    zh: 'pi stderr 与 runtime 生命周期事件，从沙箱实时回传。',
+  },
+  'logs.refresh': { en: 'Refresh', zh: '刷新' },
 
   // ── Stage 3：运行中作业状态条与插话控制面 ──
   'job.running': { en: 'Running', zh: '执行中' },

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SandboxUpdateEvent,
@@ -27,7 +28,7 @@ import { ApprovalAuditView, MemoryView } from './MemoryPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -35,6 +36,12 @@ export interface ConsoleOps {
   consoleInput: (sessionId: string, data: string) => void
   consoleResize: (sessionId: string, cols: number, rows: number) => void
   consoleClose: (sessionId: string) => void
+}
+
+/** Stage 5 沙箱日志：快照拉取 + 实时推送累积（useCassia 持有） */
+export interface LogsOps {
+  logs: LogLine[]
+  loadLogs: (sessionId: string, limit?: number) => Promise<LogLine[]>
 }
 
 export interface Stage3PanelOps {
@@ -68,6 +75,8 @@ export function ComputerPanel({
   approvalAudits,
   pendingApprovalCount,
   refreshApprovals,
+  logs,
+  loadLogs,
   ...consoleOps
 }: {
   events: AgentEvent[]
@@ -75,7 +84,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps & Stage3PanelOps) {
+} & ConsoleOps & Stage3PanelOps & LogsOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -118,6 +127,16 @@ export function ComputerPanel({
               {pendingApprovalCount > 0 && <span className="tab-badge">{pendingApprovalCount}</span>}
             </button>
           )}
+          <button
+            className={tab === 'logs' ? 'tab on' : 'tab'}
+            data-tab="logs"
+            onClick={() => {
+              setTab('logs')
+              if (sessionId) void loadLogs(sessionId)
+            }}
+          >
+            {t('tab.logs')}
+          </button>
         </div>
         {onClose && (
           <button className="pc-close" onClick={onClose} title={t('mobile.close')}>
@@ -180,6 +199,9 @@ export function ComputerPanel({
             />
           </div>
         )}
+        <div className={tab === 'logs' ? 'view' : 'view off'}>
+          <LogsView logs={logs} sessionId={sessionId} active={tab === 'logs'} onRefresh={() => sessionId && loadLogs(sessionId)} />
+        </div>
       </div>
     </div>
   )
@@ -830,6 +852,71 @@ function OpView({ op }: { op: FileOp }) {
         : op.status === 'running'
           ? <div className="dim op-loading">{t('files.opRunning')}</div>
           : null}
+    </div>
+  )
+}
+
+/**
+ * 沙箱日志视图（Stage 5 日志回传）：pi stderr + runtime 生命周期。
+ * 行来自控制面环形缓冲（logs_update 实时推送 + get_logs 快照对账），
+ * 视图常驻挂载、切 tab 只切显隐；新行到达自动滚到底部。
+ */
+function LogsView({
+  logs,
+  sessionId,
+  active,
+  onRefresh,
+}: {
+  logs: LogLine[]
+  sessionId: string | null
+  active: boolean
+  onRefresh: () => void
+}) {
+  const { t, locale } = useI18n()
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
+
+  useEffect(() => {
+    if (active && sessionId) onRefresh()
+    // 打开面板时拉一次快照对账（断线期间的推送会丢）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, sessionId])
+
+  useEffect(() => {
+    const el = bodyRef.current
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight
+  }, [logs])
+
+  return (
+    <div className="logs-view">
+      <div className="logs-bar">
+        <span className="dim">{t('logs.hint')}</span>
+        <button className="ghost" onClick={onRefresh} disabled={!sessionId}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div
+        className="logs-body"
+        ref={bodyRef}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+        }}
+      >
+        {logs.length === 0 ? (
+          <div className="empty">
+            <p>{t('logs.empty')}</p>
+          </div>
+        ) : (
+          logs.map((l, i) => (
+            <div key={i} className={`log-line src-${l.src}`}>
+              <span className="log-ts">{new Date(l.ts).toLocaleTimeString(locale, { hour12: false })}</span>
+              <span className="log-src">{l.src}</span>
+              <span className="log-text">{l.line}</span>
+            </div>
+          ))
+        )}
+      </div>
     </div>
   )
 }

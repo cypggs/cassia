@@ -21,6 +21,7 @@ import type {
   JobSnapshot,
   JoinSessionAck,
   JoinSessionPayload,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SearchHit,
@@ -189,6 +190,31 @@ const startWaiters = new Map<string, Set<() => void>>()
 const dormantWaiters = new Map<string, Set<() => void>>()
 
 const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB ?? 100) * 1024 * 1024
+
+// ── 沙箱日志回传（CAS-281 Stage 5） ─────────────────────────────────────
+// 控制面侧会话日志环形缓冲：runtime 每秒推 log_batch，断线重连后对账用
+// logs_snapshot 全量替换。不持久化 —— 排障「最近窗口」。LOG_SHIPPING=0 时
+// 控制面不回填也不广播（runtime 侧同时停止推送，双向静音）。
+const LOG_SHIPPING = process.env.LOG_SHIPPING !== '0'
+const SESSION_LOG_CAP = 1_000
+const sessionLogs = new Map<string, LogLine[]>()
+
+function pushSessionLogs(sessionId: string, lines: LogLine[], replace = false): void {
+  if (!LOG_SHIPPING || !lines.length) return
+  const buf = replace ? [] : sessionLogs.get(sessionId) ?? []
+  buf.push(...lines)
+  if (buf.length > SESSION_LOG_CAP) buf.splice(0, buf.length - SESSION_LOG_CAP)
+  sessionLogs.set(sessionId, buf)
+  io.to(sessionId).emit('logs_update', { sessionId, lines, reset: replace })
+}
+
+/** bridge 接好日志通道：批量追加 + 快照替换；bridge open 时主动要一份全量对账 */
+function attachLogBridgeHandlers(sessionId: string, bridge: RuntimeBridge): void {
+  if (!LOG_SHIPPING) return
+  bridge.on('log_batch', (lines: LogLine[]) => pushSessionLogs(sessionId, lines))
+  bridge.on('logs_snapshot', (lines: LogLine[]) => pushSessionLogs(sessionId, lines, true))
+  bridge.on('open', () => bridge.logsGet())
+}
 
 function screenScopeOf(userKey: string): string {
   return 'u-' + createHash('sha256').update(userKey).digest('hex').slice(0, 16)
@@ -950,6 +976,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     schedulerEnabled: SCHEDULER_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
+  attachLogBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1338,6 +1365,7 @@ function openLegacyBridge(
     schedulerEnabled: SCHEDULER_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
+  attachLogBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1842,6 +1870,7 @@ io.on('connection', (socket) => {
     eventQueue.clearSession(p.sessionId)
     jobRegistry.deleteSession(p.sessionId)
     queuedPreStartSteers.delete(p.sessionId)
+    sessionLogs.delete(p.sessionId)
     const fb = abortFallbackTimers.get(p.sessionId)
     if (fb) {
       clearTimeout(fb)
@@ -2525,6 +2554,15 @@ io.on('connection', (socket) => {
     if (!l) return
     l.consoleActive = false
     l.bridge?.consoleClose()
+  })
+
+  // ── Stage 5：沙箱日志查询（回传管道的控制面出口） ──────────────────────
+  socket.on('get_logs', async (p: { sessionId?: string; limit?: number }, ack?: (r: unknown) => void) => {
+    const sessionId = String(p?.sessionId ?? '')
+    if (!sessionId || !(await commercial.owns(userId, sessionId))) return ack?.({ ok: false })
+    const buf = sessionLogs.get(sessionId) ?? []
+    const limit = Math.max(1, Math.min(SESSION_LOG_CAP, Number(p?.limit) || 200))
+    ack?.({ ok: true, lines: buf.slice(-limit) })
   })
 
   // ── Stage 4：Spaces 交互空间 Socket API（所有写/读严格绑定当前 userId）──

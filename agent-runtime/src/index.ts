@@ -15,6 +15,7 @@ import {
   type SessionKind,
 } from '@cassia/shared'
 import { FileConflictTracker } from './file-guard.js'
+import { SessionLogBuffer } from './log-buffer.js'
 import { PiClient, type PiEvent } from './pi-client.js'
 import { buildSystemPrompt, seedMemoryTemplatesIfNeeded } from './session-prompt.js'
 import { Translator } from './translate.js'
@@ -53,6 +54,10 @@ const MODEL = process.env.PI_MODEL ?? 'deepseek/deepseek-flash'
 const THINKING = process.env.PI_THINKING ?? 'off'
 /** pi 工具集增量调整(逗号分隔,如 "+codemode")。默认空 = pi 默认工具 */
 const TOOLS_ADJUST = (process.env.PI_TOOLS_ADJUST ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+/** 日志回传开关（CAS-281 Stage 5）：默认开启；设 LOG_SHIPPING=0 停止向控制面推送 */
+const LOG_SHIPPING = process.env.LOG_SHIPPING !== '0'
+/** 推送批次间隔：1s 一批，防刷屏 */
+const LOG_FLUSH_MS = 1_000
 
 const APPROVAL_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/approval-guard.ts', import.meta.url))
 const MEMORY_CONTEXT_EXTENSION = fileURLToPath(new URL('../pi-extension/memory-context.ts', import.meta.url))
@@ -114,6 +119,8 @@ interface Agent {
   pendingToolRpcs: Map<string, PendingToolRpcEntry>
   /** pi 当前是否处于运行中（agent_start → agent_settled），用于消除 steer 边界竞态 */
   running: boolean
+  /** 会话级日志环形缓冲（pi stderr + runtime 生命周期，回传控制面排障用） */
+  logBuffer: SessionLogBuffer
   /** 若 steer 在本轮即将结束的毫秒级窗口到达并滞留在 pi 队列，settled 后自动升格为新 prompt */
   unconsumedSteers: string[]
 }
@@ -259,6 +266,7 @@ function getAgent(sessionId: string, opts?: AttachOpts): Agent {
     pendingToolRpcs: new Map(),
     running: false,
     unconsumedSteers: [],
+    logBuffer: new SessionLogBuffer(Number(process.env.LOG_BUFFER_LINES ?? 500)),
   }
   agents.set(sessionId, agent)
   spawnPi(sessionId, agent)
@@ -621,11 +629,13 @@ function spawnPi(sessionId: string, agent: Agent): void {
     toolsAdjust: TOOLS_ADJUST,
   })
   agent.pi = pi
+  agent.logBuffer.push('runtime', `spawn pi model=${agent.opts.model ?? MODEL} cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} approval=${approvalEnabled ? 'on' : 'off'}`)
 
   pi.on('event', (ev) => {
     if (agent.pi !== pi) return
     if (ev.type === 'extension_error') {
       const extPath = String(ev.extensionPath ?? '')
+      agent.logBuffer.push('pi', `extension_error (${extPath}): ${String(ev.error ?? '')}`)
       console.error(`[pi ${sessionId}] extension_error (${extPath}):`, ev.error)
       if (approvalEnabled && extPath.includes('approval-guard')) {
         agent.approvalGuardBroken = true
@@ -663,6 +673,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   })
   pi.on('stderr', (s: string) => {
     if (agent.pi !== pi) return
+    agent.logBuffer.push('pi', s)
     console.error(`[pi ${sessionId}]`, s.trimEnd())
     if (approvalEnabled && /approval-guard/i.test(s) && /error|failed|cannot find/i.test(s)) {
       agent.approvalGuardBroken = true
@@ -670,6 +681,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   })
   pi.on('error', (e: Error) => {
     if (agent.pi !== pi) return
+    agent.logBuffer.push('runtime', `spawn error: ${e.message}`)
     console.error(`[pi ${sessionId}] spawn error:`, e.message)
   })
   pi.on('ready', () => {
@@ -682,6 +694,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   })
   pi.on('exit', (code: number | null) => {
     if (agent.pi !== pi) return
+    agent.logBuffer.push('runtime', `pi exited with ${code}`)
     console.error(`[pi ${sessionId}] exited with ${code}`)
     agent.ready = false
     agent.activeFileTools.clear()
@@ -858,6 +871,7 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
     return
   }
   agent.reviveLog.push(now)
+  agent.logBuffer.push('runtime', `看门狗触发自愈: ${reason}`)
   console.error(`[pi ${sessionId}] 看门狗触发自愈: ${reason}`)
 
   const gen = ++agent.reconfigGen
@@ -890,6 +904,7 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
     }
     await agent.pi.setSteeringMode('all').catch(() => {})
     agent.ready = true
+    agent.logBuffer.push('runtime', `自愈完成，上下文${restored ? '已接回' : '未接回'}`)
     broadcast(sessionId, {
       id: `revived-${sessionId}-${Date.now()}`,
       type: 'statusUpdate',
@@ -900,6 +915,7 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
     })
     console.error(`[pi ${sessionId}] 自愈完成，上下文${restored ? '已接回' : '未接回'}`)
   } catch (e) {
+    agent.logBuffer.push('runtime', `自愈失败: ${e instanceof Error ? e.message : String(e)}`)
     console.error(`[pi ${sessionId}] 自愈失败:`, e instanceof Error ? e.message : e)
     broadcast(sessionId, {
       id: `revive-fail-${sessionId}-${Date.now()}`,
@@ -950,6 +966,19 @@ const watchdog = setInterval(() => {
   }
 }, WATCHDOG_MS)
 watchdog.unref()
+
+/** 日志回传：每秒把各会话缓冲里的新行批量推给控制面；关闭时仅丢弃不推送 */
+const logFlush = setInterval(() => {
+  for (const [sessionId, agent] of agents) {
+    if (!LOG_SHIPPING) {
+      agent.logBuffer.drain()
+      continue
+    }
+    const batch = agent.logBuffer.drain(200)
+    if (batch.length) broadcastFrame(sessionId, { type: 'log_batch', lines: batch })
+  }
+}, LOG_FLUSH_MS)
+logFlush.unref()
 
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {
@@ -1184,6 +1213,15 @@ wss.on('connection', (ws, req) => {
           if (c) {
             try { c.kill() } catch { /* 已退出 */ }
           }
+          break
+        }
+        case 'logs_get': {
+          // 控制面（或 UI 经控制面）拉全量快照 —— 断线重连后对账用。
+          // 快照已含全部行，顺手清掉待推送队列，避免快照+后续批次重复同一条。
+          const target = agents.get(sessionId)
+          const lines = target?.logBuffer.snapshot() ?? []
+          target?.logBuffer.drain()
+          sendFrame(ws, { type: 'logs_snapshot', sessionId, lines })
           break
         }
       }

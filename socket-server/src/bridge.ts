@@ -4,6 +4,7 @@ import type {
   AgentEvent,
   ApprovalOutcome,
   ApprovalSpec,
+  LogLine,
   MemoryFileName,
   SessionKind,
 } from '@cassia/shared'
@@ -135,6 +136,7 @@ export class RuntimeBridge extends EventEmitter {
         event?: AgentEvent
         data?: string
         code?: number
+        lines?: unknown[]
         approvalId?: string
         toolCallId?: string
         spec?: ApprovalSpec
@@ -162,6 +164,8 @@ export class RuntimeBridge extends EventEmitter {
       if (msg.type === 'event' && msg.event) this.emit('event', msg.event)
       else if (msg.type === 'console' && typeof msg.data === 'string') this.emit('console', msg.data)
       else if (msg.type === 'console_exit') this.emit('console_exit', msg.code ?? 0)
+      else if (msg.type === 'log_batch' && Array.isArray(msg.lines)) this.emit('log_batch', msg.lines as LogLine[])
+      else if (msg.type === 'logs_snapshot' && Array.isArray(msg.lines)) this.emit('logs_snapshot', msg.lines as LogLine[])
       else if (msg.type === 'approval_request' && msg.approvalId && msg.spec) {
         this.emit('approval_request', {
           approvalId: msg.approvalId,
@@ -292,6 +296,11 @@ export class RuntimeBridge extends EventEmitter {
 
   consoleClose(): boolean {
     return this.send({ type: 'console_close' })
+  }
+
+  /** 拉取沙箱内该会话的日志全量快照（断线重连/日志面板打开时对账） */
+  logsGet(): boolean {
+    return this.send({ type: 'logs_get' })
   }
 
   getAttachReady(): BridgeAttachReady | null {

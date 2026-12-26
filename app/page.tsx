@@ -701,6 +701,8 @@ function Workspace({
         onClose={() => setMobilePc(false)}
         memoryFilesEnabled={os.features.memoryFiles}
         approvalGateEnabled={os.features.approvalGate}
+        logs={os.logs}
+        loadLogs={os.loadLogs}
         memoryFiles={os.memoryFiles}
         memoryRevision={os.memoryRevision}
         loadMemoryFiles={os.loadMemoryFiles}

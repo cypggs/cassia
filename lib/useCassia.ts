@@ -10,6 +10,7 @@ import type {
   EventEnvelope,
   JobSnapshot,
   JoinSessionAck,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SandboxUpdateEvent,
@@ -135,6 +136,8 @@ export function useCassia() {
   const [scheduleRuns, setScheduleRuns] = useState<ScheduledTaskRunRecord[]>([])
   const [highlightEventId, setHighlightEventId] = useState<string | null>(null)
   const [stickySharedSandbox, setStickySharedSandbox] = useState<SandboxUpdateEvent | null>(null)
+  /** 当前会话的沙箱日志（logs_update 推送累积；切会话清空重拉） */
+  const [logs, setLogs] = useState<LogLine[]>([])
   const lastIdRef = useRef<string | undefined>(undefined)
   /** 会话加载失败计数（join ack null）—— 页面据此弹 toast 提示重试 */
   const [loadError, setLoadError] = useState(0)
@@ -223,6 +226,7 @@ export function useCassia() {
       setSessionId(id)
       currentSessionRef.current = id
       setEvents([])
+      setLogs([])
       setActiveJob(null)
       setHighlightEventId(focusEventId ?? null)
       lastIdRef.current = undefined
@@ -383,6 +387,14 @@ export function useCassia() {
     })
     s.on('console_exited', () => {
       for (const cb of consoleExitListenersRef.current) cb()
+    })
+    s.on('logs_update', ({ sessionId: sid, lines, reset }: { sessionId: string; lines: LogLine[]; reset?: boolean }) => {
+      if (currentSessionRef.current !== sid || !Array.isArray(lines)) return
+      setLogs((prev) => {
+        const base = reset ? [] : prev
+        const merged = [...base, ...lines]
+        return merged.length > 1000 ? merged.slice(-1000) : merged
+      })
     })
 
     return () => {
@@ -680,6 +692,19 @@ export function useCassia() {
     socketRef.current?.emit('console_close', { sessionId })
   }, [])
 
+  /** 拉当前会话的沙箱日志快照（打开日志面板/重连对账用） */
+  const loadLogs = useCallback((sid: string, limit = 300): Promise<LogLine[]> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve([])
+    return new Promise((resolve) => {
+      s.emit('get_logs', { sessionId: sid, limit }, (res: { ok?: boolean; lines?: LogLine[] }) => {
+        const lines = res?.ok && Array.isArray(res.lines) ? res.lines : []
+        setLogs(lines)
+        resolve(lines)
+      })
+    })
+  }, [])
+
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
@@ -908,6 +933,7 @@ export function useCassia() {
     renameSession, togglePin, archiveSession, deleteSession,
     searchMessages, sendToMain,
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,
+    logs, loadLogs,
     wallet, sessionCredits, createCheckout, refreshWallet,
     rechargeOpen, setRechargeOpen, loadError,
   }
