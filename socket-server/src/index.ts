@@ -1398,7 +1398,8 @@ io.on('connection', (socket) => {
     }
     const deleted = await store.deleteSession(p.sessionId)
     if (!deleted) return ack?.(false)
-    io.to(p.sessionId).emit('session_deleted', { sessionId: p.sessionId })
+    if (userId) io.to(`user:${userId}`).emit('session_deleted', { sessionId: p.sessionId })
+    else io.emit('session_deleted', { sessionId: p.sessionId })
     ack?.(true)
   })
 

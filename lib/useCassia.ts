@@ -269,10 +269,16 @@ export function useCassia() {
     [refreshSessions],
   )
 
-  const deleteSession = useCallback((id: string) => {
-    // 列表/视图的清理由服务端广播的 session_deleted 统一做（本端异端一致）
-    socketRef.current?.emit('delete_session', { sessionId: id })
-  }, [])
+  const deleteSession = useCallback(
+    (id: string) => {
+      // 列表/视图的清理由服务端广播的 session_deleted 统一做（本端异端一致），
+      // ack 兜底刷新列表确保删非当前会话时也立刻生效
+      socketRef.current?.emit('delete_session', { sessionId: id }, (ok: boolean) => {
+        if (ok) refreshSessions()
+      })
+    },
+    [refreshSessions],
+  )
 
   const searchMessages = useCallback((query: string): Promise<SearchHit[]> => {
     const q = query.trim()

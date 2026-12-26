@@ -164,7 +164,7 @@ html, body {
 button.new {
   background: transparent; color: var(--dim);
   border: 1px solid var(--line); border-radius: 6px;
-  padding: 4px 9px; font-size: 12px; cursor: pointer;
+  padding: 4px 8px; font-size: 12px; cursor: pointer; white-space: nowrap;
 }
 button.new:hover { color: var(--fg); border-color: var(--accent); }
 
@@ -172,16 +172,16 @@ button.new:hover { color: var(--fg); border-color: var(--accent); }
 .side-toggle {
   background: transparent; color: var(--dim);
   border: 1px solid var(--line); border-radius: 6px;
-  padding: 3px 7px; font-size: 12px; cursor: pointer; line-height: 1.3;
+  padding: 3px 6px; font-size: 12px; cursor: pointer; line-height: 1.3;
 }
 .side-toggle:hover { color: var(--fg); border-color: var(--accent); }
 
-.head-actions { display: flex; align-items: center; gap: 6px; }
+.head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
 .lang-toggle {
   background: transparent; color: var(--dim);
   border: 1px solid var(--line); border-radius: 6px;
-  padding: 3px 8px; font-size: 11px; cursor: pointer;
+  padding: 3px 7px; font-size: 11px; cursor: pointer; white-space: nowrap;
 }
 .lang-toggle:hover { color: var(--fg); border-color: var(--dim); }
 .login-lang { position: fixed; top: 16px; right: 16px; }
