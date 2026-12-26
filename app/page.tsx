@@ -703,6 +703,8 @@ function Workspace({
         approvalGateEnabled={os.features.approvalGate}
         logs={os.logs}
         loadLogs={os.loadLogs}
+        usageSummary={os.usageSummary}
+        loadUsageSummary={os.loadUsageSummary}
         memoryFiles={os.memoryFiles}
         memoryRevision={os.memoryRevision}
         loadMemoryFiles={os.loadMemoryFiles}

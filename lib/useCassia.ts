@@ -109,6 +109,34 @@ function upsertScheduleRun(list: ScheduledTaskRunRecord[], run: ScheduledTaskRun
  *   - `approvalAudits`：审批与熔断审计记录，随 `approval_audit_updated` 实时刷新；
  *   - `memoryFiles` / `memoryRevision`：共享 home 下 SOUL/USER/MEMORY 文件 CRUD 与变更通知。
  */
+/** 成本看板汇总（get_usage_summary 应答；类型与 commercial/store.ts 对齐） */
+export interface UsageRecordItem {
+  id: string
+  recordType: 'llm_turn' | 'sandbox_runtime'
+  sessionId: string | null
+  sandboxId?: string
+  sandboxRuntimeMs: number
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  costMicros: number
+  creditsCharged: number
+  createdAt: number
+}
+
+export interface UsageSummary {
+  sandbox: { totalRuntimeMs: number; totalCostMicros: number; totalCredits: number }
+  llm: {
+    turns: number
+    totalInputTokens: number
+    totalOutputTokens: number
+    totalCostMicros: number
+    totalCredits: number
+  }
+  records: UsageRecordItem[]
+  balance: number | null
+}
+
 export function useCassia() {
   const { t } = useI18n()
   const socketRef = useRef<Socket | null>(null)
@@ -705,6 +733,26 @@ export function useCassia() {
     })
   }, [])
 
+  /** 成本看板：按 user 汇总 usage_records + 积分流水 */
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
+  const loadUsageSummary = useCallback((): Promise<UsageSummary | null> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      s.emit('get_usage_summary', {}, (res: { ok?: boolean } & Partial<UsageSummary>) => {
+        if (!res?.ok) return resolve(null)
+        const summary: UsageSummary = {
+          sandbox: res.sandbox ?? { totalRuntimeMs: 0, totalCostMicros: 0, totalCredits: 0 },
+          llm: res.llm ?? { turns: 0, totalInputTokens: 0, totalOutputTokens: 0, totalCostMicros: 0, totalCredits: 0 },
+          records: Array.isArray(res.records) ? res.records : [],
+          balance: typeof res.balance === 'number' ? res.balance : null,
+        }
+        setUsageSummary(summary)
+        resolve(summary)
+      })
+    })
+  }, [])
+
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
@@ -934,6 +982,7 @@ export function useCassia() {
     searchMessages, sendToMain,
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,
     logs, loadLogs,
+    usageSummary, loadUsageSummary,
     wallet, sessionCredits, createCheckout, refreshWallet,
     rechargeOpen, setRechargeOpen, loadError,
   }

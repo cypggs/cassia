@@ -57,6 +57,9 @@ import type {
   LedgerEntry,
   SandboxUsageCharge,
   UsageCharge,
+  UsageRecordEntry,
+  UsageRecordType,
+  UserLlmUsageSummary,
   UserSandboxUsageSummary,
 } from './commercial/store.js'
 
@@ -1093,6 +1096,55 @@ export class SqliteStore implements Store {
       totalCostMicros: r.totalCostMicros ?? 0,
       totalCredits: r.totalCredits ?? 0,
     }
+  }
+
+  async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
+    const r = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS turns,
+           COALESCE(SUM(input_tokens), 0) AS totalInputTokens,
+           COALESCE(SUM(output_tokens), 0) AS totalOutputTokens,
+           COALESCE(SUM(cost_micros), 0) AS totalCostMicros,
+           COALESCE(SUM(credits_charged), 0) AS totalCredits
+         FROM usage_records
+         WHERE user_id = ? AND record_type = 'llm_turn'`,
+      )
+      .get(userId) as unknown as UserLlmUsageSummary
+    return {
+      turns: r.turns ?? 0,
+      totalInputTokens: r.totalInputTokens ?? 0,
+      totalOutputTokens: r.totalOutputTokens ?? 0,
+      totalCostMicros: r.totalCostMicros ?? 0,
+      totalCredits: r.totalCredits ?? 0,
+    }
+  }
+
+  async listUserUsageRecords(userId: string, limit = 30): Promise<UsageRecordEntry[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, record_type, session_id, sandbox_id, sandbox_runtime_ms, model,
+                input_tokens, output_tokens, cost_micros, credits_charged, created_at
+         FROM usage_records WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(userId, Math.max(1, Math.min(100, limit))) as unknown as {
+      id: string; record_type: UsageRecordType; session_id: string | null; sandbox_id: string | null
+      sandbox_runtime_ms: number; model: string | null; input_tokens: number; output_tokens: number
+      cost_micros: number; credits_charged: number; created_at: number
+    }[]
+    return rows.map((r) => ({
+      id: r.id,
+      recordType: r.record_type,
+      sessionId: r.session_id,
+      sandboxId: r.sandbox_id ?? undefined,
+      sandboxRuntimeMs: r.sandbox_runtime_ms,
+      model: r.model ?? undefined,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      costMicros: r.cost_micros,
+      creditsCharged: r.credits_charged,
+      createdAt: r.created_at,
+    }))
   }
 
   async sumSessionCredits(sessionId: string): Promise<number> {

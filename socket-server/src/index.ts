@@ -2565,6 +2565,26 @@ io.on('connection', (socket) => {
     ack?.({ ok: true, lines: buf.slice(-limit) })
   })
 
+  // ── Stage 5：成本看板 —— 按 user 汇总 usage_records 与积分流水 ──────
+  socket.on('get_usage_summary', async (_: unknown, ack?: (r: unknown) => void) => {
+    try {
+      // 开放模式用归一化 key（'default'），与 recordSandboxUsage/chargeUsage 落库口径一致
+      const key = userSandboxKey(userId)
+      const sandbox = await store.sumUserSandboxUsage(userId ?? null)
+      const llm = await store.sumUserLlmUsage(key)
+      const records = await store.listUserUsageRecords(key, 30)
+      ack?.({
+        ok: true,
+        sandbox,
+        llm,
+        records,
+        balance: userId ? await store.getBalance(userId) : null,
+      })
+    } catch (e) {
+      ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
   // ── Stage 4：Spaces 交互空间 Socket API（所有写/读严格绑定当前 userId）──
   socket.on('space_list', async (_: unknown, ack?: (r: unknown) => void) => {
     const cb = typeof _ === 'function' ? (_ as (r: unknown) => void) : ack

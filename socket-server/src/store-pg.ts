@@ -56,6 +56,9 @@ import type {
   LedgerEntry,
   SandboxUsageCharge,
   UsageCharge,
+  UsageRecordEntry,
+  UsageRecordType,
+  UserLlmUsageSummary,
   UserSandboxUsageSummary,
 } from './commercial/store.js'
 
@@ -711,6 +714,49 @@ export class PgStore implements Store {
       totalCostMicros: num(rows[0].total_cost_micros),
       totalCredits: num(rows[0].total_credits),
     }
+  }
+
+  async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
+    const { rows } = await this.pool.query(
+      `SELECT
+         COUNT(*) AS turns,
+         COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+         COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+         COALESCE(SUM(cost_micros), 0) AS total_cost_micros,
+         COALESCE(SUM(credits_charged), 0) AS total_credits
+       FROM usage_records
+       WHERE user_id = $1 AND record_type = 'llm_turn'`,
+      [userId],
+    )
+    return {
+      turns: num(rows[0].turns),
+      totalInputTokens: num(rows[0].total_input_tokens),
+      totalOutputTokens: num(rows[0].total_output_tokens),
+      totalCostMicros: num(rows[0].total_cost_micros),
+      totalCredits: num(rows[0].total_credits),
+    }
+  }
+
+  async listUserUsageRecords(userId: string, limit = 30): Promise<UsageRecordEntry[]> {
+    const { rows } = await this.pool.query(
+      `SELECT id, record_type, session_id, sandbox_id, sandbox_runtime_ms, model,
+              input_tokens, output_tokens, cost_micros, credits_charged, created_at
+       FROM usage_records WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [userId, Math.max(1, Math.min(100, limit))],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      recordType: r.record_type as UsageRecordType,
+      sessionId: r.session_id,
+      sandboxId: r.sandbox_id ?? undefined,
+      sandboxRuntimeMs: num(r.sandbox_runtime_ms),
+      model: r.model ?? undefined,
+      inputTokens: num(r.input_tokens),
+      outputTokens: num(r.output_tokens),
+      costMicros: num(r.cost_micros),
+      creditsCharged: num(r.credits_charged),
+      createdAt: num(r.created_at),
+    }))
   }
 
   async sumSessionCredits(sessionId: string): Promise<number> {

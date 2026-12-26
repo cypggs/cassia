@@ -12,7 +12,7 @@ import type {
   TextEditorDetail,
   ToolUsedEvent,
 } from '@cassia/shared'
-import { SOCKET_URL } from '@/lib/useCassia'
+import { SOCKET_URL, type UsageRecordItem, type UsageSummary } from '@/lib/useCassia'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 import { ApprovalAuditView, MemoryView } from './MemoryPanel'
@@ -28,7 +28,7 @@ import { ApprovalAuditView, MemoryView } from './MemoryPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -42,6 +42,12 @@ export interface ConsoleOps {
 export interface LogsOps {
   logs: LogLine[]
   loadLogs: (sessionId: string, limit?: number) => Promise<LogLine[]>
+}
+
+/** Stage 5 成本看板（useCassia 持有） */
+export interface CostOps {
+  usageSummary: UsageSummary | null
+  loadUsageSummary: () => Promise<UsageSummary | null>
 }
 
 export interface Stage3PanelOps {
@@ -77,6 +83,8 @@ export function ComputerPanel({
   refreshApprovals,
   logs,
   loadLogs,
+  usageSummary,
+  loadUsageSummary,
   ...consoleOps
 }: {
   events: AgentEvent[]
@@ -84,7 +92,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps & Stage3PanelOps & LogsOps) {
+} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -136,6 +144,16 @@ export function ComputerPanel({
             }}
           >
             {t('tab.logs')}
+          </button>
+          <button
+            className={tab === 'cost' ? 'tab on' : 'tab'}
+            data-tab="cost"
+            onClick={() => {
+              setTab('cost')
+              void loadUsageSummary()
+            }}
+          >
+            {t('tab.cost')}
           </button>
         </div>
         {onClose && (
@@ -201,6 +219,9 @@ export function ComputerPanel({
         )}
         <div className={tab === 'logs' ? 'view' : 'view off'}>
           <LogsView logs={logs} sessionId={sessionId} active={tab === 'logs'} onRefresh={() => sessionId && loadLogs(sessionId)} />
+        </div>
+        <div className={tab === 'cost' ? 'view' : 'view off'}>
+          <CostView summary={usageSummary} active={tab === 'cost'} onRefresh={() => loadUsageSummary()} />
         </div>
       </div>
     </div>
@@ -916,6 +937,101 @@ function LogsView({
             </div>
           ))
         )}
+      </div>
+    </div>
+  )
+}
+
+function fmtMicros(micros: number): string {
+  return `$${(micros / 1e6).toFixed(4)}`
+}
+
+function fmtDuration(ms: number): string {
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  const h = Math.floor(m / 60)
+  return `${h}h ${m % 60}m`
+}
+
+/**
+ * 成本看板（Stage 5）：按 user 的 usage_records 汇总 + 最近流水。
+ * 数字直接来自 get_usage_summary（SQL 汇总），前端不做任何换算 ——
+ * 展示与扣费事实来源（usage_records / credit_ledger）天然对得上。
+ */
+function CostView({
+  summary,
+  active,
+  onRefresh,
+}: {
+  summary: UsageSummary | null
+  active: boolean
+  onRefresh: () => void
+}) {
+  const { t, locale } = useI18n()
+  useEffect(() => {
+    if (active && !summary) onRefresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
+
+  const recLabel = (r: UsageRecordItem): string => {
+    if (r.recordType === 'sandbox_runtime') return t('cost.recSandbox')
+    return r.model ?? t('cost.recLlm')
+  }
+  const recDetail = (r: UsageRecordItem): string => {
+    if (r.recordType === 'sandbox_runtime') return fmtDuration(r.sandboxRuntimeMs)
+    return `${r.inputTokens}→${r.outputTokens} tok`
+  }
+
+  return (
+    <div className="cost-view">
+      <div className="logs-bar">
+        <span className="dim">{t('cost.hint')}</span>
+        <button className="ghost" onClick={onRefresh}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div className="cost-body">
+        {summary?.balance != null && (
+          <div className="cost-balance">
+            <span className="dim">{t('cost.balance')}</span>
+            <strong>{summary.balance}</strong>
+          </div>
+        )}
+        <div className="cost-cards">
+          <div className="cost-card">
+            <div className="cost-card-title">{t('cost.sandboxTitle')}</div>
+            <div className="cost-card-value">{fmtDuration(summary?.sandbox.totalRuntimeMs ?? 0)}</div>
+            <div className="cost-card-sub">
+              {fmtMicros(summary?.sandbox.totalCostMicros ?? 0)} · {summary?.sandbox.totalCredits ?? 0} {t('cost.credits')}
+            </div>
+          </div>
+          <div className="cost-card">
+            <div className="cost-card-title">{t('cost.llmTitle')}</div>
+            <div className="cost-card-value">{summary?.llm.turns ?? 0} {t('cost.turns')}</div>
+            <div className="cost-card-sub">
+              {fmtMicros(summary?.llm.totalCostMicros ?? 0)} · {summary?.llm.totalCredits ?? 0} {t('cost.credits')}
+            </div>
+          </div>
+        </div>
+        <div className="cost-records">
+          <div className="cost-records-head">{t('cost.recent')}</div>
+          {!summary || summary.records.length === 0 ? (
+            <div className="dim cost-empty">{t('cost.empty')}</div>
+          ) : (
+            summary.records.map((r) => (
+              <div key={r.id} className="cost-record-row">
+                <span className="cost-record-type">{recLabel(r)}</span>
+                <span className="dim">{recDetail(r)}</span>
+                <span>{r.creditsCharged} {t('cost.credits')}</span>
+                <span className="dim cost-record-time">
+                  {new Date(r.createdAt).toLocaleString(locale, { hour12: false })}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   )

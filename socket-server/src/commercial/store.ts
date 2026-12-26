@@ -48,6 +48,30 @@ export interface UserSandboxUsageSummary {
   totalCredits: number
 }
 
+/** 用户级 LLM 用量汇总（成本看板，与 usage_records record_type='llm_turn' 对账） */
+export interface UserLlmUsageSummary {
+  turns: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCostMicros: number
+  totalCredits: number
+}
+
+/** 一条用量记录（成本看板最近流水视图） */
+export interface UsageRecordEntry {
+  id: string
+  recordType: UsageRecordType
+  sessionId: string | null
+  sandboxId?: string
+  sandboxRuntimeMs: number
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  costMicros: number
+  creditsCharged: number
+  createdAt: number
+}
+
 export interface LedgerEntry {
   id: string
   delta: number
@@ -87,6 +111,10 @@ export interface CommercialStore {
   recordSandboxUsage(rec: SandboxUsageCharge): Promise<number | null>
   /** 汇总用户级沙箱计量（供成本看板与对账） */
   sumUserSandboxUsage(userId?: string | null): Promise<UserSandboxUsageSummary>
+  /** 汇总用户级 LLM 计量（成本看板） */
+  sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary>
+  /** 最近用量记录（成本看板流水视图，两种类型混在一起按时间倒序） */
+  listUserUsageRecords(userId: string, limit?: number): Promise<UsageRecordEntry[]>
   /** 某会话累计已扣积分(会话预算用，仅统计 llm_turn) */
   sumSessionCredits(sessionId: string): Promise<number>
   recentLedger(userId: string, limit?: number): Promise<LedgerEntry[]>

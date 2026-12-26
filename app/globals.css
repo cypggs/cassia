@@ -1967,3 +1967,25 @@ html .computer .memory-actions button.send {
 @media (max-width: 820px) {
   .logs-bar { font-size: 10.5px; }
 }
+
+/* ── Stage 5：成本看板 ─────────────────────────────────────────── */
+.cost-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.cost-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 12px; }
+.cost-balance { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
+.cost-balance strong { font-size: 18px; }
+.cost-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.cost-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.cost-card-title { font-size: 11.5px; color: var(--dim); }
+.cost-card-value { font-size: 17px; font-weight: 600; }
+.cost-card-sub { font-size: 11px; color: var(--dim); }
+.cost-records { display: flex; flex-direction: column; gap: 4px; }
+.cost-records-head { font-size: 12px; font-weight: 600; color: var(--dim); margin-bottom: 2px; }
+.cost-record-row { display: flex; align-items: center; gap: 10px; font-size: 11.5px; padding: 5px 8px; border-radius: 6px; }
+.cost-record-row:hover { background: var(--panel-2); }
+.cost-record-type { min-width: 76px; font-weight: 600; }
+.cost-record-time { margin-left: auto; font-size: 10.5px; }
+.cost-empty { padding: 12px 4px; font-size: 12px; }
+@media (max-width: 820px) {
+  .cost-cards { grid-template-columns: 1fr; }
+  .cost-record-type { min-width: 60px; }
+}

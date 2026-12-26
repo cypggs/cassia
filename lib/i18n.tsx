@@ -142,6 +142,20 @@ const dict = {
     zh: 'pi stderr 与 runtime 生命周期事件，从沙箱实时回传。',
   },
   'logs.refresh': { en: 'Refresh', zh: '刷新' },
+  'tab.cost': { en: 'Cost', zh: '成本' },
+  'cost.hint': {
+    en: 'Usage aggregated from usage_records — the billing source of truth.',
+    zh: '数字直接汇总自 usage_records —— 计费事实来源。',
+  },
+  'cost.balance': { en: 'Credit balance', zh: '积分余额' },
+  'cost.sandboxTitle': { en: 'Sandbox runtime', zh: '沙箱运行时长' },
+  'cost.llmTitle': { en: 'Model calls', zh: '模型调用' },
+  'cost.turns': { en: 'turns', zh: '轮' },
+  'cost.credits': { en: 'credits', zh: '积分' },
+  'cost.recent': { en: 'Recent usage', zh: '最近用量' },
+  'cost.empty': { en: 'No usage yet', zh: '还没有用量记录' },
+  'cost.recSandbox': { en: 'sandbox', zh: '沙箱' },
+  'cost.recLlm': { en: 'llm', zh: '模型' },
 
   // ── Stage 3：运行中作业状态条与插话控制面 ──
   'job.running': { en: 'Running', zh: '执行中' },
