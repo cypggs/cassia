@@ -1,7 +1,7 @@
 'use client'
 
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { SearchHit, SessionSummary } from '@cassia/shared'
+import type { ScheduledTaskRecord, SearchHit, SessionSummary, SpaceSummary } from '@cassia/shared'
 import { LangToggle, useI18n } from '@/lib/i18n'
 import { ThemeToggle } from '@/lib/theme'
 import { SiteFooter } from '@/components/SiteFooter'
@@ -16,8 +16,17 @@ export function TaskList({
   current,
   connected,
   mainSideChat,
+  spacesEnabled,
+  schedulerEnabled,
+  spaces,
+  activeSpaceId,
+  schedules,
+  schedulesActive,
   onOpen,
   onOpenHit,
+  onOpenSpace,
+  onNewSpacePrompt,
+  onOpenSchedules,
   onNew,
   onRename,
   onPin,
@@ -36,8 +45,17 @@ export function TaskList({
   current: string | null
   connected: boolean
   mainSideChat: boolean
+  spacesEnabled?: boolean
+  schedulerEnabled?: boolean
+  spaces?: SpaceSummary[]
+  activeSpaceId?: string | null
+  schedules?: ScheduledTaskRecord[]
+  schedulesActive?: boolean
   onOpen(id: string): void
   onOpenHit(sessionId: string, eventId?: string): void
+  onOpenSpace?(spaceId: string): void
+  onNewSpacePrompt?(): void
+  onOpenSchedules?(): void
   onNew(): void
   onRename(id: string, title: string): void
   onPin(id: string, pinned: boolean): void
@@ -135,7 +153,13 @@ export function TaskList({
         data-session-id={s.id}
         data-session-kind={s.kind ?? 'side'}
         data-archived={isArchived ? '1' : '0'}
-        className={['task', s.id === current && 'on', isArchived && 'archived'].filter(Boolean).join(' ')}
+        className={[
+          'task',
+          s.id === current && !activeSpaceId && !schedulesActive && 'on',
+          isArchived && 'archived',
+        ]
+          .filter(Boolean)
+          .join(' ')}
         title={label}
         onClick={() => onOpen(s.id)}
         onKeyDown={(e) => {
@@ -285,7 +309,7 @@ export function TaskList({
             tabIndex={0}
             data-session-id={mainSession.id}
             data-session-kind="main"
-            className={mainSession.id === current ? 'main-chat-card on' : 'main-chat-card'}
+            className={mainSession.id === current && !activeSpaceId && !schedulesActive ? 'main-chat-card on' : 'main-chat-card'}
             onClick={() => onOpen(mainSession.id)}
             onKeyDown={(e) => e.key === 'Enter' && onOpen(mainSession.id)}
           >
@@ -344,6 +368,70 @@ export function TaskList({
           </div>
         ) : (
           <>
+            {/* Stage 4：Spaces 交互空间入口（侧栏一键打开） */}
+            {spacesEnabled !== false && onOpenSpace && (
+              <div className="stage4-nav-block" data-spaces-nav="1">
+                <div className="section-head">
+                  <span>
+                    {t('spaces.section')}
+                    <span className="section-count">{spaces?.length ?? 0}</span>
+                  </span>
+                  {onNewSpacePrompt && (
+                    <button
+                      className="section-add"
+                      data-action="new-space-hint"
+                      onClick={onNewSpacePrompt}
+                      title={t('spaces.newPromptHint')}
+                      aria-label={t('spaces.newPromptHint')}
+                    >
+                      +
+                    </button>
+                  )}
+                </div>
+                {!spaces?.length ? (
+                  <p className="dim stage4-empty-hint">{t('spaces.empty')}</p>
+                ) : (
+                  spaces.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      data-space-id={sp.id}
+                      className={activeSpaceId === sp.id ? 'space-nav-item on' : 'space-nav-item'}
+                      onClick={() => onOpenSpace(sp.id)}
+                      title={sp.description || sp.title}
+                    >
+                      <span className="space-nav-ico" aria-hidden="true">
+                        {sp.icon || '⊞'}
+                      </span>
+                      <span className="space-nav-title">{sp.title}</span>
+                      {(sp.activeRunCount ?? 0) > 0 ? (
+                        <span className="state running" title={t('spaces.running')} />
+                      ) : (
+                        <span className="space-nav-rev dim">#{sp.revision}</span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* Stage 4：定时任务与条件型 Hook 管理入口 */}
+            {schedulerEnabled !== false && onOpenSchedules && (
+              <div className="stage4-nav-block">
+                <button
+                  type="button"
+                  data-nav="schedules"
+                  className={schedulesActive ? 'schedules-nav-btn on' : 'schedules-nav-btn'}
+                  onClick={onOpenSchedules}
+                >
+                  <span>⏱ {t('schedules.nav')}</span>
+                  <span className="section-count">
+                    {(schedules ?? []).filter((x) => x.status === 'active').length} {t('schedules.activeCount')}
+                  </span>
+                </button>
+              </div>
+            )}
+
             {effectiveMainSide && (
               <div className="section-head">
                 <span>

@@ -11,6 +11,8 @@ import { ThemeToggle } from '@/lib/theme'
 import { TaskList } from '@/components/TaskList'
 import { Timeline } from '@/components/Timeline'
 import { ComputerPanel } from '@/components/ComputerPanel'
+import { SpaceView } from '@/components/SpaceView'
+import { SchedulesPanel } from '@/components/SchedulesPanel'
 import { RechargeModal } from '@/components/RechargeModal'
 import { SiteFooter } from '@/components/SiteFooter'
 
@@ -155,6 +157,8 @@ function Workspace({
   // 会话列表 = 左抽屉，电脑面板 = 右抽屉，顶栏两个按钮切换
   const [mobileSide, setMobileSide] = useState(false)
   const [mobilePc, setMobilePc] = useState(false)
+  /** 中栏视图模式：对话（默认）| 交互空间（Space）| 定时任务/Hook 管理器；右侧电脑面板始终常驻不卸载 */
+  const [centerView, setCenterView] = useState<'chat' | 'space' | 'schedules'>('chat')
 
   useEffect(() => {
     const el = layoutRef.current
@@ -300,10 +304,54 @@ function Workspace({
   /** 一键新建旁聊 → 自动关闭移动端抽屉并直达输入框 */
   const handleNewSide = useCallback(() => {
     setMobileSide(false)
+    setCenterView('chat')
+    os.closeSpace()
     os.newSession(() => {
       focusComposer()
     })
   }, [os, focusComposer])
+
+  const handleOpenSession = useCallback(
+    (id: string, focusEventId?: string) => {
+      setMobileSide(false)
+      setCenterView('chat')
+      os.closeSpace()
+      os.openSession(id, focusEventId)
+    },
+    [os],
+  )
+
+  const handleOpenSpace = useCallback(
+    (spaceId: string) => {
+      setMobileSide(false)
+      setCenterView('space')
+      void os.openSpace(spaceId)
+    },
+    [os],
+  )
+
+  const handleOpenSchedules = useCallback(() => {
+    setMobileSide(false)
+    os.closeSpace()
+    setCenterView('schedules')
+    os.loadSchedules()
+  }, [os])
+
+  const handleNewSpacePrompt = useCallback(() => {
+    setMobileSide(false)
+    os.closeSpace()
+    setCenterView('chat')
+    setDraft('请帮我创建一个交互式待办/额度看板空间（Space），支持提交动作后由你执行并写回自动刷新。')
+    focusComposer()
+  }, [os, focusComposer])
+
+  const handleOpenMainReport = useCallback(
+    (eventId?: string) => {
+      const main = os.sessions.find((s) => s.kind === 'main') ?? os.sessions[0]
+      if (main) handleOpenSession(main.id, eventId)
+    },
+    [os.sessions, handleOpenSession],
+  )
 
   /** 旁聊结论一键发回主聊天 */
   const handleSendToMain = useCallback(async () => {
@@ -405,15 +453,17 @@ function Workspace({
         current={os.sessionId}
         connected={os.connected}
         mainSideChat={os.features.mainSideChat}
-        onOpen={(id) => {
-          // 手机上点完会话就收起抽屉，露出对话
-          setMobileSide(false)
-          os.openSession(id)
-        }}
-        onOpenHit={(sid, eventId) => {
-          setMobileSide(false)
-          os.openSession(sid, eventId)
-        }}
+        spacesEnabled={os.features.spaces}
+        schedulerEnabled={os.features.scheduler}
+        spaces={os.spaces}
+        activeSpaceId={centerView === 'space' ? os.activeSpace?.id ?? null : null}
+        schedules={os.schedules}
+        schedulesActive={centerView === 'schedules'}
+        onOpen={(id) => handleOpenSession(id)}
+        onOpenHit={(sid, eventId) => handleOpenSession(sid, eventId)}
+        onOpenSpace={handleOpenSpace}
+        onNewSpacePrompt={handleNewSpacePrompt}
+        onOpenSchedules={handleOpenSchedules}
         onNew={handleNewSide}
         onRename={os.renameSession}
         onPin={os.togglePin}
@@ -458,7 +508,13 @@ function Workspace({
             ☰
           </button>
           <span className="mb-brand">
-            {activeSessionLabel ? activeSessionLabel : 'Cassia'}{' '}
+            {centerView === 'space' && os.activeSpace
+              ? os.activeSpace.title
+              : centerView === 'schedules'
+                ? t('schedules.nav')
+                : activeSessionLabel
+                  ? activeSessionLabel
+                  : 'Cassia'}{' '}
             <i className={os.connected ? 'led on' : 'led'} title={os.connected ? t('nav.connected') : t('nav.disconnected')} />
           </span>
           <button
@@ -473,6 +529,33 @@ function Workspace({
           </button>
         </div>
 
+        {centerView === 'space' && os.activeSpace ? (
+          <SpaceView
+            space={os.activeSpace}
+            runs={os.activeSpaceRuns}
+            onBack={() => {
+              os.closeSpace()
+              setCenterView('chat')
+            }}
+            onRefresh={os.refreshActiveSpace}
+            onDelete={os.deleteSpace}
+            onSubmitAction={os.submitSpaceAction}
+            onPatchData={os.patchSpaceData}
+          />
+        ) : centerView === 'schedules' ? (
+          <SchedulesPanel
+            tasks={os.schedules}
+            runs={os.scheduleRuns}
+            onBack={() => setCenterView('chat')}
+            onRefresh={os.loadSchedules}
+            onCreate={os.createSchedule}
+            onUpdate={os.updateSchedule}
+            onDelete={os.deleteSchedule}
+            onRunNow={os.runScheduleNow}
+            onOpenMainReport={handleOpenMainReport}
+          />
+        ) : (
+          <>
         {showMainSide && activeSession && (
           <div className="session-bar" data-session-bar-kind={activeSession.kind ?? 'side'}>
             <span className={`kind-pill ${activeSession.kind === 'main' ? 'main' : 'side'}`}>
@@ -597,6 +680,8 @@ function Workspace({
             </button>
           </div>
         </div>
+          </>
+        )}
         <button
           className="gutter"
           aria-label="Resize panels"
