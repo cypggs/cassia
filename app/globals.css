@@ -507,14 +507,25 @@ button.attach:disabled { opacity: .35; cursor: default; }
 /* ── 文件面板 ─────────────────────────────────────────────────────── */
 
 /* 右栏整体是「一台真实电脑的屏幕」，任何主题下都保持深色 ——
-   所以内部的文字变量要钉死成深色主题值，否则浅色主题里 fg 变深、
-   深底上直接看不见（文件路径看不清的根因） */
+   所以内部整套调色板与文字色都钉死成深色主题值，否则浅色主题里
+   --bg 变白、body 继承的 fg 变深，导致记忆编辑器与审计面板对比度失效 */
 .computer {
-  --fg: #d7dce3;
-  --dim: #7c8794;
+  color-scheme: dark;
+  --bg: #0b0d10;
+  --panel: #12151a;
   --panel-2: #171b21;
   --line: #232830;
+  --fg: #d7dce3;
+  --dim: #8b95a5;
+  --accent: #6aa9ff;
+  --ok: #4ec98a;
+  --warn: #e0a94a;
+  --err: #e35d6a;
+  color: var(--fg);
 }
+.computer button.send { color: #071018; }
+.computer button.ghost { color: var(--fg); border-color: var(--line); }
+.computer button.ghost.danger-ghost { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--line)); }
 
 .files-list { height: 100%; overflow: auto; padding: 6px 0; }.files-head {
   padding: 8px 12px 4px; font-size: 11px; letter-spacing: .5px;
@@ -1205,7 +1216,7 @@ select:focus-visible,
 
 /* ── Stage 3：插话控制面 + 审批卡 + 记忆/人格文件（CAS-279）────────── */
 
-.tabs { overflow-x: auto; scrollbar-width: none; }
+.tabs { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { position: relative; white-space: nowrap; flex: none; }
 .tab-badge {
@@ -1516,6 +1527,17 @@ select:focus-visible,
 }
 .memory-editor:focus { border-color: var(--accent); }
 .memory-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.memory-actions button {
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+html .computer .memory-actions button.send {
+  border: 0;
+  color: #071018;
+  font-weight: 600;
+}
 .danger-ghost { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, var(--line)); }
 
 /* 审批与熔断审计日志面板 */
@@ -1583,4 +1605,6 @@ select:focus-visible,
   .job-bar { flex-wrap: wrap; padding: 7px 10px; gap: 6px; }
   .job-phase { order: 10; flex-basis: 100%; }
   .approval-grid { grid-template-columns: 64px minmax(0, 1fr); }
+  .computer .sandbox-meta { display: none; }
+  .computer .pc-close { flex: none; margin-right: 0; }
 }
