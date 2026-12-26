@@ -651,7 +651,7 @@ test('non-blocking steer dispatch releases queue before awaiting ACK so abort ru
   assert.deepEqual(order, ['steer-dispatched', 'abort-ran'])
 })
 
-test('memory-context extension handles A->B hot reload on same main session and prunes stale delta messages', async () => {
+test('memory-context extension uses ephemeral context injection (never persisted), handles A->B->C, and strips stale notices across OFF/ON rebuild', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cassia-s3-mem-ext-'))
   const origCwd = process.cwd()
   const prevEnv = {
@@ -659,69 +659,111 @@ test('memory-context extension handles A->B hot reload on same main session and 
     CASSIA_SESSION_KIND: process.env.CASSIA_SESSION_KIND,
     CASSIA_SHARED_SANDBOX: process.env.CASSIA_SHARED_SANDBOX,
   }
-  try {
-    writeFileSync(join(dir, MEMORY_SEED_MARKER), 'seeded\n')
-    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: ALPHA-111\n')
-    process.chdir(dir)
-    process.env.CASSIA_MEMORY_FILES = '1'
+  const loadExt = async (memoryEnabled: boolean, tag: string) => {
+    process.env.CASSIA_MEMORY_FILES = memoryEnabled ? '1' : '0'
     process.env.CASSIA_SESSION_KIND = 'main'
     process.env.CASSIA_SHARED_SANDBOX = '1'
-
     const handlers = new Map<string, (ev: unknown) => unknown>()
     const fakePi = {
       on(name: string, fn: (ev: unknown) => unknown) {
         handlers.set(name, fn)
       },
     }
-    const mod = await import(`../../agent-runtime/pi-extension/memory-context.ts?t=${Date.now()}`)
+    const mod = await import(`../../agent-runtime/pi-extension/memory-context.ts?t=${Date.now()}-${tag}`)
     mod.default(fakePi)
+    return {
+      beforeStart: handlers.get('before_agent_start')!,
+      context: handlers.get('context')!,
+      agentEnd: handlers.get('agent_end')!,
+    }
+  }
 
-    const onBeforeStart = handlers.get('before_agent_start')
-    const onContext = handlers.get('context')
-    assert.ok(onBeforeStart && onContext)
+  try {
+    writeFileSync(join(dir, MEMORY_SEED_MARKER), 'seeded\n')
+    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: ALPHA-111\n')
+    process.chdir(dir)
 
-    const basePrompt = buildSystemPrompt({ sharedSandbox: true, sessionKind: 'main', cwd: dir })
-    // Turn 1: A already matches startup prompt → no delta message needed
-    const r1 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 1' }) as
-      | { systemPrompt?: string; message?: { customType: string; content: string; display: boolean } }
-      | undefined
+    // ── Phase 1 (ON): Turn 1 = A, Turn 2 = B ──
+    const ext1 = await loadExt(true, 'on1')
+    const basePromptA = buildSystemPrompt({ sharedSandbox: true, sessionKind: 'main', cwd: dir })
+
+    // Turn 1: A matches startup prompt → no persisted message, no ephemeral notice
+    const r1 = ext1.beforeStart({ systemPrompt: basePromptA, prompt: 'hi 1' }) as Record<string, unknown> | undefined
     assert.equal(r1, undefined)
+    const c1 = ext1.context({ messages: [{ role: 'user', content: 'hi 1' }] })
+    assert.equal(c1, undefined)
+    ext1.agentEnd({})
 
-    // Switch A -> B on disk without restarting pi
+    // Turn 2: Switch A -> B on disk without restarting pi → systemPrompt updated, NO persisted message returned, ephemeral notice injected only via context
     writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: BETA-222\n')
-    const r2 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 2' }) as {
+    const r2 = ext1.beforeStart({ systemPrompt: basePromptA, prompt: 'hi 2' }) as {
       systemPrompt?: string
-      message?: { customType: string; content: string; display: boolean }
+      message?: unknown
     }
     assert.ok(r2?.systemPrompt?.includes('BETA-222'))
     assert.ok(!r2?.systemPrompt?.includes('ALPHA-111'))
-    assert.equal(r2?.message?.customType, 'cassia-memory-update')
-    assert.equal(r2?.message?.display, false)
-    assert.ok(r2?.message?.content.includes('BETA-222'))
-    assert.ok(!r2?.message?.content.includes('ALPHA-111'))
+    assert.equal(r2?.message, undefined, 'must NOT return persisted message from before_agent_start')
 
-    // Switch B -> C and verify context hook prunes stale B delta message, keeping only C
-    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: GAMMA-333\n')
-    const r3 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 3' }) as {
-      systemPrompt?: string
-      message?: { customType: string; content: string; display: boolean }
-    }
-    assert.ok(r3?.systemPrompt?.includes('GAMMA-333'))
-    assert.ok(!r3?.systemPrompt?.includes('BETA-222'))
-
-    const ctxResult = onContext({
+    const c2 = ext1.context({
       messages: [
-        { role: 'user', content: 'turn 2' },
-        { role: 'custom', customType: 'cassia-memory-update', content: r2.message!.content, display: false },
-        { role: 'assistant', content: 'hi BETA-222' },
-        { role: 'user', content: 'turn 3' },
-        { role: 'custom', customType: 'cassia-memory-update', content: r3.message!.content, display: false },
+        { role: 'user', content: 'hi 1' },
+        { role: 'assistant', content: 'OK' },
+        { role: 'user', content: 'hi 2' },
       ],
     }) as { messages: Array<{ role: string; customType?: string; content: string }> }
-    const deltas = ctxResult.messages.filter((m) => m.role === 'custom' && m.customType === 'cassia-memory-update')
-    assert.equal(deltas.length, 1)
-    assert.ok(deltas[0].content.includes('GAMMA-333'))
-    assert.ok(!deltas[0].content.includes('BETA-222'))
+    const deltas2 = c2.messages.filter((m) => m.role === 'custom' && m.customType === 'cassia-memory-update')
+    assert.equal(deltas2.length, 1)
+    assert.ok(deltas2[0].content.includes('BETA-222'))
+    assert.ok(!deltas2[0].content.includes('ALPHA-111'))
+    ext1.agentEnd({})
+
+    // ── Phase 2 (OFF rebuild with disk = C + simulated legacy persisted B notice in old JSONL) ──
+    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: GAMMA-333\n')
+    const extOff = await loadExt(false, 'off')
+    const offPrompt = buildSystemPrompt({
+      sharedSandbox: true,
+      sessionKind: 'main',
+      cwd: dir,
+      memoryFilesEnabled: false,
+    })
+    assert.ok(!offPrompt.includes('GAMMA-333'))
+    // Even if systemPrompt had a leftover memory block, OFF strips it
+    const r3 = extOff.beforeStart({ systemPrompt: basePromptA, prompt: 'hi 3' }) as { systemPrompt?: string }
+    assert.ok(!r3?.systemPrompt?.includes('ALPHA-111') && !r3?.systemPrompt?.includes('GAMMA-333'))
+    // Legacy persisted B notice in old JSONL MUST be stripped when memory is OFF
+    const c3 = extOff.context({
+      messages: [
+        { role: 'user', content: 'hi 2' },
+        { role: 'custom', customType: 'cassia-memory-update', content: 'stale BETA-222', display: false },
+        { role: 'assistant', content: 'OK' },
+        { role: 'user', content: 'hi 3' },
+      ],
+    }) as { messages: Array<{ role: string; customType?: string; content: string }> }
+    assert.equal(
+      c3.messages.filter((m) => m.role === 'custom' && m.customType === 'cassia-memory-update').length,
+      0,
+      'OFF mode must strip any legacy cassia-memory-update',
+    )
+
+    // ── Phase 3 (ON rebuild with disk = C + simulated legacy persisted B notice) ──
+    const extOn2 = await loadExt(true, 'on2')
+    const basePromptC = buildSystemPrompt({ sharedSandbox: true, sessionKind: 'main', cwd: dir })
+    assert.ok(basePromptC.includes('GAMMA-333') && !basePromptC.includes('BETA-222'))
+    const r4 = extOn2.beforeStart({ systemPrompt: basePromptC, prompt: 'hi 4' }) as { message?: unknown } | undefined
+    assert.equal(r4?.message, undefined)
+    const c4 = extOn2.context({
+      messages: [
+        { role: 'user', content: 'hi 2' },
+        { role: 'custom', customType: 'cassia-memory-update', content: 'stale BETA-222', display: false },
+        { role: 'assistant', content: 'OK' },
+        { role: 'user', content: 'hi 4' },
+      ],
+    }) as { messages: Array<{ role: string; customType?: string; content: string }> }
+    const deltas4 = c4.messages.filter((m) => m.role === 'custom' && m.customType === 'cassia-memory-update')
+    assert.equal(deltas4.length, 1)
+    assert.ok(deltas4[0].content.includes('GAMMA-333'))
+    assert.ok(!deltas4[0].content.includes('BETA-222'))
+    assert.ok(!deltas4[0].content.includes('ALPHA-111'))
   } finally {
     process.chdir(origCwd)
     for (const [k, v] of Object.entries(prevEnv)) {

@@ -542,7 +542,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
     }
     extensions.push(APPROVAL_GUARD_EXTENSION)
   }
-  if (memoryEnabled && existsSync(MEMORY_CONTEXT_EXTENSION)) {
+  // memory-context 始终加载：开启时做热重载与临时增量注入；关闭时负责剥离旧 JSONL 残留记忆通知
+  if (existsSync(MEMORY_CONTEXT_EXTENSION)) {
     extensions.push(MEMORY_CONTEXT_EXTENSION)
   }
   extensions.push(...BASE_EXTENSIONS)

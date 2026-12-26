@@ -122,12 +122,72 @@ function buildMemoryDeltaNotice(block: string): string {
 }
 
 export default function (pi: ExtensionAPI): void {
-  if (!ENABLED) return
-  if (SESSION_KIND !== 'main' && SESSION_KIND !== 'side') return
-
   let lastInjectedBlock: string | null = null
+  let activeTurnNotice: string | null = null
+  let announcedAfterRestore = false
+
+  // 即使 CASSIA_MEMORY_FILES=0 也始终注册 context 净化钩子：
+  // 1) 过滤任何历史 JSONL 中遗留的 cassia-memory-update（确保关闭或回滚后零旧值残留）；
+  // 2) 开启时仅向本次请求副本做不落盘的临时注入，绝不写入会话 .jsonl 历史。
+  pi.on('context', (event) => {
+    const cleaned = event.messages.filter((m) => {
+      const msg = m as { role?: string; customType?: string }
+      return !(msg.role === 'custom' && msg.customType === MEMORY_UPDATE_CUSTOM_TYPE)
+    })
+
+    if (!ENABLED || (SESSION_KIND !== 'main' && SESSION_KIND !== 'side')) {
+      return cleaned.length !== event.messages.length ? { messages: cleaned } : undefined
+    }
+
+    let notice = activeTurnNotice
+    if (!notice && SESSION_KIND === 'main' && !announcedAfterRestore && lastInjectedBlock) {
+      const hasPriorHistory = cleaned.some((m) => (m as { role?: string }).role === 'assistant')
+      if (hasPriorHistory) {
+        notice = buildMemoryDeltaNotice(lastInjectedBlock)
+      }
+      announcedAfterRestore = true
+    }
+
+    if (!notice) {
+      return cleaned.length !== event.messages.length ? { messages: cleaned } : undefined
+    }
+
+    const ephemeral = {
+      role: 'custom' as const,
+      customType: MEMORY_UPDATE_CUSTOM_TYPE,
+      content: notice,
+      display: false,
+      timestamp: Date.now(),
+    }
+    // 插在最后一条 user 消息之后，避免打断 assistant(tool_calls) → toolResult 顺序
+    let lastUserIdx = -1
+    for (let i = cleaned.length - 1; i >= 0; i--) {
+      if ((cleaned[i] as { role?: string }).role === 'user') {
+        lastUserIdx = i
+        break
+      }
+    }
+    const next = cleaned.slice()
+    if (lastUserIdx >= 0) next.splice(lastUserIdx + 1, 0, ephemeral as never)
+    else next.push(ephemeral as never)
+    return { messages: next }
+  })
+
+  pi.on('agent_end', () => {
+    activeTurnNotice = null
+  })
 
   pi.on('before_agent_start', (event) => {
+    activeTurnNotice = null
+
+    if (!ENABLED) {
+      // 关闭记忆开关时若系统提示词中残留受控记忆块，强制剥离
+      const stripped = replaceBlock(event.systemPrompt, '')
+      if (stripped !== event.systemPrompt) return { systemPrompt: stripped }
+      return
+    }
+    if (SESSION_KIND !== 'main' && SESSION_KIND !== 'side') return
+
     const cwd = process.cwd()
     seedIfNeeded(cwd)
 
@@ -139,60 +199,25 @@ export default function (pi: ExtensionAPI): void {
       }
       const changed = block !== lastInjectedBlock
       lastInjectedBlock = block
-
       if (changed) {
-        return {
-          ...(updated !== event.systemPrompt ? { systemPrompt: updated } : {}),
-          message: {
-            customType: MEMORY_UPDATE_CUSTOM_TYPE,
-            content: buildMemoryDeltaNotice(block),
-            display: false,
-          },
-        }
+        activeTurnNotice = buildMemoryDeltaNotice(block)
+        announcedAfterRestore = true
       }
       if (updated !== event.systemPrompt) return { systemPrompt: updated }
       return
     }
 
-    // side 会话：仅当本轮用户消息触及偏好/记忆/人格文件时按需注入
+    // side 会话：仅当本轮用户消息触及偏好/记忆/人格文件时按需注入（同样不落盘）
     const promptText = 'prompt' in event && typeof event.prompt === 'string' ? event.prompt : ''
     const block = shouldInjectSideMemoryOnDemand(promptText)
       ? readMemoryBlock(cwd, 'side_ondemand')
       : ''
     const updated = replaceBlock(event.systemPrompt, block)
     const changed = !!block && block !== lastInjectedBlock
-    if (block) lastInjectedBlock = block
-
-    if (changed) {
-      return {
-        ...(updated !== event.systemPrompt ? { systemPrompt: updated } : {}),
-        message: {
-          customType: MEMORY_UPDATE_CUSTOM_TYPE,
-          content: buildMemoryDeltaNotice(block),
-          display: false,
-        },
-      }
+    if (block) {
+      lastInjectedBlock = block
+      if (changed) activeTurnNotice = buildMemoryDeltaNotice(block)
     }
     if (updated !== event.systemPrompt) return { systemPrompt: updated }
-  })
-
-  // 裁剪旧的记忆热更新通知：同一会话多次更新 A→B 时，仅保留最新一条，避免旧值残留在上下文中干扰模型
-  pi.on('context', (event) => {
-    let lastUpdateIdx = -1
-    let updateCount = 0
-    for (let i = 0; i < event.messages.length; i++) {
-      const m = event.messages[i] as { role?: string; customType?: string }
-      if (m.role === 'custom' && m.customType === MEMORY_UPDATE_CUSTOM_TYPE) {
-        lastUpdateIdx = i
-        updateCount++
-      }
-    }
-    if (updateCount <= 1) return
-    return {
-      messages: event.messages.filter((m, idx) => {
-        const msg = m as { role?: string; customType?: string }
-        return !(msg.role === 'custom' && msg.customType === MEMORY_UPDATE_CUSTOM_TYPE && idx !== lastUpdateIdx)
-      }),
-    }
   })
 }
