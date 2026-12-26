@@ -26,8 +26,8 @@ export async function callAuxLlm(
   const disabled = env.AUX_LLM_DISABLED?.trim().toLowerCase()
   if (disabled === '1' || disabled === 'true' || disabled === 'yes') return null
 
-  const maxTokens = opts.maxTokens ?? 160
-  const timeoutMs = opts.timeoutMs ?? 6_000
+  const maxTokens = opts.maxTokens ?? 512
+  const timeoutMs = opts.timeoutMs ?? 12_000
   const fetchFn = opts.fetchFn ?? fetch
   const signal = AbortSignal.timeout(timeoutMs)
 
@@ -168,7 +168,8 @@ export async function generateSideTitle(
   const llmOut = await callAuxLlm(
     '你是会话标题生成器。根据用户的第一条消息生成一个简短清晰的专题标题：中文 4-16 字，英文 3-7 词。只输出标题本身，不要引号、序号、前缀或句号。',
     trimmed.slice(0, 600),
-    { ...opts, maxTokens: 48, timeoutMs: opts.timeoutMs ?? 5_000 },
+    // 兼容 reasoning 模型（如 k3.2-flash 会先输出 thinking 块再输出 text 块），给足 token 预算
+    { ...opts, maxTokens: 512, timeoutMs: opts.timeoutMs ?? 10_000 },
   )
   if (llmOut) {
     const clean = sanitizeGeneratedTitle(llmOut)
@@ -192,22 +193,27 @@ function collectTouchedFiles(events: AgentEvent[]): string[] {
   return [...files].slice(0, 8)
 }
 
-/** 规则兜底摘要：零依赖、确定性输出 */
+/** 规则兜底摘要：零依赖、确定性输出（保留最近多轮核心结论与涉及文件） */
 export function buildRuleSummary(sideTitle: string, events: AgentEvent[]): string {
   const chats = events.filter((e): e is ChatEvent => e.type === 'chat')
   const firstUser = chats.find((c) => c.sender === 'user')
-  const lastAssistant = [...chats].reverse().find((c) => c.sender === 'assistant')
+  const assistants = chats.filter((c) => c.sender === 'assistant').slice(-3)
   const touched = collectTouchedFiles(events)
 
   const lines: string[] = [`**[来自旁聊「${sideTitle}」的结论摘要]**`, '']
   if (firstUser) {
     const goal = firstUser.content.replace(/\s+/g, ' ').trim()
-    lines.push(`- **主题**：${goal.length > 160 ? goal.slice(0, 159) + '…' : goal}`)
+    lines.push(`- **主题**：${goal.length > 260 ? goal.slice(0, 259) + '…' : goal}`)
   }
-  if (lastAssistant) {
-    const body = lastAssistant.content.trim()
-    const clipped = body.length > 700 ? body.slice(0, 699) + '…' : body
+  if (assistants.length === 1) {
+    const body = assistants[0].content.trim()
+    const clipped = body.length > 800 ? body.slice(0, 799) + '…' : body
     lines.push(`- **结论**：${clipped}`)
+  } else if (assistants.length > 1) {
+    const joined = assistants
+      .map((a, i) => `(${i + 1}) ${a.content.trim().slice(0, 420)}`)
+      .join('\n  ')
+    lines.push(`- **结论要点**：\n  ${joined.length > 1200 ? joined.slice(0, 1199) + '…' : joined}`)
   } else if (chats.length > 1) {
     const lastUser = chats[chats.length - 1]
     const body = lastUser.content.replace(/\s+/g, ' ').trim()
@@ -243,7 +249,8 @@ export async function summarizeSideChatForMain(
   const llmOut = await callAuxLlm(
     '你是专业的技术与工作助手。请把下面的旁聊记录提炼成发回主聊天的结论摘要（2-5 条简洁要点，使用对话相同语言，必须保留关键结论、精确数字/标识符与产出的文件路径，不要客套寒暄）。',
     `旁聊标题：${sideTitle}\n\n${transcript}${filesNote}`,
-    { ...opts, maxTokens: 320, timeoutMs: opts.timeoutMs ?? 6_000 },
+    // 给 reasoning 模型预留 thinking + 最终摘要输出空间
+    { ...opts, maxTokens: 1200, timeoutMs: opts.timeoutMs ?? 12_000 },
   )
   if (llmOut) {
     return `**[来自旁聊「${sideTitle}」的结论摘要]**\n\n${llmOut}`

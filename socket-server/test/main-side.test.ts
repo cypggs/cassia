@@ -399,13 +399,19 @@ test('chat-assist handles auto-title, summary fallback, and unseen main handoff 
     '排查一下 线上延迟升高的问题',
   )
 
-  // 2. 小模型标题生成成功
+  // 2. 小模型标题生成成功（含 reasoning 模型先返回 thinking 块再返回 text 块的场景）
   const llmTitle = await generateSideTitle('帮我分析一下腾讯云广州区沙箱冷启动耗时', {
     env: { ANTHROPIC_API_KEY: 'test-key', PI_MODEL: 'anthropic/k3.2-flash' },
     fetchFn: (async () =>
-      new Response(JSON.stringify({ content: [{ type: 'text', text: '「广州区沙箱冷启动分析」' }] }), {
-        status: 200,
-      })) as typeof fetch,
+      new Response(
+        JSON.stringify({
+          content: [
+            { type: 'thinking', thinking: 'Extract concise title...' },
+            { type: 'text', text: '「广州区沙箱冷启动分析」' },
+          ],
+        }),
+        { status: 200 },
+      )) as typeof fetch,
   })
   assert.equal(llmTitle, '广州区沙箱冷启动分析')
 
@@ -441,6 +447,17 @@ test('chat-assist handles auto-title, summary fallback, and unseen main handoff 
     env: { AUX_LLM_DISABLED: '1' },
   })
   assert.equal(sumWithDisabledLlm, ruleSum)
+
+  // 4b. 多轮旁聊规则兜底保留较早轮次的关键结论，不因最后一轮短回复丢结论
+  const multiTurnSide: AgentEvent[] = [
+    { id: 'm1', type: 'chat', sender: 'user', messageType: 'text', content: '分析主结论', timestamp: 100 },
+    { id: 'm2', type: 'chat', sender: 'assistant', messageType: 'text', content: '最终结论编号为 CODE-MULTI-99。', timestamp: 200 },
+    { id: 'm3', type: 'chat', sender: 'user', messageType: 'text', content: '再帮我删掉临时文件', timestamp: 300 },
+    { id: 'm4', type: 'chat', sender: 'assistant', messageType: 'text', content: '已删除。', timestamp: 400 },
+  ]
+  const multiSum = buildRuleSummary('多轮旁聊', multiTurnSide)
+  assert.ok(multiSum.includes('CODE-MULTI-99'))
+  assert.ok(multiSum.includes('已删除'))
 
   // 5. 未读旁聊摘要收集：只拿上次普通用户发言之后的 origin 消息
   const mainEvents: ChatEvent[] = [
