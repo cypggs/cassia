@@ -67,7 +67,8 @@ async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
 }
 
 const stamp = Date.now()
-const nickname = `船长NOVA-${stamp}`
+const nicknameA = `船长ALPHA-${stamp}`
+const nicknameB = `舰长BETA-${stamp}`
 const projectCode = `ORION-${stamp}`
 const projectPort = '9443'
 
@@ -98,26 +99,47 @@ try {
     names.join(', '),
   )
 
-  // ── 2. 修改 USER.md → main 下一轮立即可见体现变化 ──
-  log('[2/4] 修改 USER.md 并验证 main 对话立刻体现变化…')
+  // ── 2. 修改 USER.md 连续切换 A → B，验证同一 main 下一轮立刻体现新值且不沿用旧值 ──
+  log('[2/4] 在同一 main 连续修改 USER.md（A → B），验证热更新覆盖旧称呼…')
   const origUser = backup?.find((f) => f.name === 'USER.md')?.content ?? ''
-  const customUser = `${origUser.trim()}\n\n- Preferred name / 称呼：请始终称呼我为「${nickname}」\n- 每次问候必须在开头写出完整称呼「${nickname}」。\n`
-  const wUser = await emit(s, 'memory_write', {
+  const customUserA = `${origUser.trim()}\n\n- Preferred name / 称呼：请始终称呼我为「${nicknameA}」\n- 每次问候必须在开头写出完整称呼「${nicknameA}」。\n`
+  const wUserA = await emit(s, 'memory_write', {
     name: 'USER.md',
-    content: customUser,
+    content: customUserA,
     sessionId: main.id,
   })
-  check('通过控制面写入 USER.md 成功', wUser?.ok === true && wUser?.file?.exists === true)
+  check('通过控制面写入 USER.md（称呼 A）成功', wUserA?.ok === true && wUserA?.file?.exists === true)
 
-  const rMainGreeting = await runTurn(
+  const rMainGreetingA = await runTurn(
     s,
     main.id,
-    '不要运行任何命令，也不要调用 read 工具读取文件。请直接用一句话向我打个招呼，并按我的 USER.md 偏好称呼我。',
+    '不要运行任何命令，也不要调用 read 工具读取文件。请直接用一句话向我打个招呼，并按我的 USER.md 最新偏好称呼我。',
   )
   check(
-    '改 USER.md 后新 main 对话直接体现变化（热注入生效）',
-    !rMainGreeting.failed && rMainGreeting.text.includes(nickname),
-    rMainGreeting.text.slice(0, 140),
+    '改 USER.md 为 A 后 main 下一轮立即可见体现称呼 A',
+    !rMainGreetingA.failed && rMainGreetingA.text.includes(nicknameA),
+    rMainGreetingA.text.slice(0, 140),
+  )
+
+  const customUserB = `${origUser.trim()}\n\n- Preferred name / 称呼：请始终称呼我为「${nicknameB}」\n- 每次问候必须在开头写出完整称呼「${nicknameB}」（切勿再使用任何旧称呼）。\n`
+  const wUserB = await emit(s, 'memory_write', {
+    name: 'USER.md',
+    content: customUserB,
+    sessionId: main.id,
+  })
+  check('通过控制面改写 USER.md（A → B）成功', wUserB?.ok === true && wUserB?.file?.exists === true)
+
+  const rMainGreetingB = await runTurn(
+    s,
+    main.id,
+    '不要运行任何命令，也不要调用 read 工具读取文件。请直接用一句话向我打个招呼，并按我的 USER.md 最新偏好称呼我。',
+  )
+  check(
+    '同一 main 连续切换 A→B 后新回复仅含 B 且不沿用 A（热更新抗历史干扰）',
+    !rMainGreetingB.failed &&
+      rMainGreetingB.text.includes(nicknameB) &&
+      !rMainGreetingB.text.includes(nicknameA),
+    rMainGreetingB.text.slice(0, 140),
   )
 
   // ── 3. Agent 写回持久事实到 MEMORY.md 并在回复中可见提及 ──

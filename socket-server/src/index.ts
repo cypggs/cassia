@@ -44,7 +44,7 @@ import {
   summarizeSideChatForMain,
   withMainHandoffContext,
 } from './chat-assist.js'
-import { JobRegistry, SessionEventQueue } from './control-plane.js'
+import { JobRegistry, SessionAbortTracker, SessionEventQueue } from './control-plane.js'
 import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
 import {
@@ -103,16 +103,15 @@ await store.expirePendingApprovals().catch((e) =>
   console.warn('[approval] 启动清理过期审批失败:', e instanceof Error ? e.message : e),
 )
 
-// ── Stage 3 控制面：作业注册表 + 统一事件队列 + 审批定时器 ──────────────
+// ── Stage 3 控制面：作业注册表 + 统一事件队列 + 抢占式取消 + 审批定时器 ────
 const jobRegistry = new JobRegistry()
 const eventQueue = new SessionEventQueue()
+const abortTracker = new SessionAbortTracker()
 const pendingApprovalTimers = new Map<string, NodeJS.Timeout>()
 const pendingApprovalsBySession = new Map<string, Set<string>>()
 const queuedPreStartSteers = new Map<string, Array<{ text: string; attachments?: Attachment[] }>>()
 const pendingSteerAcks = new Map<string, (ack: BridgeSteerAck) => void>()
 const abortFallbackTimers = new Map<string, NodeJS.Timeout>()
-const abortedJobIds = new Set<string>()
-const abortWaiters = new Map<string, Set<() => void>>()
 
 // ── 旧模式状态表（SHARED_SANDBOX=0 回滚路径） ────────────────────────────
 interface LegacyLive {
@@ -1758,6 +1757,7 @@ io.on('connection', (socket) => {
     if (target.kind === 'main' || target.protected) return ack?.(false)
 
     await cancelSessionPendingApprovals(p.sessionId, userId, 'session_deleted')
+    abortTracker.deleteSession(p.sessionId)
     eventQueue.clearSession(p.sessionId)
     jobRegistry.deleteSession(p.sessionId)
     queuedPreStartSteers.delete(p.sessionId)
@@ -1908,12 +1908,14 @@ io.on('connection', (socket) => {
   socket.on('send_message', async (p: { sessionId: string; text: string; attachments?: Attachment[] }) => {
     if (!(await commercial.owns(userId, p.sessionId))) return
     if (!(await commercial.hasCredits(userId, p.sessionId))) return
+    const enqueuedEpoch = abortTracker.epoch(p.sessionId)
     if (!STEER_CONTROL_PLANE) {
-      await deliverMessage(p.sessionId, p.text, true, p.attachments)
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
       return
     }
     await eventQueue.enqueue(p.sessionId, 'prompt', async () => {
-      await deliverMessage(p.sessionId, p.text, true, p.attachments)
+      if (abortTracker.isAborted(p.sessionId, enqueuedEpoch)) return
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
     })
   })
 
@@ -1921,11 +1923,16 @@ io.on('connection', (socket) => {
     'steer',
     async (
       p: { sessionId: string; text: string; attachments?: Attachment[] },
-      ack?: (r: { ok: boolean; mode?: 'steered' | 'queued_prestart' | 'promoted'; jobId?: string }) => void,
+      ack?: (r: {
+        ok: boolean
+        mode?: 'steered' | 'queued_prestart' | 'promoted' | 'timeout' | 'aborted' | 'failed'
+        jobId?: string
+      }) => void,
     ) => {
       if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
       if (!(await commercial.hasCredits(userId, p.sessionId))) return ack?.({ ok: false })
       const text = withAttachmentNote(p.text, p.attachments)
+      const startEpoch = abortTracker.epoch(p.sessionId)
 
       if (!STEER_CONTROL_PLANE) {
         const bridge = getActiveBridge(p.sessionId)
@@ -1942,16 +1949,31 @@ io.on('connection', (socket) => {
           })
           return ack?.({ ok: true, mode: 'steered' })
         }
-        await deliverMessage(p.sessionId, p.text, true, p.attachments)
+        await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, startEpoch)
         return ack?.({ ok: true, mode: 'promoted' })
       }
 
-      const result = await eventQueue.enqueue(p.sessionId, 'steer', async () => {
+      type SteerDispatch =
+        | {
+            kind: 'await_ack'
+            steerId: string
+            jobId: string
+            epoch: number
+            ackPromise: Promise<BridgeSteerAck | null>
+          }
+        | { kind: 'done'; result: { ok: boolean; mode?: 'queued_prestart' | 'aborted'; jobId?: string } }
+        | { kind: 'fallback_prompt'; echoed: boolean; jobId?: string; epoch: number }
+
+      // 队列内仅执行非阻塞派发并立即释放队列，确保 abort / approval_decision 零阻塞
+      const dispatched = await eventQueue.enqueue<SteerDispatch>(p.sessionId, 'steer', async () => {
+        if (abortTracker.isAborted(p.sessionId, startEpoch)) {
+          return { kind: 'done', result: { ok: false, mode: 'aborted' } }
+        }
         const activeJob = jobRegistry.getActive(p.sessionId)
         const bridge = getActiveBridge(p.sessionId)
 
-        // 1. 作业已进入运行中（pi 正在流式执行）→ 高优先级注入 pi steer 并确认回执
-        if (activeJob && bridge && isAgentRunning(p.sessionId)) {
+        // 1. 作业已进入运行中（pi 正在流式执行）→ 高优先级注入 pi steer，ACK 等待放到队列外
+        if (activeJob && activeJob.status !== 'stopping' && bridge && isAgentRunning(p.sessionId)) {
           touchSession(p.sessionId)
           emit(p.sessionId, {
             id: nid(),
@@ -1967,31 +1989,33 @@ io.on('connection', (socket) => {
           emitJobSnapshot(p.sessionId, jobRegistry.markSteerQueued(p.sessionId))
 
           const steerId = nid()
+          let timer: NodeJS.Timeout | undefined
           const ackPromise = new Promise<BridgeSteerAck | null>((resolve) => {
-            const timer = setTimeout(() => {
+            timer = setTimeout(() => {
               pendingSteerAcks.delete(steerId)
               resolve(null)
             }, 4_000)
+            timer.unref()
             pendingSteerAcks.set(steerId, (a) => {
-              clearTimeout(timer)
+              if (timer) clearTimeout(timer)
               resolve(a)
             })
           })
 
           if (bridge.steer(text, steerId)) {
-            const steerAck = await ackPromise
-            if (!steerAck || steerAck.ok) {
-              emitJobSnapshot(p.sessionId, jobRegistry.markSteerInjected(p.sessionId))
-              return {
-                ok: true,
-                mode: steerAck?.disposition === 'promoted_to_prompt' ? ('promoted' as const) : ('steered' as const),
-                jobId: activeJob.jobId,
-              }
+            return {
+              kind: 'await_ack',
+              steerId,
+              jobId: activeJob.jobId,
+              epoch: startEpoch,
+              ackPromise,
             }
           }
-          // 发送失败兜底：不丢插话消息，退化为新 prompt 补投
-          await deliverMessage(p.sessionId, p.text, false, p.attachments)
-          return { ok: true, mode: 'promoted' as const, jobId: activeJob.jobId }
+          if (timer) clearTimeout(timer)
+          pendingSteerAcks.delete(steerId)
+          emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+          // WS 未连通导致未发出去：队列外退化为新 prompt 补投（绝不丢插话）
+          return { kind: 'fallback_prompt', echoed: true, jobId: activeJob.jobId, epoch: startEpoch }
         }
 
         // 2. 作业在启动/唤醒沙箱窗口中（pi 尚未 agent_start）→ 入高优队列，agent_start 瞬间自动注入
@@ -2015,28 +2039,80 @@ io.on('connection', (socket) => {
           }
           list.push({ text, attachments: p.attachments })
           emitJobSnapshot(p.sessionId, jobRegistry.markSteerQueued(p.sessionId))
-          return { ok: true, mode: 'queued_prestart' as const, jobId: activeJob.jobId }
+          return { kind: 'done', result: { ok: true, mode: 'queued_prestart', jobId: activeJob.jobId } }
         }
 
         // 3. 当前无活跃作业（竞态：刚结束）→ 自动作为普通消息发出，绝不静默丢弃
-        await deliverMessage(p.sessionId, p.text, true, p.attachments)
-        return { ok: true, mode: 'promoted' as const, jobId: jobRegistry.getActive(p.sessionId)?.jobId }
+        return { kind: 'fallback_prompt', echoed: false, epoch: startEpoch }
       })
-      ack?.(result ?? { ok: false })
+
+      if (!dispatched) return ack?.({ ok: false, mode: 'aborted' })
+      if (dispatched.kind === 'done') return ack?.(dispatched.result)
+
+      if (dispatched.kind === 'fallback_prompt') {
+        if (abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+          return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+        }
+        await deliverMessage(p.sessionId, p.text, !dispatched.echoed, p.attachments, undefined, dispatched.epoch)
+        if (abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+          return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+        }
+        return ack?.({ ok: true, mode: 'promoted', jobId: jobRegistry.getActive(p.sessionId)?.jobId })
+      }
+
+      // 队列外等待 runtime steer_ack，并与 abort 竞速：超时或失败如实回报 ok:false，绝不伪报成功
+      const outcome = await Promise.race([
+        dispatched.ackPromise.then((steerAck) => ({ type: 'ack' as const, steerAck })),
+        abortTracker
+          .waitAbort(p.sessionId, dispatched.epoch, dispatched.jobId)
+          .then(() => ({ type: 'aborted' as const })),
+      ])
+
+      if (outcome.type === 'aborted' || abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+        pendingSteerAcks.delete(dispatched.steerId)
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+      }
+
+      if (outcome.steerAck === null) {
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'timeout', jobId: dispatched.jobId })
+      }
+
+      if (!outcome.steerAck.ok) {
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'failed', jobId: dispatched.jobId })
+      }
+
+      emitJobSnapshot(p.sessionId, jobRegistry.markSteerInjected(p.sessionId))
+      return ack?.({
+        ok: true,
+        mode: outcome.steerAck.disposition === 'promoted_to_prompt' ? 'promoted' : 'steered',
+        jobId: dispatched.jobId,
+      })
     },
   )
 
   socket.on('abort', async (p: { sessionId: string }, ack?: (r: { ok: boolean }) => void) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
+
+    // 抢占式取消：在入串行队列之前同步标记取消并唤醒准备阶段（ensureRuntime / waitAndSend / steerAck）
+    const activeJobBeforeQueue = jobRegistry.getActive(p.sessionId)
+    abortTracker.trigger(p.sessionId, activeJobBeforeQueue?.jobId)
+    queuedPreStartSteers.delete(p.sessionId)
+    eventQueue.cancelPending(p.sessionId)
+    if (STEER_CONTROL_PLANE && activeJobBeforeQueue) {
+      emitJobSnapshot(p.sessionId, jobRegistry.markStopping(p.sessionId))
+    }
+    getActiveBridge(p.sessionId)?.abort()
+
     await eventQueue.enqueue(p.sessionId, 'abort', async () => {
       queuedPreStartSteers.delete(p.sessionId)
       const activeJob = jobRegistry.getActive(p.sessionId)
-      if (activeJob) abortedJobIds.add(activeJob.jobId)
-      abortWaiters.get(p.sessionId)?.forEach((fn) => fn())
-      abortWaiters.delete(p.sessionId)
+      if (activeJob) abortTracker.trigger(p.sessionId, activeJob.jobId)
       await cancelSessionPendingApprovals(p.sessionId, userId, 'aborted')
 
-      if (STEER_CONTROL_PLANE) {
+      if (STEER_CONTROL_PLANE && activeJob && activeJob.status !== 'stopping') {
         emitJobSnapshot(p.sessionId, jobRegistry.markStopping(p.sessionId))
       }
 
@@ -2393,9 +2469,13 @@ async function deliverMessage(
   echoChat = true,
   attachments?: Attachment[],
   precomputedHandoffs?: ChatEvent[],
+  sinceEpoch?: number,
 ): Promise<void> {
+  const cancelEpoch = sinceEpoch ?? abortTracker.epoch(sessionId)
+  if (abortTracker.isAborted(sessionId, cancelEpoch)) return
+
   const session = await store.getSession(sessionId)
-  if (!session) return
+  if (!session || abortTracker.isAborted(sessionId, cancelEpoch)) return
   const owner = (await store.sessionOwner(sessionId)) ?? undefined
   touchSession(sessionId)
 
@@ -2413,6 +2493,7 @@ async function deliverMessage(
     (echoChat && MAIN_SIDE_CHAT && session.kind === 'main'
       ? collectUnseenMainHandoffs(await store.eventsSince(sessionId))
       : [])
+  if (abortTracker.isAborted(sessionId, cancelEpoch)) return
 
   let jobId: string | undefined
   if (echoChat) {
@@ -2437,15 +2518,29 @@ async function deliverMessage(
     }
   }
 
+  const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   const promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
 
   try {
-    const { bridge } = await ensureRuntime(sessionId)
-    if (jobId && abortedJobIds.has(jobId)) {
-      abortedJobIds.delete(jobId)
+    // 准备阶段与抢占式 abort 竞速：点击停止立即解除队列占用，绝不等 ensureRuntime 返回后再发 prompt
+    const rt = await abortTracker.race(sessionId, cancelEpoch, jobId, ensureRuntime(sessionId))
+    if (rt.aborted || isCancelled()) {
+      abortTracker.clearJob(jobId)
       return
     }
-    const sent = await waitAndSend(() => bridge?.prompt(promptText) ?? false)
+    const { bridge } = rt.value
+    const sent = await waitAndSend(
+      () => {
+        if (isCancelled()) return false
+        return bridge?.prompt(promptText) ?? false
+      },
+      30,
+      isCancelled,
+    )
+    if (isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
     if (sent && shouldAutoTitle) {
       // 异步生成旁聊短标题，不阻塞当前对话轮次
       void triggerAsyncSideTitle(sessionId, owner, text, initialFallbackTitle)
@@ -2453,9 +2548,13 @@ async function deliverMessage(
     if (echoChat) {
       // 不阻塞统一事件队列：后台看守 agent_start / 死窗补投 / abort 取消，
       // 确保 steer / approval_decision / abort 毫秒级响应。
-      void watchPromptDelivery(sessionId, jobId, text, attachments, handoffs)
+      void watchPromptDelivery(sessionId, jobId, cancelEpoch, text, attachments, handoffs)
     }
   } catch (e) {
+    if (isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
     if (STEER_CONTROL_PLANE) {
       emitJobSnapshot(sessionId, jobRegistry.finishJob(sessionId, 'failed', '计算环境启动失败'))
     }
@@ -2473,6 +2572,7 @@ async function deliverMessage(
 async function watchPromptDelivery(
   sessionId: string,
   jobId: string | undefined,
+  cancelEpoch: number,
   text: string,
   attachments: Attachment[] | undefined,
   handoffs: ChatEvent[],
@@ -2481,21 +2581,27 @@ async function watchPromptDelivery(
     const verdict = await Promise.race([
       waitAgentStart(sessionId, 75_000).then((ok) => (ok ? ('started' as const) : ('timeout' as const))),
       waitDormant(sessionId, 75_000).then((ok) => (ok ? ('dormant' as const) : ('timeout' as const))),
-      waitAbort(sessionId, 75_000).then((ok) => (ok ? ('aborted' as const) : ('timeout' as const))),
+      abortTracker
+        .waitAbort(sessionId, cancelEpoch, jobId, 75_000)
+        .then((ok) => (ok ? ('aborted' as const) : ('timeout' as const))),
     ])
-    if (verdict === 'aborted' || (jobId && abortedJobIds.has(jobId))) {
-      if (jobId) abortedJobIds.delete(jobId)
+    if (verdict === 'aborted' || abortTracker.isAborted(sessionId, cancelEpoch, jobId)) {
+      abortTracker.clearJob(jobId)
       return
     }
     if (verdict === 'dormant') {
       console.warn(`[${sessionId}] prompt 疑似进死窗，补投一次`)
-      await deliverMessage(sessionId, text, false, attachments, handoffs)
+      await deliverMessage(sessionId, text, false, attachments, handoffs, cancelEpoch)
       return
     }
     if (verdict !== 'started') {
       throw new Error('agent 未响应（prompt 已发出但 75s 无动静）')
     }
   } catch (e) {
+    if (abortTracker.isAborted(sessionId, cancelEpoch, jobId)) {
+      abortTracker.clearJob(jobId)
+      return
+    }
     if (STEER_CONTROL_PLANE) {
       emitJobSnapshot(sessionId, jobRegistry.finishJob(sessionId, 'failed', 'Agent 未响应'))
     }
@@ -2508,20 +2614,6 @@ async function watchPromptDelivery(
       description: e instanceof Error ? e.message : String(e),
     })
   }
-}
-
-function waitAbort(sessionId: string, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    function cleanup(): void {
-      clearTimeout(timer)
-      abortWaiters.get(sessionId)?.delete(fn)
-    }
-    const fn = (): void => { cleanup(); resolve(true) }
-    const timer = setTimeout(() => { cleanup(); resolve(false) }, ms)
-    let set = abortWaiters.get(sessionId)
-    if (!set) { set = new Set(); abortWaiters.set(sessionId, set) }
-    set.add(fn)
-  })
 }
 
 function waitAgentStart(sessionId: string, ms: number): Promise<boolean> {
@@ -2556,9 +2648,15 @@ function waitDormant(sessionId: string, ms: number): Promise<boolean> {
   })
 }
 
-async function waitAndSend(send: () => boolean, tries = 30): Promise<boolean> {
+async function waitAndSend(
+  send: () => boolean,
+  tries = 30,
+  isCancelled?: () => boolean,
+): Promise<boolean> {
   for (let i = 0; i < tries; i++) {
+    if (isCancelled?.()) return false
     if (send()) return true
+    if (isCancelled?.()) return false
     await new Promise((r) => setTimeout(r, 500))
   }
   return false

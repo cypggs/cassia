@@ -74,18 +74,28 @@ interface Agent {
   pi: PiClient
   translator: Translator
   clients: Set<WebSocket>
-  /** 重建 pi 要用的原始配置（来自首次 attach） */
+  /** 重建 pi 要用的原始配置（首次 attach 及配置变更重连时更新） */
   opts: AttachOpts
+  /** 决定 pi 进程形态的配置签名（开关/超时/模型/模式任一变化即安全重建 pi） */
+  configKey: string
   /** 解析后的工作目录（共享模式 = home 或 WORKSPACE/shared/<userKey>；旧模式 = WORKSPACE/<sid>） */
   cwd: string
   /** 共享模式下的会话落盘隔离目录（传给 pi --session-dir） */
   sessionDir?: string
-  /** 自愈进行中 —— 看门狗和 exit 处理器都别重复触发 */
+  /** pi RPC 及必选扩展（含 approval-guard）已就绪，可安全接收 prompt/steer */
+  ready: boolean
+  /** approval-guard 扩展已在 session_start 上报 ready */
+  approvalGuardReady: boolean
+  /** approvalGate 开启但扩展缺失或加载报错 → fail-closed 拒接所有任务 */
+  approvalGuardBroken: boolean
+  /** 自愈或配置热重建进行中 —— 看门狗和 exit 处理器都别重复触发 */
   reviving: boolean
+  /** 单调代际号：防止旧 pi 的退出或过期重建回调覆盖最新配置 */
+  reconfigGen: number
   /** 会话已被主动关闭（delete_session）—— exit 时禁止触发自愈 */
   disposed: boolean
-  /** 自愈窗口里收到的消息 —— 旧 pi 已死、新 pi 没好，先攒着，自愈完补发 */
-  pendingMsgs: Array<{ type: 'prompt' | 'steer'; text: string }>
+  /** 启动/重建/自愈窗口里收到的消息 —— 暂存，待新 pi 与扩展就绪后再放行 */
+  pendingMsgs: Array<{ type: 'prompt' | 'steer'; text: string; steerId?: string }>
   /** 自愈尝试时间戳（限频：10 分钟内最多 3 次，防死亡循环） */
   reviveLog: number[]
   /** 正在执行中的文件写/读工具调用，供 FileConflictTracker 在 tool_execution_end 结算 */
@@ -191,20 +201,41 @@ function consoleStart(sessionId: string, cols: number, rows: number): void {
   })
 }
 
-function getAgent(sessionId: string, opts: AttachOpts = {}): Agent {
+function runtimeConfigKey(opts: AttachOpts): string {
+  return JSON.stringify({
+    approvalGate: opts.approvalGate !== false,
+    memoryFiles: opts.memoryFiles !== false,
+    approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
+    sharedSandbox: !!opts.sharedSandbox,
+    sessionKind: opts.sessionKind ?? '',
+    model: opts.model ?? MODEL,
+  })
+}
+
+function sendFrame(ws: WebSocket, frame: Record<string, unknown>): void {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame))
+}
+
+function getAgent(sessionId: string, opts?: AttachOpts): Agent {
   const existing = agents.get(sessionId)
   if (existing) return existing
 
-  const cwd = resolveWorkDir(sessionId, opts)
-  const sessionDir = resolveSessionDir(sessionId, opts)
+  const initOpts = opts ?? {}
+  const cwd = resolveWorkDir(sessionId, initOpts)
+  const sessionDir = resolveSessionDir(sessionId, initOpts)
   const agent: Agent = {
     pi: null as unknown as PiClient, // spawnPi 立刻填上
     translator: new Translator(),
     clients: new Set(),
-    opts,
+    opts: initOpts,
+    configKey: runtimeConfigKey(initOpts),
     cwd,
     sessionDir,
-    reviving: false,
+    ready: false,
+    approvalGuardReady: false,
+    approvalGuardBroken: false,
+    reviving: true,
+    reconfigGen: 1,
     disposed: false,
     pendingMsgs: [],
     reviveLog: [],
@@ -215,7 +246,246 @@ function getAgent(sessionId: string, opts: AttachOpts = {}): Agent {
   }
   agents.set(sessionId, agent)
   spawnPi(sessionId, agent)
+  void finalizePiStartup(sessionId, agent, agent.pi, agent.reconfigGen, { restarted: false })
   return agent
+}
+
+function attachClient(sessionId: string, opts: AttachOpts, ws: WebSocket): Agent {
+  const existing = agents.get(sessionId)
+  if (!existing) {
+    const created = getAgent(sessionId, opts)
+    created.clients.add(ws)
+    return created
+  }
+
+  existing.clients.add(ws)
+  const nextKey = runtimeConfigKey(opts)
+  if (nextKey !== existing.configKey) {
+    console.log(`[session ${sessionId}] attach 配置变更，安全重建 pi: ${existing.configKey} -> ${nextKey}`)
+    void reconfigureAgent(sessionId, existing, opts)
+    return existing
+  }
+
+  // 配置未变：仅同步最新 env（如轮换的 key），并立即回复当前就绪态
+  if (opts.env) existing.opts = { ...existing.opts, env: opts.env }
+  if (existing.approvalGuardBroken) {
+    sendFrame(ws, {
+      type: 'attach_ready',
+      sessionId,
+      ok: false,
+      restarted: false,
+      configKey: existing.configKey,
+      error: 'approval_guard_not_ready',
+    })
+  } else if (existing.ready && !existing.reviving) {
+    sendFrame(ws, {
+      type: 'attach_ready',
+      sessionId,
+      ok: true,
+      restarted: false,
+      configKey: existing.configKey,
+    })
+  }
+  return existing
+}
+
+function waitPiExit(pi: PiClient, timeoutMs = 2_000): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      pi.off('exit', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    pi.once('exit', finish)
+  })
+}
+
+function dispatchLiveSteer(sessionId: string, agent: Agent, text: string, steerId?: string): void {
+  if (!agent.running) {
+    try {
+      agent.pi.prompt(text)
+      if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: true, disposition: 'promoted_to_prompt' })
+    } catch (e) {
+      console.warn(`[pi ${sessionId}] steer→prompt 失败（暂存等自愈）:`, e instanceof Error ? e.message : e)
+      agent.pendingMsgs.push({ type: 'prompt', text })
+      if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: false, disposition: 'error' })
+    }
+    return
+  }
+  agent.unconsumedSteers.push(text)
+  void agent.pi
+    .steerWithAck(text, 10_000)
+    .then((resp) => {
+      const disposition = (resp.data as { disposition?: string } | undefined)?.disposition
+      if (steerId) {
+        broadcastFrame(sessionId, {
+          type: 'steer_ack',
+          steerId,
+          ok: resp.success === true,
+          disposition: disposition ?? (resp.success ? 'queued' : 'failed'),
+        })
+      }
+    })
+    .catch((e) => {
+      console.warn(`[pi ${sessionId}] steer 失败（暂存等自愈）:`, e instanceof Error ? e.message : e)
+      agent.pendingMsgs.push({ type: 'steer', text, steerId })
+      if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: false, disposition: 'error' })
+    })
+}
+
+function rejectPendingMessages(sessionId: string, agent: Agent, disposition: string, errorBrief?: string): void {
+  const dropped = agent.pendingMsgs.splice(0)
+  for (const m of dropped) {
+    if (m.type === 'steer' && m.steerId) {
+      broadcastFrame(sessionId, { type: 'steer_ack', steerId: m.steerId, ok: false, disposition })
+    }
+  }
+  if (errorBrief && dropped.length > 0) {
+    broadcast(sessionId, {
+      id: `guard-reject-${sessionId}-${Date.now()}`,
+      type: 'statusUpdate',
+      timestamp: Date.now(),
+      agentStatus: 'failed',
+      brief: errorBrief,
+    })
+  }
+}
+
+function flushPendingMessages(sessionId: string, agent: Agent): void {
+  if (agent.disposed || !agent.ready || agent.reviving || agent.approvalGuardBroken) return
+  for (const m of agent.pendingMsgs.splice(0)) {
+    try {
+      if (m.type === 'prompt') agent.pi.prompt(m.text)
+      else dispatchLiveSteer(sessionId, agent, m.text, m.steerId)
+    } catch (e) {
+      console.error(`[pi ${sessionId}] 补发消息失败:`, e instanceof Error ? e.message : e)
+      if (m.type === 'steer' && m.steerId) {
+        broadcastFrame(sessionId, { type: 'steer_ack', steerId: m.steerId, ok: false, disposition: 'error' })
+      }
+    }
+  }
+}
+
+async function waitForApprovalGuardReady(agent: Agent, pi: PiClient, timeoutMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (agent.disposed || agent.pi !== pi || agent.approvalGuardBroken) return false
+    if (agent.approvalGuardReady) return true
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  return agent.approvalGuardReady && !agent.approvalGuardBroken
+}
+
+async function finalizePiStartup(
+  sessionId: string,
+  agent: Agent,
+  pi: PiClient,
+  gen: number,
+  opts: { restarted: boolean; sessionFile?: string },
+): Promise<boolean> {
+  const approvalEnabled = agent.opts.approvalGate !== false
+  try {
+    await pi.request('get_state', {}, 30_000)
+    if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
+
+    if (approvalEnabled) {
+      const guardOk = await waitForApprovalGuardReady(agent, pi, 2_500)
+      if (!guardOk) {
+        agent.approvalGuardBroken = true
+        agent.ready = false
+        agent.reviving = false
+        console.error(`[pi ${sessionId}] approval-guard 扩展未就绪（fail-closed 拒接任务）`)
+        rejectPendingMessages(sessionId, agent, 'approval_guard_error', '审批扩展未就绪，已拒绝执行')
+        broadcastFrame(sessionId, {
+          type: 'attach_ready',
+          sessionId,
+          ok: false,
+          restarted: opts.restarted,
+          configKey: agent.configKey,
+          error: 'approval_guard_not_ready',
+        })
+        return false
+      }
+    }
+
+    if (opts.sessionFile) {
+      const sw = await pi.switchSession(opts.sessionFile).catch(() => null)
+      if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
+      if (sw?.success === true && approvalEnabled) {
+        // switch_session 复用同一进程已加载扩展，但仍校验未报扩展错误
+        if (agent.approvalGuardBroken) {
+          agent.ready = false
+          agent.reviving = false
+          rejectPendingMessages(sessionId, agent, 'approval_guard_error', '审批扩展异常，已拒绝执行')
+          return false
+        }
+      }
+    }
+
+    await pi.setSteeringMode('all').catch(() => {})
+    if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
+
+    agent.ready = true
+    agent.reviving = false
+    broadcastFrame(sessionId, {
+      type: 'attach_ready',
+      sessionId,
+      ok: true,
+      restarted: opts.restarted,
+      configKey: agent.configKey,
+    })
+    flushPendingMessages(sessionId, agent)
+    return true
+  } catch (e) {
+    if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
+    agent.ready = false
+    agent.reviving = false
+    console.error(`[pi ${sessionId}] 启动/重建就绪检查失败:`, e instanceof Error ? e.message : e)
+    rejectPendingMessages(sessionId, agent, 'startup_failed', 'Agent 启动失败，请重试')
+    broadcastFrame(sessionId, {
+      type: 'attach_ready',
+      sessionId,
+      ok: false,
+      restarted: opts.restarted,
+      configKey: agent.configKey,
+      error: e instanceof Error ? e.message : String(e),
+    })
+    return false
+  }
+}
+
+async function reconfigureAgent(sessionId: string, agent: Agent, nextOpts: AttachOpts): Promise<void> {
+  if (agent.disposed) return
+  const gen = ++agent.reconfigGen
+  agent.reviving = true
+  agent.ready = false
+  agent.approvalGuardReady = false
+  agent.approvalGuardBroken = false
+
+  const sessionFile = latestSessionFile(agent.cwd, agent.sessionDir)
+  cancelAllPendingApprovals(agent, 'aborted')
+  agent.running = false
+  agent.unconsumedSteers.length = 0
+
+  const oldPi = agent.pi
+  const exitWait = oldPi ? waitPiExit(oldPi, 2_000) : Promise.resolve()
+  try { oldPi?.abort() } catch { /* ignore */ }
+  oldPi?.stop()
+  await exitWait
+  if (agent.disposed || agents.get(sessionId) !== agent || agent.reconfigGen !== gen) return
+
+  agent.opts = nextOpts
+  agent.configKey = runtimeConfigKey(nextOpts)
+  agent.cwd = resolveWorkDir(sessionId, nextOpts)
+  agent.sessionDir = resolveSessionDir(sessionId, nextOpts)
+  agent.translator = new Translator()
+
+  spawnPi(sessionId, agent)
+  await finalizePiStartup(sessionId, agent, agent.pi, gen, { restarted: true, sessionFile })
 }
 
 function cancelAllPendingApprovals(agent: Agent, reason: string): void {
@@ -257,13 +527,19 @@ function spawnPi(sessionId: string, agent: Agent): void {
 
   const memoryEnabled = agent.opts.memoryFiles !== false
   const approvalEnabled = agent.opts.approvalGate !== false
+  agent.approvalGuardReady = false
+  agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
     seedMemoryTemplatesIfNeeded(agent.cwd)
   }
 
   // 扩展加载顺序严格：approval-guard 排第一（最先拦截 tool_call，在拿文件锁和执行之前）
   const extensions: string[] = []
-  if (approvalEnabled && existsSync(APPROVAL_GUARD_EXTENSION)) {
+  if (approvalEnabled) {
+    if (!existsSync(APPROVAL_GUARD_EXTENSION)) {
+      agent.approvalGuardBroken = true
+      throw new Error(`approval-guard 扩展不存在: ${APPROVAL_GUARD_EXTENSION}`)
+    }
     extensions.push(APPROVAL_GUARD_EXTENSION)
   }
   if (memoryEnabled && existsSync(MEMORY_CONTEXT_EXTENSION)) {
@@ -305,6 +581,15 @@ function spawnPi(sessionId: string, agent: Agent): void {
   agent.pi = pi
 
   pi.on('event', (ev) => {
+    if (agent.pi !== pi) return
+    if (ev.type === 'extension_error') {
+      const extPath = String(ev.extensionPath ?? '')
+      console.error(`[pi ${sessionId}] extension_error (${extPath}):`, ev.error)
+      if (approvalEnabled && extPath.includes('approval-guard')) {
+        agent.approvalGuardBroken = true
+      }
+      return
+    }
     if (ev.type === 'extension_ui_request') {
       handleExtensionUiRequest(sessionId, agent, ev)
       return
@@ -317,13 +602,13 @@ function spawnPi(sessionId: string, agent: Agent): void {
     } else if (ev.type === 'agent_settled') {
       agent.running = false
       const leftover = agent.unconsumedSteers.splice(0)
-      if (leftover.length && !agent.disposed) {
+      if (leftover.length && !agent.disposed && agent.pi === pi) {
         // 竞态兜底：steer 恰好在 pi 结束瞬间落到队列未被消费，清队列并升格为 prompt 立即执行
         void pi
           .clearQueue()
           .catch(() => {})
           .finally(() => {
-            if (!agent.disposed) {
+            if (!agent.disposed && agent.pi === pi) {
               try {
                 pi.prompt(leftover.join('\n\n'))
               } catch { /* ignore */ }
@@ -334,9 +619,19 @@ function spawnPi(sessionId: string, agent: Agent): void {
     if (agent.opts.sharedSandbox) trackSharedFileTool(sessionId, agent, ev)
     for (const out of agent.translator.translate(ev)) broadcast(sessionId, out)
   })
-  pi.on('stderr', (s: string) => console.error(`[pi ${sessionId}]`, s.trimEnd()))
-  pi.on('error', (e: Error) => console.error(`[pi ${sessionId}] spawn error:`, e.message))
+  pi.on('stderr', (s: string) => {
+    if (agent.pi !== pi) return
+    console.error(`[pi ${sessionId}]`, s.trimEnd())
+    if (approvalEnabled && /approval-guard/i.test(s) && /error|failed|cannot find/i.test(s)) {
+      agent.approvalGuardBroken = true
+    }
+  })
+  pi.on('error', (e: Error) => {
+    if (agent.pi !== pi) return
+    console.error(`[pi ${sessionId}] spawn error:`, e.message)
+  })
   pi.on('ready', () => {
+    if (agent.pi !== pi) return
     console.log(
       `[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} kind=${agent.opts.sessionKind ?? 'legacy'} approval=${approvalEnabled ? 'on' : 'off'} memory=${memoryEnabled ? 'on' : 'off'}`,
     )
@@ -344,7 +639,9 @@ function spawnPi(sessionId: string, agent: Agent): void {
     void pi.setSteeringMode('all').catch(() => {})
   })
   pi.on('exit', (code: number | null) => {
+    if (agent.pi !== pi) return
     console.error(`[pi ${sessionId}] exited with ${code}`)
+    agent.ready = false
     agent.activeFileTools.clear()
     agent.pendingApprovals.clear()
     fileGuard.onSessionClose(sessionId)
@@ -401,6 +698,10 @@ function handleExtensionUiRequest(sessionId: string, agent: Agent, ev: PiEvent):
         outcome?: string
         summary?: string
         reason?: string
+      }
+      if (data.__cassiaApproval === 'ready') {
+        agent.approvalGuardReady = true
+        return
       }
       if (data.__cassiaApproval === 'result' && data.approvalId) {
         broadcastFrame(sessionId, {
@@ -492,23 +793,35 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
   agent.reviveLog.push(now)
   console.error(`[pi ${sessionId}] 看门狗触发自愈: ${reason}`)
 
+  const gen = ++agent.reconfigGen
+  agent.ready = false
   const sessionFile = latestSessionFile(agent.cwd, agent.sessionDir)
 
   cancelAllPendingApprovals(agent, 'aborted')
   agent.pi.stop()
   await new Promise((r) => setTimeout(r, 6_000))
-  if (agent.disposed || agents.get(sessionId) !== agent) return
+  if (agent.disposed || agents.get(sessionId) !== agent || agent.reconfigGen !== gen) return
 
   spawnPi(sessionId, agent)
   agent.translator = new Translator()
 
   try {
     await agent.pi.request('get_state', {}, 30_000)
+    if (agent.disposed || agent.reconfigGen !== gen) return
+    if (agent.opts.approvalGate !== false) {
+      const guardOk = await waitForApprovalGuardReady(agent, agent.pi, 2_500)
+      if (!guardOk) {
+        agent.approvalGuardBroken = true
+        throw new Error('审批扩展未就绪，已拒绝恢复执行')
+      }
+    }
     let restored = false
     if (sessionFile) {
       const r = await agent.pi.switchSession(sessionFile).catch(() => null)
       restored = !!r && r.success === true
     }
+    await agent.pi.setSteeringMode('all').catch(() => {})
+    agent.ready = true
     broadcast(sessionId, {
       id: `revived-${sessionId}-${Date.now()}`,
       type: 'statusUpdate',
@@ -529,15 +842,12 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
       description: e instanceof Error ? e.message : String(e),
     })
   } finally {
-    agent.reviving = false
-    if (!agent.disposed) {
-      for (const m of agent.pendingMsgs.splice(0)) {
-        try {
-          if (m.type === 'prompt') agent.pi.prompt(m.text)
-          else agent.pi.steer(m.text)
-        } catch (e) {
-          console.error(`[pi ${sessionId}] 补发消息失败:`, e instanceof Error ? e.message : e)
-        }
+    if (agent.reconfigGen === gen) {
+      agent.reviving = false
+      if (!agent.disposed && agent.ready && !agent.approvalGuardBroken) {
+        flushPendingMessages(sessionId, agent)
+      } else if (agent.approvalGuardBroken) {
+        rejectPendingMessages(sessionId, agent, 'approval_guard_error')
       }
     }
   }
@@ -659,18 +969,24 @@ wss.on('connection', (ws, req) => {
         }
         if (!msg.sessionId) return
         sessionId = msg.sessionId
-        getAgent(sessionId, {
-          model: msg.model,
-          env: msg.env,
-          sharedSandbox: msg.sharedSandbox,
-          userId: msg.userId,
-          sessionKind: msg.sessionKind === 'main' || msg.sessionKind === 'side' ? msg.sessionKind : undefined,
-          approvalGate: msg.approvalGate,
-          memoryFiles: msg.memoryFiles,
-          steerControlPlane: msg.steerControlPlane,
-          approvalTimeoutMs: msg.approvalTimeoutMs,
-        }).clients.add(ws)
-        console.log(`[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'})`)
+        attachClient(
+          sessionId,
+          {
+            model: msg.model,
+            env: msg.env,
+            sharedSandbox: msg.sharedSandbox,
+            userId: msg.userId,
+            sessionKind: msg.sessionKind === 'main' || msg.sessionKind === 'side' ? msg.sessionKind : undefined,
+            approvalGate: msg.approvalGate,
+            memoryFiles: msg.memoryFiles,
+            steerControlPlane: msg.steerControlPlane,
+            approvalTimeoutMs: msg.approvalTimeoutMs,
+          },
+          ws,
+        )
+        console.log(
+          `[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'} approval=${msg.approvalGate !== false ? 'on' : 'off'} memory=${msg.memoryFiles !== false ? 'on' : 'off'})`,
+        )
         return
       }
 
@@ -690,7 +1006,17 @@ wss.on('connection', (ws, req) => {
       switch (msg.type) {
         case 'prompt': {
           if (!msg.text) break
-          if (agent.reviving) {
+          if (agent.approvalGuardBroken) {
+            broadcast(sessionId, {
+              id: `guard-blocked-${sessionId}-${Date.now()}`,
+              type: 'statusUpdate',
+              timestamp: Date.now(),
+              agentStatus: 'failed',
+              brief: '审批扩展未就绪，已拒绝执行',
+            })
+            break
+          }
+          if (agent.reviving || !agent.ready) {
             agent.pendingMsgs.push({ type: 'prompt', text: msg.text })
             break
           }
@@ -705,43 +1031,15 @@ wss.on('connection', (ws, req) => {
         case 'steer': {
           if (!msg.text) break
           const steerId = msg.steerId
-          if (agent.reviving) {
-            agent.pendingMsgs.push({ type: 'steer', text: msg.text })
-            if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: true, disposition: 'queued_reviving' })
+          if (agent.approvalGuardBroken) {
+            if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: false, disposition: 'approval_guard_error' })
             break
           }
-          const sid = sessionId
-          // 若 pi 当前未在执行，直接升格为 prompt 避免滞留在 steeringQueue
-          if (!agent.running) {
-            try {
-              pi.prompt(msg.text)
-              if (steerId) broadcastFrame(sid, { type: 'steer_ack', steerId, ok: true, disposition: 'promoted_to_prompt' })
-            } catch (e) {
-              console.warn(`[pi ${sid}] steer→prompt 失败（暂存等自愈）:`, e instanceof Error ? e.message : e)
-              agent.pendingMsgs.push({ type: 'prompt', text: msg.text })
-              if (steerId) broadcastFrame(sid, { type: 'steer_ack', steerId, ok: false, disposition: 'error' })
-            }
+          if (agent.reviving || !agent.ready) {
+            agent.pendingMsgs.push({ type: 'steer', text: msg.text, steerId })
             break
           }
-          agent.unconsumedSteers.push(msg.text)
-          void pi
-            .steerWithAck(msg.text, 10_000)
-            .then((resp) => {
-              const disposition = (resp.data as { disposition?: string } | undefined)?.disposition
-              if (steerId) {
-                broadcastFrame(sid, {
-                  type: 'steer_ack',
-                  steerId,
-                  ok: resp.success === true,
-                  disposition: disposition ?? (resp.success ? 'queued' : 'failed'),
-                })
-              }
-            })
-            .catch((e) => {
-              console.warn(`[pi ${sid}] steer 失败（暂存等自愈）:`, e instanceof Error ? e.message : e)
-              agent.pendingMsgs.push({ type: 'steer', text: msg.text! })
-              if (steerId) broadcastFrame(sid, { type: 'steer_ack', steerId, ok: false, disposition: 'error' })
-            })
+          dispatchLiveSteer(sessionId, agent, msg.text, steerId)
           break
         }
         case 'approval_decision': {
@@ -765,6 +1063,7 @@ wss.on('connection', (ws, req) => {
         }
         case 'abort': {
           agent.unconsumedSteers.length = 0
+          rejectPendingMessages(sessionId, agent, 'aborted')
           agent.translator.markAbortRequested()
           // 立刻解锁所有挂起审批卡，防止 abort 时 tool_call 悬空等待审批超时
           cancelAllPendingApprovals(agent, 'aborted')

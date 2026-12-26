@@ -17,7 +17,7 @@ import {
   type ApprovalUpdateEvent,
 } from '@cassia/shared'
 import { compactHistory } from '../src/compact.js'
-import { JobRegistry, SessionEventQueue } from '../src/control-plane.js'
+import { JobRegistry, SessionAbortTracker, SessionEventQueue } from '../src/control-plane.js'
 import { isApprovalGate, isMemoryFiles, isSteerControlPlane } from '../src/store.js'
 import { PgStore } from '../src/store-pg.js'
 import { SqliteStore } from '../src/store-sqlite.js'
@@ -535,5 +535,199 @@ test('memory seeding, deletion persistence, symlink safety, main hot-reload bloc
   } finally {
     rmSync(dir, { recursive: true, force: true })
     rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('SessionAbortTracker preempts delayed ensureRuntime inside SessionEventQueue so prompt is never sent after abort', async () => {
+  const queue = new SessionEventQueue()
+  const jobs = new JobRegistry()
+  const tracker = new SessionAbortTracker()
+  const timeline: string[] = []
+  const sessionId = 'sess-preempt'
+
+  // 模拟慢启动 ensureRuntime（250ms 才返回）
+  let resolveEnsure!: (v: { prompt: (t: string) => void }) => void
+  const delayedEnsure = new Promise<{ prompt: (t: string) => void }>((r) => (resolveEnsure = r))
+
+  const epochAtSend = tracker.epoch(sessionId)
+  const promptTask = queue.enqueue(sessionId, 'prompt', async () => {
+    if (tracker.isAborted(sessionId, epochAtSend)) return
+    const job = jobs.startJob(sessionId, 'long task', 'u1')
+    const rt = await tracker.race(sessionId, epochAtSend, job.jobId, delayedEnsure)
+    if (rt.aborted || tracker.isAborted(sessionId, epochAtSend, job.jobId)) {
+      timeline.push('prompt-preempted')
+      return
+    }
+    timeline.push('sent')
+    rt.value.prompt('hello')
+  })
+
+  // 20ms 后用户点击停止：先同步抢占，再入 abort 队列
+  await new Promise((r) => setTimeout(r, 20))
+  const tAbort = Date.now()
+  const active = jobs.getActive(sessionId)
+  assert.ok(active?.jobId)
+  tracker.trigger(sessionId, active.jobId)
+  queue.cancelPending(sessionId)
+  const abortTask = queue.enqueue(sessionId, 'abort', async () => {
+    timeline.push('abort')
+    jobs.finishJob(sessionId, 'aborted', '任务已停止')
+  })
+
+  await Promise.all([promptTask, abortTask])
+  const abortElapsed = Date.now() - tAbort
+
+  // 即便随后迟到的 ensureRuntime 终于返回，prompt 也绝不会再被发出
+  resolveEnsure({ prompt: () => timeline.push('sent-late') })
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.ok(abortElapsed < 100, `abort should preempt immediately, took ${abortElapsed}ms`)
+  assert.deepEqual(timeline, ['prompt-preempted', 'abort'])
+  assert.ok(!timeline.includes('sent') && !timeline.includes('sent-late'))
+  assert.equal(jobs.getActive(sessionId), null)
+})
+
+test('non-blocking steer dispatch releases queue before awaiting ACK so abort runs immediately and timeout reports ok=false', async () => {
+  const queue = new SessionEventQueue()
+  const jobs = new JobRegistry()
+  const tracker = new SessionAbortTracker()
+  const sessionId = 'sess-steer-nonblock'
+  const order: string[] = []
+
+  const job = jobs.startJob(sessionId, 'running job', 'u1')
+  const startEpoch = tracker.epoch(sessionId)
+
+  // 1. 模拟 steer 在队列内只做非阻塞派发、队列外等待一个永不回复的 ACK（60ms 超时）
+  const dispatched = await queue.enqueue(sessionId, 'steer', async () => {
+    jobs.markSteerQueued(sessionId)
+    order.push('steer-dispatched')
+    const ackPromise = new Promise<{ ok: boolean } | null>((resolve) => {
+      setTimeout(() => resolve(null), 60)
+    })
+    return { jobId: job.jobId, epoch: startEpoch, ackPromise }
+  })
+
+  // 队列外等待超时（不触发 abort）：必须如实回报 timeout 且扣回 pendingSteers
+  const timeoutOutcome = await Promise.race([
+    dispatched.ackPromise.then((a) => (a ? { ok: a.ok, mode: 'steered' } : { ok: false, mode: 'timeout' })),
+    tracker.waitAbort(sessionId, dispatched.epoch, dispatched.jobId).then(() => ({ ok: false, mode: 'aborted' })),
+  ])
+  assert.deepEqual(timeoutOutcome, { ok: false, mode: 'timeout' })
+  const afterFail = jobs.markSteerFailed(sessionId)
+  assert.equal(afterFail?.pendingSteers, 0)
+  assert.equal(afterFail?.steerCount, 0)
+
+  // 2. 再次派发一个 4s 才超时的 steer，立刻触发 abort：abort 不应被 4s ACK 阻塞
+  const ep2 = tracker.epoch(sessionId)
+  let slowTimer: NodeJS.Timeout | undefined
+  const dispatched2 = await queue.enqueue(sessionId, 'steer', async () => {
+    jobs.markSteerQueued(sessionId)
+    return {
+      jobId: job.jobId,
+      epoch: ep2,
+      ackPromise: new Promise<{ ok: boolean } | null>((resolve) => {
+        slowTimer = setTimeout(() => resolve(null), 4_000)
+        slowTimer.unref()
+      }),
+    }
+  })
+
+  const t0 = Date.now()
+  const waitSteer2 = Promise.race([
+    dispatched2.ackPromise.then((a) => (a ? { ok: a.ok, mode: 'steered' } : { ok: false, mode: 'timeout' })),
+    tracker.waitAbort(sessionId, dispatched2.epoch, dispatched2.jobId).then(() => ({ ok: false, mode: 'aborted' })),
+  ])
+  tracker.trigger(sessionId, job.jobId)
+  await queue.enqueue(sessionId, 'abort', async () => {
+    order.push('abort-ran')
+    jobs.finishJob(sessionId, 'aborted')
+  })
+  const steer2Res = await waitSteer2
+  if (slowTimer) clearTimeout(slowTimer)
+  const elapsed = Date.now() - t0
+
+  assert.ok(elapsed < 150, `abort must not wait for 4s steer ACK, took ${elapsed}ms`)
+  assert.deepEqual(steer2Res, { ok: false, mode: 'aborted' })
+  assert.deepEqual(order, ['steer-dispatched', 'abort-ran'])
+})
+
+test('memory-context extension handles A->B hot reload on same main session and prunes stale delta messages', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-s3-mem-ext-'))
+  const origCwd = process.cwd()
+  const prevEnv = {
+    CASSIA_MEMORY_FILES: process.env.CASSIA_MEMORY_FILES,
+    CASSIA_SESSION_KIND: process.env.CASSIA_SESSION_KIND,
+    CASSIA_SHARED_SANDBOX: process.env.CASSIA_SHARED_SANDBOX,
+  }
+  try {
+    writeFileSync(join(dir, MEMORY_SEED_MARKER), 'seeded\n')
+    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: ALPHA-111\n')
+    process.chdir(dir)
+    process.env.CASSIA_MEMORY_FILES = '1'
+    process.env.CASSIA_SESSION_KIND = 'main'
+    process.env.CASSIA_SHARED_SANDBOX = '1'
+
+    const handlers = new Map<string, (ev: unknown) => unknown>()
+    const fakePi = {
+      on(name: string, fn: (ev: unknown) => unknown) {
+        handlers.set(name, fn)
+      },
+    }
+    const mod = await import(`../../agent-runtime/pi-extension/memory-context.ts?t=${Date.now()}`)
+    mod.default(fakePi)
+
+    const onBeforeStart = handlers.get('before_agent_start')
+    const onContext = handlers.get('context')
+    assert.ok(onBeforeStart && onContext)
+
+    const basePrompt = buildSystemPrompt({ sharedSandbox: true, sessionKind: 'main', cwd: dir })
+    // Turn 1: A already matches startup prompt → no delta message needed
+    const r1 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 1' }) as
+      | { systemPrompt?: string; message?: { customType: string; content: string; display: boolean } }
+      | undefined
+    assert.equal(r1, undefined)
+
+    // Switch A -> B on disk without restarting pi
+    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: BETA-222\n')
+    const r2 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 2' }) as {
+      systemPrompt?: string
+      message?: { customType: string; content: string; display: boolean }
+    }
+    assert.ok(r2?.systemPrompt?.includes('BETA-222'))
+    assert.ok(!r2?.systemPrompt?.includes('ALPHA-111'))
+    assert.equal(r2?.message?.customType, 'cassia-memory-update')
+    assert.equal(r2?.message?.display, false)
+    assert.ok(r2?.message?.content.includes('BETA-222'))
+    assert.ok(!r2?.message?.content.includes('ALPHA-111'))
+
+    // Switch B -> C and verify context hook prunes stale B delta message, keeping only C
+    writeFileSync(join(dir, 'USER.md'), '# User\n- Preferred name: GAMMA-333\n')
+    const r3 = onBeforeStart({ systemPrompt: basePrompt, prompt: 'hi 3' }) as {
+      systemPrompt?: string
+      message?: { customType: string; content: string; display: boolean }
+    }
+    assert.ok(r3?.systemPrompt?.includes('GAMMA-333'))
+    assert.ok(!r3?.systemPrompt?.includes('BETA-222'))
+
+    const ctxResult = onContext({
+      messages: [
+        { role: 'user', content: 'turn 2' },
+        { role: 'custom', customType: 'cassia-memory-update', content: r2.message!.content, display: false },
+        { role: 'assistant', content: 'hi BETA-222' },
+        { role: 'user', content: 'turn 3' },
+        { role: 'custom', customType: 'cassia-memory-update', content: r3.message!.content, display: false },
+      ],
+    }) as { messages: Array<{ role: string; customType?: string; content: string }> }
+    const deltas = ctxResult.messages.filter((m) => m.role === 'custom' && m.customType === 'cassia-memory-update')
+    assert.equal(deltas.length, 1)
+    assert.ok(deltas[0].content.includes('GAMMA-333'))
+    assert.ok(!deltas[0].content.includes('BETA-222'))
+  } finally {
+    process.chdir(origCwd)
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(dir, { recursive: true, force: true })
   }
 })

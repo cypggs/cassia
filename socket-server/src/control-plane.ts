@@ -94,6 +94,18 @@ export class JobRegistry {
     return snapshotOf(j)
   }
 
+  markSteerFailed(sessionId: string): JobSnapshot | null {
+    const j = this.active.get(sessionId)
+    if (!j) return null
+    if (j.pendingSteers > 0) j.pendingSteers--
+    if (j.status === 'steering' && j.pendingSteers === 0) {
+      j.status = 'running'
+      j.phase = j.currentTool ? `执行中：${j.currentTool}` : '继续执行'
+    }
+    j.updatedAt = Date.now()
+    return snapshotOf(j)
+  }
+
   markAwaitingApproval(sessionId: string, approvalId: string, title: string): JobSnapshot | null {
     const j = this.active.get(sessionId)
     if (!j) return null
@@ -280,13 +292,7 @@ export class SessionEventQueue {
 
       // abort 到来时，立刻清理尚未执行的低优先级 prompt/steer（保留 approval_decision 以便审计落库）
       if (kind === 'abort') {
-        for (let i = list.length - 1; i >= 0; i--) {
-          const item = list[i]
-          if (item.kind === 'prompt' || item.kind === 'steer') {
-            list.splice(i, 1)
-            item.resolve(undefined)
-          }
-        }
+        this.cancelPending(sessionId)
       }
 
       const entry: QueueEntry = {
@@ -312,6 +318,22 @@ export class SessionEventQueue {
         void this.drain(sessionId)
       }
     })
+  }
+
+  /** 同步清除队列中尚未开始的 prompt/steer，可由 abort 在入队前立即抢占调用 */
+  cancelPending(sessionId: string): number {
+    const list = this.queues.get(sessionId)
+    if (!list) return 0
+    let removed = 0
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i]
+      if (item.kind === 'prompt' || item.kind === 'steer') {
+        list.splice(i, 1)
+        item.resolve(undefined)
+        removed++
+      }
+    }
+    return removed
   }
 
   pendingCount(sessionId: string): number {
@@ -349,3 +371,134 @@ export class SessionEventQueue {
 }
 
 export type { JobInterruptPoint, JobStatus }
+
+/**
+ * 同步抢占式取消跟踪器：
+ *   - `trigger(sessionId, jobId)` 在 abort 进入串行队列**之前**立刻递增会话 epoch、
+ *     记录 abortedJobIds 并唤醒所有等待者（包括正在 await ensureRuntime / waitAndSend / steerAck 的协程）；
+ *   - 保证准备阶段点击停止必然抢占 prompt 发送（顺序恒为 abort 先于任何发送，绝不先发后停）。
+ */
+export class SessionAbortTracker {
+  private epochs = new Map<string, number>()
+  private abortedJobs = new Set<string>()
+  private waiters = new Map<string, Set<() => void>>()
+
+  epoch(sessionId: string): number {
+    return this.epochs.get(sessionId) ?? 0
+  }
+
+  trigger(sessionId: string, jobId?: string): number {
+    const next = (this.epochs.get(sessionId) ?? 0) + 1
+    this.epochs.set(sessionId, next)
+    if (jobId) {
+      this.abortedJobs.add(jobId)
+      if (this.abortedJobs.size > 500) {
+        const first = this.abortedJobs.values().next().value
+        if (first) this.abortedJobs.delete(first)
+      }
+    }
+    const set = this.waiters.get(sessionId)
+    if (set) {
+      this.waiters.delete(sessionId)
+      for (const fn of set) fn()
+    }
+    return next
+  }
+
+  isAborted(sessionId: string, sinceEpoch: number, jobId?: string): boolean {
+    if ((this.epochs.get(sessionId) ?? 0) !== sinceEpoch) return true
+    if (jobId && this.abortedJobs.has(jobId)) return true
+    return false
+  }
+
+  clearJob(jobId?: string): void {
+    if (jobId) this.abortedJobs.delete(jobId)
+  }
+
+  waitAbort(sessionId: string, sinceEpoch: number, jobId?: string, timeoutMs?: number): Promise<boolean> {
+    if (this.isAborted(sessionId, sinceEpoch, jobId)) return Promise.resolve(true)
+    return new Promise<boolean>((resolve) => {
+      let timer: NodeJS.Timeout | undefined
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        this.waiters.get(sessionId)?.delete(onAbort)
+      }
+      const onAbort = () => {
+        cleanup()
+        resolve(true)
+      }
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          cleanup()
+          resolve(false)
+        }, timeoutMs)
+        timer.unref()
+      }
+      let set = this.waiters.get(sessionId)
+      if (!set) {
+        set = new Set()
+        this.waiters.set(sessionId, set)
+      }
+      set.add(onAbort)
+    })
+  }
+
+  async race<T>(
+    sessionId: string,
+    sinceEpoch: number,
+    jobId: string | undefined,
+    task: Promise<T>,
+  ): Promise<{ aborted: true } | { aborted: false; value: T }> {
+    // 防止被抢占后原 task 延迟 reject 触发 unhandledRejection
+    task.catch(() => {})
+    if (this.isAborted(sessionId, sinceEpoch, jobId)) {
+      return { aborted: true }
+    }
+    let settled = false
+    return new Promise<{ aborted: true } | { aborted: false; value: T }>((resolve, reject) => {
+      const cleanup = () => {
+        this.waiters.get(sessionId)?.delete(onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ aborted: true })
+      }
+      let set = this.waiters.get(sessionId)
+      if (!set) {
+        set = new Set()
+        this.waiters.set(sessionId, set)
+      }
+      set.add(onAbort)
+
+      task.then(
+        (value) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (this.isAborted(sessionId, sinceEpoch, jobId)) {
+            resolve({ aborted: true })
+          } else {
+            resolve({ aborted: false, value })
+          }
+        },
+        (err) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (this.isAborted(sessionId, sinceEpoch, jobId)) {
+            resolve({ aborted: true })
+          } else {
+            reject(err)
+          }
+        },
+      )
+    })
+  }
+
+  deleteSession(sessionId: string): void {
+    this.trigger(sessionId)
+    this.epochs.delete(sessionId)
+  }
+}

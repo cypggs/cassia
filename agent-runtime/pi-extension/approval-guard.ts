@@ -41,6 +41,16 @@ export default function (pi: ExtensionAPI): void {
   let dangerousCount = 0
   const approvedCalls = new Map<string, { approvalId: string; specHash: string }>()
 
+  pi.on('session_start', (_event, ctx) => {
+    ctx.ui?.notify?.(
+      JSON.stringify({
+        __cassiaApproval: 'ready',
+        timeoutMs: TIMEOUT_MS,
+      }),
+      'info',
+    )
+  })
+
   pi.on('before_agent_start', () => {
     deniedCount = 0
     dangerousCount = 0

@@ -28,6 +28,7 @@ import {
 const ENABLED = process.env.CASSIA_MEMORY_FILES !== '0'
 const SESSION_KIND = process.env.CASSIA_SESSION_KIND ?? ''
 const SHARED_SANDBOX = process.env.CASSIA_SHARED_SANDBOX === '1'
+const MEMORY_UPDATE_CUSTOM_TYPE = 'cassia-memory-update'
 
 function seedIfNeeded(cwd: string): void {
   if (!SHARED_SANDBOX || !cwd) return
@@ -84,6 +85,13 @@ function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
   return `${MEMORY_MARKER_START}\n${heading}\n\n${sections.join('\n\n')}\n${MEMORY_MARKER_END}`
 }
 
+function extractBlock(systemPrompt: string): string {
+  const s = systemPrompt.indexOf(MEMORY_MARKER_START)
+  const e = systemPrompt.indexOf(MEMORY_MARKER_END)
+  if (s === -1 || e === -1 || e < s) return ''
+  return systemPrompt.slice(s, e + MEMORY_MARKER_END.length)
+}
+
 function replaceBlock(systemPrompt: string, nextBlock: string): string {
   const s = systemPrompt.indexOf(MEMORY_MARKER_START)
   const e = systemPrompt.indexOf(MEMORY_MARKER_END)
@@ -97,9 +105,27 @@ function replaceBlock(systemPrompt: string, nextBlock: string): string {
   return base ? `${base}\n\n${nextBlock}` : nextBlock
 }
 
+function buildMemoryDeltaNotice(block: string): string {
+  if (!block.trim()) {
+    return (
+      '[系统同步：共享 home 记忆/人格文件已清空]\n' +
+      '磁盘上的 SOUL.md / USER.md / MEMORY.md 当前为空或已删除。' +
+      '从本轮起请不再沿用历史对话中来自旧记忆文件的称呼或偏好设定。'
+    )
+  }
+  return (
+    '[系统同步：共享 home 记忆/人格文件已更新]\n' +
+    '用户刚刚修改了磁盘上的记忆/人格文件。从本轮起必须严格以以下最新权威内容为准；' +
+    '若与历史对话中出现过的旧称呼、旧偏好或旧记忆冲突，一律使用当前最新版本，切勿沿用旧值。\n\n' +
+    block
+  )
+}
+
 export default function (pi: ExtensionAPI): void {
   if (!ENABLED) return
   if (SESSION_KIND !== 'main' && SESSION_KIND !== 'side') return
+
+  let lastInjectedBlock: string | null = null
 
   pi.on('before_agent_start', (event) => {
     const cwd = process.cwd()
@@ -108,6 +134,22 @@ export default function (pi: ExtensionAPI): void {
     if (SESSION_KIND === 'main') {
       const block = readMemoryBlock(cwd, 'main')
       const updated = replaceBlock(event.systemPrompt, block)
+      if (lastInjectedBlock === null) {
+        lastInjectedBlock = extractBlock(event.systemPrompt)
+      }
+      const changed = block !== lastInjectedBlock
+      lastInjectedBlock = block
+
+      if (changed) {
+        return {
+          ...(updated !== event.systemPrompt ? { systemPrompt: updated } : {}),
+          message: {
+            customType: MEMORY_UPDATE_CUSTOM_TYPE,
+            content: buildMemoryDeltaNotice(block),
+            display: false,
+          },
+        }
+      }
       if (updated !== event.systemPrompt) return { systemPrompt: updated }
       return
     }
@@ -118,6 +160,39 @@ export default function (pi: ExtensionAPI): void {
       ? readMemoryBlock(cwd, 'side_ondemand')
       : ''
     const updated = replaceBlock(event.systemPrompt, block)
+    const changed = !!block && block !== lastInjectedBlock
+    if (block) lastInjectedBlock = block
+
+    if (changed) {
+      return {
+        ...(updated !== event.systemPrompt ? { systemPrompt: updated } : {}),
+        message: {
+          customType: MEMORY_UPDATE_CUSTOM_TYPE,
+          content: buildMemoryDeltaNotice(block),
+          display: false,
+        },
+      }
+    }
     if (updated !== event.systemPrompt) return { systemPrompt: updated }
+  })
+
+  // 裁剪旧的记忆热更新通知：同一会话多次更新 A→B 时，仅保留最新一条，避免旧值残留在上下文中干扰模型
+  pi.on('context', (event) => {
+    let lastUpdateIdx = -1
+    let updateCount = 0
+    for (let i = 0; i < event.messages.length; i++) {
+      const m = event.messages[i] as { role?: string; customType?: string }
+      if (m.role === 'custom' && m.customType === MEMORY_UPDATE_CUSTOM_TYPE) {
+        lastUpdateIdx = i
+        updateCount++
+      }
+    }
+    if (updateCount <= 1) return
+    return {
+      messages: event.messages.filter((m, idx) => {
+        const msg = m as { role?: string; customType?: string }
+        return !(msg.role === 'custom' && msg.customType === MEMORY_UPDATE_CUSTOM_TYPE && idx !== lastUpdateIdx)
+      }),
+    }
   })
 }

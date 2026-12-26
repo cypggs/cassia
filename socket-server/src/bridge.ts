@@ -65,6 +65,13 @@ export interface BridgeSteerAck {
   disposition?: string
 }
 
+export interface BridgeAttachReady {
+  ok: boolean
+  restarted: boolean
+  configKey?: string
+  error?: string
+}
+
 export class RuntimeBridge extends EventEmitter {
   private ws?: WebSocket
   private closed = false
@@ -73,6 +80,7 @@ export class RuntimeBridge extends EventEmitter {
   private heartbeat?: NodeJS.Timeout
   /** 发出 ping 后在等 pong —— 下个心跳周期还没等到就是半开僵尸连接 */
   private waitingPong = false
+  private attachReadyState: BridgeAttachReady | null = null
 
   constructor(
     private url: string,
@@ -90,6 +98,7 @@ export class RuntimeBridge extends EventEmitter {
     ws.on('open', () => {
       this.retry = 0
       this.waitingPong = false
+      this.attachReadyState = null
       ws.send(JSON.stringify({
         type: 'attach',
         sessionId: this.sessionId,
@@ -127,6 +136,9 @@ export class RuntimeBridge extends EventEmitter {
         ok?: boolean
         disposition?: string
         file?: MemoryFileName
+        restarted?: boolean
+        configKey?: string
+        error?: string
       }
       try {
         msg = JSON.parse(raw.toString())
@@ -166,6 +178,15 @@ export class RuntimeBridge extends EventEmitter {
         } satisfies BridgeSteerAck)
       } else if (msg.type === 'memory_file_changed' && msg.file) {
         this.emit('memory_file_changed', msg.file)
+      } else if (msg.type === 'attach_ready') {
+        const info: BridgeAttachReady = {
+          ok: msg.ok === true,
+          restarted: msg.restarted === true,
+          configKey: msg.configKey,
+          error: msg.error,
+        }
+        this.attachReadyState = info
+        this.emit('attach_ready', info)
       }
     })
     ws.on('pong', () => {
@@ -175,6 +196,7 @@ export class RuntimeBridge extends EventEmitter {
     ws.on('error', (e) => this.emit('warn', e.message))
     ws.on('close', () => {
       this.stopHeartbeat()
+      this.attachReadyState = null
       if (this.closed) return
       if (++this.retry > MAX_RETRY) {
         this.emit('unreachable')
@@ -246,6 +268,10 @@ export class RuntimeBridge extends EventEmitter {
 
   consoleClose(): boolean {
     return this.send({ type: 'console_close' })
+  }
+
+  getAttachReady(): BridgeAttachReady | null {
+    return this.attachReadyState
   }
 
   /** 共享沙箱模式下删单个会话：通知 runtime 仅终止本会话的 pi 与 PTY，不杀共享沙箱 */
