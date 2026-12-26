@@ -161,12 +161,29 @@ export function replaceMemoryBlock(systemPrompt: string, nextBlock: string): str
   return base ? `${base}\n\n${nextBlock}` : nextBlock
 }
 
+export const SPACES_PROMPT = `
+你拥有「Spaces（交互空间）」能力（工具：space_create / space_update / space_save_result / space_get / space_list）：
+- 当用户希望你做一个看板、额度表、待办工具、对比器或可交互小应用时，调用 \`space_create\` 生成自包含 HTML（内联 CSS/JS，禁止引用外部 CDN）和初始 JSON \`data\`；
+- 空间运行在严格沙箱化 iframe 内，通过内置 \`window.cassiaSpace\` SDK 与平台通信：\`getData()\`、\`getRuns()\`、\`submit(action, payload, prompt)\`、\`saveData(patch)\`、\`onUpdate(fn)\`；
+- 当收到空间派发的动作任务（含 \`spaceId\` 与 \`runId\`）时，执行任务后务必调用 \`space_save_result\` 将更新后的结构化结果写回该空间，用户打开的页面会自动实时刷新；
+- 安全红线：严禁在空间 HTML 或数据中写入任何 API Key、Token、密码或敏感环境变量。
+`.trim()
+
+export const SCHEDULER_PROMPT = `
+你拥有「定时任务与条件型 Hook」能力（工具：schedule_create / schedule_list / schedule_update / schedule_delete）：
+- 定时任务（\`kind="cron"\`）：按 5 段 cron 或 \`every Nm\`/\`every Nh\` 定期唤醒你在共享沙箱中执行并把结果汇报回主聊天（main）；
+- 条件型 Hook（\`kind="hook"\`）：提供轻量只读 \`checkScript\` 在共享沙箱轮询，输出指纹无变化时不唤醒模型（零 token），仅变化时才唤醒你；
+- 主动汇报前系统会执行「今昔对比」检查：若你核实后发现问题已消失或无需打扰用户，请在回复最开头输出 \`[NO_REPORT]\` 加简短原因，系统将静默取消汇报。
+`.trim()
+
 export interface BuildSystemPromptOptions {
   sharedSandbox?: boolean
   sessionKind?: SessionKind
   cwd?: string
   hasDisplay?: boolean
   memoryFilesEnabled?: boolean
+  spacesEnabled?: boolean
+  schedulerEnabled?: boolean
 }
 
 export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
@@ -181,6 +198,8 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   } else if (opts.sessionKind === 'side') {
     parts.push(SIDE_SESSION_PROMPT)
   }
+  if (opts.spacesEnabled !== false) parts.push(SPACES_PROMPT)
+  if (opts.schedulerEnabled !== false) parts.push(SCHEDULER_PROMPT)
   if (opts.hasDisplay) parts.push(BROWSER_PROMPT)
   return parts.join('\n\n')
 }

@@ -84,6 +84,24 @@ function briefOf(piTool: string, args: Record<string, unknown>): { action: strin
       return { action: '搜索', param: String(args.query ?? '') }
     case 'web_fetch':
       return { action: '访问网页', param: String(args.url ?? '') }
+    case 'space_create':
+      return { action: '创建空间', param: String(args.title ?? '') }
+    case 'space_update':
+      return { action: '更新空间', param: String(args.title ?? args.spaceId ?? '') }
+    case 'space_save_result':
+      return { action: '写回空间结果', param: String(args.summary ?? args.spaceId ?? '') }
+    case 'space_get':
+      return { action: '读取空间', param: String(args.spaceId ?? '') }
+    case 'space_list':
+      return { action: '列出空间' }
+    case 'schedule_create':
+      return { action: '创建定时任务', param: String(args.title ?? args.scheduleExpr ?? '') }
+    case 'schedule_update':
+      return { action: '更新定时任务', param: String(args.taskId ?? '') }
+    case 'schedule_delete':
+      return { action: '删除定时任务', param: String(args.taskId ?? '') }
+    case 'schedule_list':
+      return { action: '列出定时任务' }
     default:
       return { action: piTool }
   }

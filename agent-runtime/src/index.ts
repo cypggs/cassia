@@ -56,6 +56,8 @@ const TOOLS_ADJUST = (process.env.PI_TOOLS_ADJUST ?? '').split(',').map((s) => s
 
 const APPROVAL_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/approval-guard.ts', import.meta.url))
 const MEMORY_CONTEXT_EXTENSION = fileURLToPath(new URL('../pi-extension/memory-context.ts', import.meta.url))
+const SPACE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/space-tools.ts', import.meta.url))
+const SCHEDULE_TOOLS_EXTENSION = fileURLToPath(new URL('../pi-extension/schedule-tools.ts', import.meta.url))
 const SHELL_EXTENSION = fileURLToPath(new URL('../pi-extension/persistent-shell.ts', import.meta.url))
 const PLAN_EXTENSION = fileURLToPath(new URL('../pi-extension/plan.ts', import.meta.url))
 const FILE_GUARD_EXTENSION = fileURLToPath(new URL('../pi-extension/file-guard.ts', import.meta.url))
@@ -68,6 +70,12 @@ interface PendingApprovalEntry {
   rpcReqId: string
   toolCallId: string
   specHash: string
+}
+
+interface PendingToolRpcEntry {
+  callId: string
+  rpcReqId: string
+  tool: string
 }
 
 interface Agent {
@@ -102,6 +110,8 @@ interface Agent {
   activeFileTools: Map<string, { kind: 'read' | 'write'; path: string }>
   /** 等待审批决议的挂起 tool_call（approvalId -> RPC request 信息，单次消费） */
   pendingApprovals: Map<string, PendingApprovalEntry>
+  /** 等待控制面返回的 Stage 4 工具 RPC（callId -> pi extension_ui_request id） */
+  pendingToolRpcs: Map<string, PendingToolRpcEntry>
   /** pi 当前是否处于运行中（agent_start → agent_settled），用于消除 steer 边界竞态 */
   running: boolean
   /** 若 steer 在本轮即将结束的毫秒级窗口到达并滞留在 pi 队列，settled 后自动升格为新 prompt */
@@ -122,6 +132,9 @@ interface AttachOpts {
   memoryFiles?: boolean
   steerControlPlane?: boolean
   approvalTimeoutMs?: number
+  /** Stage 4 feature flags */
+  spacesEnabled?: boolean
+  schedulerEnabled?: boolean
 }
 
 const agents = new Map<string, Agent>()
@@ -205,6 +218,8 @@ function runtimeConfigKey(opts: AttachOpts): string {
   return JSON.stringify({
     approvalGate: opts.approvalGate !== false,
     memoryFiles: opts.memoryFiles !== false,
+    spacesEnabled: opts.spacesEnabled !== false,
+    schedulerEnabled: opts.schedulerEnabled !== false,
     approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
     sharedSandbox: !!opts.sharedSandbox,
     sessionKind: opts.sessionKind ?? '',
@@ -241,6 +256,7 @@ function getAgent(sessionId: string, opts?: AttachOpts): Agent {
     reviveLog: [],
     activeFileTools: new Map(),
     pendingApprovals: new Map(),
+    pendingToolRpcs: new Map(),
     running: false,
     unconsumedSteers: [],
   }
@@ -468,6 +484,7 @@ async function reconfigureAgent(sessionId: string, agent: Agent, nextOpts: Attac
 
   const sessionFile = latestSessionFile(agent.cwd, agent.sessionDir)
   cancelAllPendingApprovals(agent, 'aborted')
+  cancelAllPendingToolRpcs(agent, 'reconfiguring')
   agent.running = false
   agent.unconsumedSteers.length = 0
 
@@ -502,6 +519,17 @@ function cancelAllPendingApprovals(agent: Agent, reason: string): void {
   agent.pendingApprovals.clear()
 }
 
+function cancelAllPendingToolRpcs(agent: Agent, reason: string): void {
+  for (const [, entry] of agent.pendingToolRpcs) {
+    try {
+      agent.pi.sendExtensionUiResponse(entry.rpcReqId, {
+        value: JSON.stringify({ ok: false, error: reason }),
+      })
+    } catch { /* pi 已退出 */ }
+  }
+  agent.pendingToolRpcs.clear()
+}
+
 function closeSessionResources(sessionId: string): void {
   const c = consoles.get(sessionId)
   consoles.delete(sessionId)
@@ -513,6 +541,7 @@ function closeSessionResources(sessionId: string): void {
   if (!agent) return
   agent.disposed = true
   cancelAllPendingApprovals(agent, 'aborted')
+  cancelAllPendingToolRpcs(agent, 'session_closed')
   agents.delete(sessionId)
   agent.pi.stop()
   console.log(`[session] closed ${sessionId} (remaining=${agents.size})`)
@@ -527,6 +556,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
 
   const memoryEnabled = agent.opts.memoryFiles !== false
   const approvalEnabled = agent.opts.approvalGate !== false
+  const spacesEnabled = agent.opts.spacesEnabled !== false
+  const schedulerEnabled = agent.opts.schedulerEnabled !== false
   agent.approvalGuardReady = false
   agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
@@ -547,6 +578,12 @@ function spawnPi(sessionId: string, agent: Agent): void {
     extensions.push(MEMORY_CONTEXT_EXTENSION)
   }
   extensions.push(...BASE_EXTENSIONS)
+  if (spacesEnabled && existsSync(SPACE_TOOLS_EXTENSION)) {
+    extensions.push(SPACE_TOOLS_EXTENSION)
+  }
+  if (schedulerEnabled && existsSync(SCHEDULE_TOOLS_EXTENSION)) {
+    extensions.push(SCHEDULE_TOOLS_EXTENSION)
+  }
   if (agent.opts.sharedSandbox && existsSync(FILE_GUARD_EXTENSION)) {
     extensions.push(FILE_GUARD_EXTENSION)
   }
@@ -558,6 +595,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
     CASSIA_SESSION_ID: sessionId,
     CASSIA_APPROVAL_GATE: approvalEnabled ? '1' : '0',
     CASSIA_MEMORY_FILES: memoryEnabled ? '1' : '0',
+    CASSIA_SPACES: spacesEnabled ? '1' : '0',
+    CASSIA_SCHEDULER: schedulerEnabled ? '1' : '0',
     CASSIA_APPROVAL_TIMEOUT_MS: String(agent.opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS),
     ...(agent.opts.sharedSandbox ? { CASSIA_SHARED_SANDBOX: '1' } : {}),
     ...(agent.opts.sessionKind ? { CASSIA_SESSION_KIND: agent.opts.sessionKind } : {}),
@@ -574,6 +613,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
       cwd: agent.cwd,
       hasDisplay: !!process.env.DISPLAY,
       memoryFilesEnabled: memoryEnabled,
+      spacesEnabled,
+      schedulerEnabled,
     }),
     env: childEnv,
     extensions,
@@ -645,6 +686,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
     agent.ready = false
     agent.activeFileTools.clear()
     agent.pendingApprovals.clear()
+    agent.pendingToolRpcs.clear()
     fileGuard.onSessionClose(sessionId)
     if (agent.disposed || agent.reviving) return
     void reviveAgent(sessionId, `进程退出 code=${code}`)
@@ -683,6 +725,30 @@ function handleExtensionUiRequest(sessionId: string, agent: Agent, ev: PiEvent):
       toolCallId: payload.toolCallId,
       spec: payload.spec,
       timeoutMs: payload.timeoutMs ?? agent.opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
+    })
+    return
+  }
+
+  // 1.5 Stage 4 控制面工具 RPC（Spaces / Schedules）：安全走现有 WS 往返控制面
+  if (method === 'input' && ev.title === '__cassia_tool_rpc__' && rpcReqId) {
+    let payload: { tool?: string; args?: Record<string, unknown> }
+    try {
+      payload = JSON.parse(String(ev.placeholder ?? '{}'))
+    } catch {
+      agent.pi.sendExtensionUiResponse(rpcReqId, { value: JSON.stringify({ ok: false, error: 'bad_rpc_payload' }) })
+      return
+    }
+    if (!payload.tool) {
+      agent.pi.sendExtensionUiResponse(rpcReqId, { value: JSON.stringify({ ok: false, error: 'missing_tool' }) })
+      return
+    }
+    const callId = nid()
+    agent.pendingToolRpcs.set(callId, { callId, rpcReqId, tool: payload.tool })
+    broadcastFrame(sessionId, {
+      type: 'tool_rpc_request',
+      callId,
+      tool: payload.tool,
+      args: payload.args && typeof payload.args === 'object' ? payload.args : {},
     })
     return
   }
@@ -799,6 +865,7 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
   const sessionFile = latestSessionFile(agent.cwd, agent.sessionDir)
 
   cancelAllPendingApprovals(agent, 'aborted')
+  cancelAllPendingToolRpcs(agent, 'reviving')
   agent.pi.stop()
   await new Promise((r) => setTimeout(r, 6_000))
   if (agent.disposed || agents.get(sessionId) !== agent || agent.reconfigGen !== gen) return
@@ -944,10 +1011,14 @@ wss.on('connection', (ws, req) => {
       memoryFiles?: boolean
       steerControlPlane?: boolean
       approvalTimeoutMs?: number
+      spacesEnabled?: boolean
+      schedulerEnabled?: boolean
       approvalId?: string
       decision?: 'approve' | 'deny'
       specHash?: string
       reason?: string
+      callId?: string
+      result?: unknown
       data?: string
       cols?: number
       rows?: number
@@ -982,11 +1053,13 @@ wss.on('connection', (ws, req) => {
             memoryFiles: msg.memoryFiles,
             steerControlPlane: msg.steerControlPlane,
             approvalTimeoutMs: msg.approvalTimeoutMs,
+            spacesEnabled: msg.spacesEnabled,
+            schedulerEnabled: msg.schedulerEnabled,
           },
           ws,
         )
         console.log(
-          `[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'} approval=${msg.approvalGate !== false ? 'on' : 'off'} memory=${msg.memoryFiles !== false ? 'on' : 'off'})`,
+          `[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'} approval=${msg.approvalGate !== false ? 'on' : 'off'} memory=${msg.memoryFiles !== false ? 'on' : 'off'} spaces=${msg.spacesEnabled !== false ? 'on' : 'off'} scheduler=${msg.schedulerEnabled !== false ? 'on' : 'off'})`,
         )
         return
       }
@@ -1062,12 +1135,23 @@ wss.on('connection', (ws, req) => {
           })
           break
         }
+        case 'tool_rpc_response': {
+          if (!msg.callId) break
+          const pending = agent.pendingToolRpcs.get(msg.callId)
+          if (!pending) break
+          agent.pendingToolRpcs.delete(msg.callId)
+          pi.sendExtensionUiResponse(pending.rpcReqId, {
+            value: JSON.stringify(msg.result ?? { ok: false, error: 'empty_result' }),
+          })
+          break
+        }
         case 'abort': {
           agent.unconsumedSteers.length = 0
           rejectPendingMessages(sessionId, agent, 'aborted')
           agent.translator.markAbortRequested()
-          // 立刻解锁所有挂起审批卡，防止 abort 时 tool_call 悬空等待审批超时
+          // 立刻解锁所有挂起审批卡与控制面 RPC，防止 abort 时 tool_call 悬空等待超时
           cancelAllPendingApprovals(agent, 'aborted')
+          cancelAllPendingToolRpcs(agent, 'aborted')
           void pi.clearQueue().catch(() => {})
           pi.abort()
           break
@@ -1123,6 +1207,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     for (const a of agents.values()) {
       a.disposed = true
       cancelAllPendingApprovals(a, 'aborted')
+      cancelAllPendingToolRpcs(a, 'shutdown')
       a.pi.stop()
     }
     for (const c of consoles.values()) c.kill()
