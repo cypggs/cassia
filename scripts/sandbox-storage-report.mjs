@@ -29,8 +29,8 @@ const KILL = process.argv.includes('--kill')
 const MAX_AGE_DAYS = Number(process.env.SANDBOX_MAX_AGE_DAYS ?? 30)
 const MAX_AGE_MS = MAX_AGE_DAYS * 86_400_000
 
-/** DB 里所有会话 id 和它们记住的 sandboxId */
-async function loadDbSessions() {
+/** DB 里所有会话 id、用户沙箱 id 和它们记住的 sandboxId */
+async function loadDbRefs() {
   if (process.env.DATABASE_URL) {
     const pg = require('pg')
     const pool = new pg.Pool({
@@ -38,8 +38,14 @@ async function loadDbSessions() {
       ssl: { rejectUnauthorized: false },
     })
     try {
-      const { rows } = await pool.query('SELECT id, sandbox_id FROM sessions')
-      return rows.map((r) => ({ id: r.id, sandboxId: r.sandbox_id }))
+      const { rows: sRows } = await pool.query('SELECT id, sandbox_id FROM sessions')
+      const { rows: uRows } = await pool
+        .query('SELECT id, sandbox_id FROM user_sandboxes')
+        .catch(() => ({ rows: [] }))
+      return {
+        sessions: sRows.map((r) => ({ id: r.id, sandboxId: r.sandbox_id })),
+        userSandboxes: uRows.map((r) => ({ id: r.id, sandboxId: r.sandbox_id })),
+      }
     } finally {
       await pool.end()
     }
@@ -47,18 +53,32 @@ async function loadDbSessions() {
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(process.env.DB_PATH ?? '.workspace/cassia.db')
   try {
-    return db
+    const sessions = db
       .prepare('SELECT id, sandbox_id AS sandboxId FROM sessions')
       .all()
       .map((r) => ({ id: r.id, sandboxId: r.sandboxId }))
+    const hasUs = !!db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_sandboxes'")
+      .get()
+    const userSandboxes = hasUs
+      ? db
+          .prepare('SELECT id, sandbox_id AS sandboxId FROM user_sandboxes')
+          .all()
+          .map((r) => ({ id: r.id, sandboxId: r.sandboxId }))
+      : []
+    return { sessions, userSandboxes }
   } finally {
     db.close()
   }
 }
 
-const sessions = await loadDbSessions()
+const { sessions, userSandboxes } = await loadDbRefs()
 const sessionIds = new Set(sessions.map((s) => s.id))
-const knownSandboxIds = new Set(sessions.map((s) => s.sandboxId).filter(Boolean))
+const userIds = new Set(userSandboxes.map((u) => u.id))
+const knownSandboxIds = new Set([
+  ...sessions.map((s) => s.sandboxId),
+  ...userSandboxes.map((u) => u.sandboxId),
+].filter(Boolean))
 
 // 全量分页（running + paused 都要 —— paused 才是存储账单的被告）
 const paginator = Sandbox.list()
@@ -74,8 +94,12 @@ const healthy = []
 
 for (const sb of sandboxes) {
   const metaSession = sb.metadata?.sessionId
-  // 归属判定：metadata 指着的会话还在，或 DB 有会话记得这个 sandboxId
-  const claimed = (metaSession && sessionIds.has(metaSession)) || knownSandboxIds.has(sb.sandboxId) ||
+  const metaUser = sb.metadata?.userId
+  // 归属判定：user_sandboxes 或 sessions 仍认领该沙箱即有效（支持共享与旧模式共存）
+  const claimed =
+    (metaUser && userIds.has(metaUser)) ||
+    (metaSession && sessionIds.has(metaSession)) ||
+    knownSandboxIds.has(sb.sandboxId) ||
     knownSandboxIds.has(`${process.env.E2B_DOMAIN}:${sb.sandboxId}`)
   const ageDays = (now - new Date(sb.startedAt).getTime()) / 86_400_000
   if (!claimed) orphans.push({ sb, ageDays })

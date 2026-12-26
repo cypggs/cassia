@@ -52,10 +52,10 @@ export class AgsScreen {
   }
 }
 
-export function serveAgsScreens(http: Server, lookup: (sessionId: string) => AgsScreen | undefined) {
+export function serveAgsScreens(http: Server, lookup: (scopeId: string) => AgsScreen | undefined) {
   const wss = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024 * 1024 })
   http.on('upgrade', (req, socket, head) => {
-    const match = req.url?.match(/^\/sessions\/([a-zA-Z0-9]+)\/screen\//)
+    const match = req.url?.match(/^\/sessions\/([a-zA-Z0-9_-]+)\/screen\//)
     if (!match) return
     const screen = lookup(match[1])
     if (!screen || req.url !== new URL(screen.url).pathname) return socket.destroy()

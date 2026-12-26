@@ -109,6 +109,7 @@ RUN test -f /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli
  && node -e "const t=require('typebox'); if(typeof t.Type!=='object')process.exit(1)" \
  && test -f /opt/cassia/pi-extension/persistent-shell.ts \
  && test -f /opt/cassia/pi-extension/plan.ts \
+ && test -f /opt/cassia/pi-extension/file-guard.ts \
  && echo 'integrity OK'
 
 # ── Layer 7：编排脚本
@@ -133,6 +134,7 @@ RUN mkdir -p /home/user/workspace /home/user/.supervisor /home/user/.chromium \
  && chown -R user:user /home/user /opt/cassia 2>/dev/null || true
 
 ENV WORKSPACE=/home/user/workspace \
+    CASSIA_SHARED_HOME=/home/user \
     PORT=8330 \
     DISPLAY=:1 \
     SCREEN_GEOMETRY=1280x800x24 \

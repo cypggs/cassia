@@ -484,6 +484,7 @@ function Workspace({
       <ComputerPanel
         events={os.events}
         sessionId={os.sessionId}
+        sandboxShared={os.sessions.find((s) => s.id === os.sessionId)?.sandboxShared}
         onClose={() => setMobilePc(false)}
         subscribeConsole={os.subscribeConsole}
         consoleStart={os.consoleStart}

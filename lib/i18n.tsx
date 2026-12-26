@@ -51,6 +51,10 @@ const dict = {
     en: 'The conversation, its history, and its sandbox — including any sleeping snapshot and everything installed in it — will be permanently deleted. This cannot be undone.',
     zh: '会话、事件记录和它的沙箱（包括休眠快照、里面装过的所有东西）都会被永久删除，无法恢复。',
   },
+  'delete.bodyShared': {
+    en: 'This conversation and its history will be permanently deleted. Your shared computer (files, installed tools, and browser login state) will remain intact for your other tasks.',
+    zh: '该会话及其对话记录会被永久删除；你的共享电脑（文件、已装工具和浏览器登录态）会保留给其他任务继续使用。',
+  },
   'delete.cancel': { en: 'Cancel', zh: '取消' },
   'delete.confirm': { en: 'Delete', zh: '删除' },
 
@@ -94,6 +98,11 @@ const dict = {
   'mobile.computer': { en: 'Computer panel', zh: '电脑面板' },
   'mobile.close': { en: 'Close', zh: '关闭' },
   'screen.sandboxId': { en: 'Sandbox ID', zh: '沙箱 ID' },
+  'screen.sharedBadge': { en: 'Shared PC', zh: '共享电脑' },
+  'screen.sharedBadgeTitle': {
+    en: 'All your sessions share this same computer (home files, installed tools, and browser login state). Each session keeps its own independent chat context and terminal.',
+    zh: '你的所有会话共享这台电脑（home 文件、已装工具与浏览器登录态互通）；每个会话的对话上下文与 Console 终端各自独立。',
+  },
   'screen.emptyTitle': { en: 'No graphical environment in this run.', zh: '本次运行没有图形环境。' },
   'screen.emptyBody': {
     en: 'Start the sandbox with the "cassia" template and this panel connects straight to its VNC. Current template is set by E2B_TEMPLATE.',
@@ -127,6 +136,10 @@ const dict = {
     en: 'Your own shell in the sandbox — connected as the same user as the agent, files shared. Starting…',
     zh: '沙箱里的独立 shell —— 与 Agent 同一用户、文件互通。正在启动…',
   },
+  'console.hintShared': {
+    en: 'Independent shell for this session starting in your shared home (~). Files and installed tools are shared across all your sessions; you can cd freely. Starting…',
+    zh: '本会话独立 shell（默认目录共享 home ~）—— 与你的所有会话共享文件与已装工具，可各自 cd。正在启动…',
+  },
   'console.exited': {
     en: '[shell exited — press any key to reopen]',
     zh: '[shell 已退出 —— 按任意键重新打开]',
@@ -134,6 +147,11 @@ const dict = {
 
   // ── 文件面板 ──
   'files.workspace': { en: 'Workspace files', zh: '工作区文件' },
+  'files.workspaceShared': { en: 'Shared computer files (~)', zh: '共享电脑文件（~）' },
+  'files.sharedNote': {
+    en: 'Files here are shared across all your sessions on this computer.',
+    zh: '这里的 home 文件在你的所有会话间互通，A 会话写入后 B 会话立即可用。',
+  },
   'files.unavailable': {
     en: 'List unavailable — the sandbox is asleep; send a message to wake it first',
     zh: '列表不可用 —— 沙箱休眠中，发条消息唤醒后再看',

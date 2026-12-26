@@ -21,6 +21,7 @@
     "test:console": "node scripts/e2e-console.mjs",
     "test:chaos": "node --env-file=.env scripts/e2e-chaos.mjs",
     "bump-pi": "node scripts/bump-pi.mjs",
+    "migrate:shared": "node scripts/migrate-shared-sandbox.mjs",
     "test:auth": "node --env-file=.env scripts/e2e-auth.mjs",
     "test:auth:pg": "node --env-file=.env scripts/e2e-auth-pg.mjs",
     "test:credits": "node --env-file=.env scripts/e2e-credits.mjs",

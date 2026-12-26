@@ -1,9 +1,23 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { nid } from '@cassia/shared'
-import type { AgentEvent, SessionSummary } from '@cassia/shared'
-import { currentSandboxId, storedSandboxId, type Store } from './store.js'
-import type { CreditOrder, LedgerEntry, UsageCharge } from './commercial/store.js'
+import type { AgentEvent, SandboxStatus, SessionSummary } from '@cassia/shared'
+import {
+  currentSandboxId,
+  isSharedSandbox,
+  storedSandboxId,
+  userSandboxKey,
+  type Store,
+  type UpsertUserSandboxInput,
+  type UserSandboxRecord,
+} from './store.js'
+import type {
+  CreditOrder,
+  LedgerEntry,
+  SandboxUsageCharge,
+  UsageCharge,
+  UserSandboxUsageSummary,
+} from './commercial/store.js'
 
 // node 每次加载 node:sqlite 都会打一条 ExperimentalWarning。
 // 它是我们刻意选的依赖（零外部包、随 node 走），不是意外 —— 压在源头，
@@ -25,7 +39,7 @@ const { DatabaseSync } = (await import('node:sqlite')) as {
 /**
  * 本地开发用的存储：SQLite，一个文件，零外部服务。
  * 生产用 PostgreSQL（store-pg.ts），两个实现语义必须一致 ——
- * 接口和关键语义（游标、upsert）的说明见 store.ts。
+ * 接口和关键语义（游标、upsert、user_sandboxes）的说明见 store.ts。
  *
  * 方法签名是 async 的，但 SQLite 是同步驱动 —— 只是为了和 PG 实现同型。
  */
@@ -38,6 +52,19 @@ export class SqliteStore implements Store {
     this.db = new DatabaseSync(dbPath)
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS user_sandboxes (
+        id TEXT PRIMARY KEY,
+        user_id TEXT UNIQUE,
+        sandbox_id TEXT,
+        status TEXT NOT NULL DEFAULT 'stopped',
+        template TEXT,
+        created_at INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        total_runtime_ms INTEGER NOT NULL DEFAULT 0,
+        active_since INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sandboxes_status
+        ON user_sandboxes(status, last_active_at DESC);
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -45,7 +72,9 @@ export class SqliteStore implements Store {
         updated_at INTEGER NOT NULL,
         agent_status TEXT NOT NULL,
         sandbox_id TEXT,
-        user_id TEXT
+        user_id TEXT,
+        pinned_at INTEGER,
+        user_sandbox_id TEXT REFERENCES user_sandboxes(id) ON DELETE SET NULL
       );
       CREATE TABLE IF NOT EXISTS events (
         id TEXT PRIMARY KEY,
@@ -75,7 +104,10 @@ export class SqliteStore implements Store {
       CREATE TABLE IF NOT EXISTS usage_records (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
+        session_id TEXT,
+        record_type TEXT NOT NULL DEFAULT 'llm_turn',
+        sandbox_id TEXT,
+        sandbox_runtime_ms INTEGER NOT NULL DEFAULT 0,
         model TEXT,
         input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -99,17 +131,147 @@ export class SqliteStore implements Store {
         completed_at INTEGER
       );
     `)
-    // 老库平滑迁移：sessions 没有 user_id 列就补上。
-    // 存量行 user_id = NULL —— 鉴权模式下对所有人不可见（封存），
-    // 开放模式（userId 恒为 null）照旧全部可见，行为与迁移前一致。
-    const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as unknown as { name: string }[]
-    if (!cols.some((c) => c.name === 'user_id')) {
+    this.migrateSchema()
+    this.migrateLegacySandboxesSync()
+  }
+
+  /** 老库平滑迁移：缺列补列，usage_records 放开 session_id NOT NULL 并补齐沙箱计费列 */
+  private migrateSchema(): void {
+    const sessionCols = this.db.prepare('PRAGMA table_info(sessions)').all() as unknown as TableInfoRow[]
+    if (!sessionCols.some((c) => c.name === 'user_id')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN user_id TEXT')
     }
-    // 同上：pinned_at（置顶时间，NULL = 未置顶）
-    if (!cols.some((c) => c.name === 'pinned_at')) {
+    if (!sessionCols.some((c) => c.name === 'pinned_at')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN pinned_at INTEGER')
     }
+    if (!sessionCols.some((c) => c.name === 'user_sandbox_id')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN user_sandbox_id TEXT')
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_user_sandbox ON sessions(user_sandbox_id)')
+
+    const usageCols = this.db.prepare('PRAGMA table_info(usage_records)').all() as unknown as TableInfoRow[]
+    const sessionCol = usageCols.find((c) => c.name === 'session_id')
+    const hasRecordType = usageCols.some((c) => c.name === 'record_type')
+    const hasSandboxId = usageCols.some((c) => c.name === 'sandbox_id')
+    const hasSandboxRuntime = usageCols.some((c) => c.name === 'sandbox_runtime_ms')
+
+    if (sessionCol?.notnull === 1) {
+      // 老库 session_id 是 NOT NULL：重建表放开约束并补齐新列，全量保留旧行
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db.exec(`
+          CREATE TABLE usage_records_v2 (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            session_id TEXT,
+            record_type TEXT NOT NULL DEFAULT 'llm_turn',
+            sandbox_id TEXT,
+            sandbox_runtime_ms INTEGER NOT NULL DEFAULT 0,
+            model TEXT,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_micros INTEGER NOT NULL,
+            credits_charged INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+          INSERT INTO usage_records_v2 (
+            id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+            model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            cost_micros, credits_charged, created_at
+          )
+          SELECT
+            id, user_id, session_id,
+            ${hasRecordType ? 'record_type' : "'llm_turn'"},
+            ${hasSandboxId ? 'sandbox_id' : 'NULL'},
+            ${hasSandboxRuntime ? 'sandbox_runtime_ms' : '0'},
+            model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            cost_micros, credits_charged, created_at
+          FROM usage_records;
+          DROP TABLE usage_records;
+          ALTER TABLE usage_records_v2 RENAME TO usage_records;
+          CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_records(session_id);
+          CREATE INDEX IF NOT EXISTS idx_usage_user_type ON usage_records(user_id, record_type, created_at DESC);
+        `)
+        this.db.exec('COMMIT')
+      } catch (e) {
+        this.db.exec('ROLLBACK')
+        throw e
+      }
+    } else {
+      if (!hasRecordType) {
+        this.db.exec("ALTER TABLE usage_records ADD COLUMN record_type TEXT NOT NULL DEFAULT 'llm_turn'")
+      }
+      if (!hasSandboxId) {
+        this.db.exec('ALTER TABLE usage_records ADD COLUMN sandbox_id TEXT')
+      }
+      if (!hasSandboxRuntime) {
+        this.db.exec('ALTER TABLE usage_records ADD COLUMN sandbox_runtime_ms INTEGER NOT NULL DEFAULT 0')
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_usage_user_type ON usage_records(user_id, record_type, created_at DESC)')
+    }
+  }
+
+  private migrateLegacySandboxesSync(): { migratedUsers: number; linkedSessions: number } {
+    const groups = this.db
+      .prepare('SELECT DISTINCT user_id FROM sessions')
+      .all() as unknown as { user_id: string | null }[]
+
+    let migratedUsers = 0
+    let linkedSessions = 0
+    const now = Date.now()
+
+    for (const g of groups) {
+      const key = userSandboxKey(g.user_id)
+      const existing = this.db
+        .prepare('SELECT id FROM user_sandboxes WHERE id = ?')
+        .get(key) as unknown as { id: string } | undefined
+
+      if (!existing) {
+        // 挑该用户最近活跃且有 sandbox_id 的会话种子化 user_sandboxes（优先匹配当前 provider）
+        const candidates = (
+          g.user_id
+            ? this.db
+                .prepare('SELECT sandbox_id, created_at, updated_at FROM sessions WHERE user_id = ? ORDER BY updated_at DESC')
+                .all(g.user_id)
+            : this.db
+                .prepare('SELECT sandbox_id, created_at, updated_at FROM sessions WHERE user_id IS NULL ORDER BY updated_at DESC')
+                .all()
+        ) as unknown as { sandbox_id: string | null; created_at: number; updated_at: number }[]
+
+        const matching = candidates.find((c) => currentSandboxId(c.sandbox_id) !== undefined)
+        const anyWithSbx = matching ?? candidates.find((c) => c.sandbox_id)
+        const latest = anyWithSbx ?? candidates[0]
+        const rawSandboxId = anyWithSbx?.sandbox_id ?? null
+        const status: SandboxStatus = rawSandboxId ? 'paused' : 'stopped'
+
+        this.db
+          .prepare(
+            `INSERT INTO user_sandboxes
+               (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
+             VALUES (?, ?, ?, ?, NULL, ?, ?, 0, NULL)
+             ON CONFLICT (id) DO NOTHING`,
+          )
+          .run(key, g.user_id ?? null, rawSandboxId, status, latest?.created_at ?? now, latest?.updated_at ?? now)
+        migratedUsers++
+      }
+
+      const res = g.user_id
+        ? this.db
+            .prepare('UPDATE sessions SET user_sandbox_id = ? WHERE user_id = ? AND user_sandbox_id IS NULL')
+            .run(key, g.user_id)
+        : this.db
+            .prepare('UPDATE sessions SET user_sandbox_id = ? WHERE user_id IS NULL AND user_sandbox_id IS NULL')
+            .run(key)
+      linkedSessions += Number(res.changes ?? 0)
+    }
+
+    return { migratedUsers, linkedSessions }
+  }
+
+  async migrateLegacySandboxes(): Promise<{ migratedUsers: number; linkedSessions: number }> {
+    return this.migrateLegacySandboxesSync()
   }
 
   /** 会话属主（NULL = 鉴权引入前的存量，封存不可见）；会话不存在返回 undefined */
@@ -120,24 +282,56 @@ export class SqliteStore implements Store {
     return row?.user_id
   }
 
+  private ensureUserSandboxRowSync(userId?: string | null, now = Date.now()): string {
+    const key = userSandboxKey(userId)
+    const realUserId = userId?.trim() || null
+    this.db
+      .prepare(
+        `INSERT INTO user_sandboxes
+           (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
+         VALUES (?, ?, NULL, 'stopped', NULL, ?, ?, 0, NULL)
+         ON CONFLICT (id) DO NOTHING`,
+      )
+      .run(key, realUserId, now, now)
+    return key
+  }
+
   async createSession(title = '新任务', userId?: string): Promise<SessionSummary> {
     const now = Date.now()
+    const shared = isSharedSandbox()
+    const userSandboxId = shared ? this.ensureUserSandboxRowSync(userId, now) : null
+    const existingSbx = shared && userSandboxId ? await this.getUserSandbox(userId) : undefined
     const summary: SessionSummary = {
       id: nid(),
       title,
       createdAt: now,
       updatedAt: now,
       agentStatus: 'stopped',
+      ...(shared
+        ? {
+            sandboxId: existingSbx?.sandboxId,
+            userSandboxId: userSandboxId ?? undefined,
+            sandboxShared: true,
+            sandboxStatus: existingSbx?.status,
+          }
+        : { sandboxShared: false }),
     }
-    this.db.prepare(
-      'INSERT INTO sessions (id, title, created_at, updated_at, agent_status, user_id) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(summary.id, title, now, now, 'stopped', userId ?? null)
+    this.db
+      .prepare(
+        'INSERT INTO sessions (id, title, created_at, updated_at, agent_status, user_id, user_sandbox_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(summary.id, title, now, now, 'stopped', userId ?? null, userSandboxId)
     return summary
   }
 
   async getSession(id: string): Promise<SessionSummary | undefined> {
     const row = this.db
-      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .prepare(
+        `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
+         FROM sessions s
+         LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id
+         WHERE s.id = ?`,
+      )
       .get(id) as unknown as SessionRow | undefined
     return row ? toSummary(row) : undefined
   }
@@ -148,11 +342,14 @@ export class SqliteStore implements Store {
    * 排序：置顶优先（ pinned_at 非 NULL），其余按最近活跃。
    */
   async listSessions(userId?: string): Promise<SessionSummary[]> {
-    const order = 'ORDER BY (pinned_at IS NULL), updated_at DESC'
+    const base = `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
+                  FROM sessions s
+                  LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id`
+    const order = 'ORDER BY (s.pinned_at IS NULL), s.updated_at DESC'
     const rows = (
       userId
-        ? this.db.prepare(`SELECT * FROM sessions WHERE user_id = ? ${order}`).all(userId)
-        : this.db.prepare(`SELECT * FROM sessions ${order}`).all()
+        ? this.db.prepare(`${base} WHERE s.user_id = ? ${order}`).all(userId)
+        : this.db.prepare(`${base} ${order}`).all()
     ) as unknown as SessionRow[]
     return rows.map(toSummary)
   }
@@ -167,8 +364,28 @@ export class SqliteStore implements Store {
       params.push(event.agentStatus)
     }
     if (event.type === 'sandboxUpdate') {
-      updates.push('sandbox_id = ?')
-      params.push(storedSandboxId(event.sandboxId))
+      const shared = event.shared ?? isSharedSandbox()
+      if (shared) {
+        const ownerRow = this.db
+          .prepare('SELECT user_id FROM sessions WHERE id = ?')
+          .get(sessionId) as unknown as { user_id: string | null } | undefined
+        if (ownerRow) {
+          const key = this.ensureUserSandboxRowSync(ownerRow.user_id, event.timestamp)
+          const stored = storedSandboxId(event.sandboxId)
+          this.db
+            .prepare(
+              `UPDATE user_sandboxes
+               SET sandbox_id = ?, status = ?, last_active_at = ?
+               WHERE id = ?`,
+            )
+            .run(stored, event.status, event.timestamp, key)
+          updates.push('user_sandbox_id = ?')
+          params.push(key)
+        }
+      } else {
+        updates.push('sandbox_id = ?')
+        params.push(storedSandboxId(event.sandboxId))
+      }
     }
     // 首条用户消息当标题 —— 够用，且不必等 LLM 生成
     if (event.type === 'chat' && event.sender === 'user') {
@@ -199,8 +416,6 @@ export class SqliteStore implements Store {
         .prepare('SELECT payload FROM events WHERE session_id = ? ORDER BY ts, rowid')
         .all(sessionId) as unknown as EventRow[]
     } else {
-      // 用子查询找到游标的位置（ts + rowid 双键，避免同毫秒事件错位），
-      // 只返回它之后的。游标不存在（比如换了个库）就退化成返回全部。
       rows = this.db
         .prepare(
           `SELECT payload FROM events WHERE session_id = ? AND (ts, rowid) > (
@@ -208,7 +423,6 @@ export class SqliteStore implements Store {
            ) ORDER BY ts, rowid`,
         )
         .all(sessionId, lastMessageId, sessionId) as unknown as EventRow[]
-      // 子查询没命中时上面返回空 —— 这时候要回退成「全量」，不能让用户以为历史丢了
       if (rows.length === 0) {
         const total = this.db
           .prepare('SELECT COUNT(*) AS n FROM events WHERE session_id = ?')
@@ -232,10 +446,133 @@ export class SqliteStore implements Store {
   }
 
   async deleteSession(id: string): Promise<void> {
-    // events 有 ON DELETE CASCADE，但 node:sqlite 默认不开外键 —— 手动开不起
-    // （得在连接级 PRAGMA），这里直接两句删，顺序就是级联顺序
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id)
     this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
+  }
+
+  // ── 一用户一沙箱（user_sandboxes） ──
+
+  async getUserSandbox(userId?: string | null): Promise<UserSandboxRecord | undefined> {
+    const key = userSandboxKey(userId)
+    const row = this.db
+      .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
+      .get(key) as unknown as UserSandboxRow | undefined
+    return row ? toUserSandbox(row) : undefined
+  }
+
+  async upsertUserSandbox(input: UpsertUserSandboxInput): Promise<UserSandboxRecord> {
+    const now = input.now ?? Date.now()
+    const key = userSandboxKey(input.userId)
+    const realUserId = input.userId?.trim() || null
+
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.db
+        .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
+        .get(key) as unknown as UserSandboxRow | undefined
+
+      const nextSandboxId =
+        input.sandboxId === undefined
+          ? (existing?.sandbox_id ?? null)
+          : input.sandboxId === null
+            ? null
+            : storedSandboxId(input.sandboxId)
+      const nextTemplate = input.template ?? existing?.template ?? null
+
+      let totalRuntimeMs = existing?.total_runtime_ms ?? 0
+      let activeSince = existing?.active_since ?? null
+
+      if (input.status === 'running') {
+        if (input.resetActiveSince || activeSince == null) activeSince = now
+      } else if (input.status === 'paused' || input.status === 'stopped') {
+        if (activeSince != null) {
+          totalRuntimeMs += Math.max(0, now - activeSince)
+          activeSince = null
+        }
+      }
+
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO user_sandboxes
+               (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(key, realUserId, nextSandboxId, input.status, nextTemplate, now, now, totalRuntimeMs, activeSince)
+      } else {
+        this.db
+          .prepare(
+            `UPDATE user_sandboxes
+             SET sandbox_id = ?, status = ?, template = ?, last_active_at = ?, total_runtime_ms = ?, active_since = ?
+             WHERE id = ?`,
+          )
+          .run(nextSandboxId, input.status, nextTemplate, now, totalRuntimeMs, activeSince, key)
+      }
+
+      const updated = this.db
+        .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
+        .get(key) as unknown as UserSandboxRow
+      this.db.exec('COMMIT')
+      return toUserSandbox(updated)
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async touchUserSandbox(userId?: string | null, now = Date.now()): Promise<void> {
+    const key = userSandboxKey(userId)
+    this.db.prepare('UPDATE user_sandboxes SET last_active_at = ? WHERE id = ?').run(now, key)
+  }
+
+  async flushUserSandboxRuntime(
+    userId?: string | null,
+    nextStatus?: SandboxStatus,
+    now = Date.now(),
+  ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }> {
+    const key = userSandboxKey(userId)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
+        .get(key) as unknown as UserSandboxRow | undefined
+      if (!row) {
+        this.db.exec('COMMIT')
+        return { prevTotalMs: 0, deltaMs: 0 }
+      }
+      const prevTotalMs = row.total_runtime_ms
+      const deltaMs = row.active_since != null ? Math.max(0, now - row.active_since) : 0
+      const finalStatus = nextStatus ?? row.status
+      const nextActiveSince = finalStatus === 'running' ? now : null
+      const nextTotal = prevTotalMs + deltaMs
+      this.db
+        .prepare(
+          `UPDATE user_sandboxes
+           SET status = ?, last_active_at = ?, total_runtime_ms = ?, active_since = ?
+           WHERE id = ?`,
+        )
+        .run(finalStatus, now, nextTotal, nextActiveSince, key)
+      const updated = this.db
+        .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
+        .get(key) as unknown as UserSandboxRow
+      this.db.exec('COMMIT')
+      return { prevTotalMs, deltaMs, record: toUserSandbox(updated) }
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async linkSessionSandbox(sessionId: string, userId?: string | null): Promise<void> {
+    const key = this.ensureUserSandboxRowSync(userId)
+    this.db.prepare('UPDATE sessions SET user_sandbox_id = ? WHERE id = ?').run(key, sessionId)
+  }
+
+  async listUserSandboxes(): Promise<UserSandboxRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM user_sandboxes ORDER BY last_active_at DESC')
+      .all() as unknown as UserSandboxRow[]
+    return rows.map(toUserSandbox)
   }
 
   // ── 积分（幂等约定见 store.ts；SQLite 单进程同步，BEGIN 即原子） ──
@@ -277,12 +614,16 @@ export class SqliteStore implements Store {
       this.ensureWalletRow(rec.userId, now)
       this.db
         .prepare(
-          `INSERT INTO usage_records (id, user_id, session_id, model, input_tokens, output_tokens,
-             cache_read_tokens, cache_write_tokens, cost_micros, credits_charged, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+             model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+             cost_micros, credits_charged, created_at)
+           VALUES (?, ?, ?, 'llm_turn', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, rec.userId, rec.sessionId, rec.model ?? null, rec.input, rec.output,
-          rec.cacheRead, rec.cacheWrite, Math.round(rec.costUsd * 1e6), rec.credits, now)
+        .run(
+          id, rec.userId, rec.sessionId, rec.sandboxId ?? null, rec.model ?? null,
+          rec.input, rec.output, rec.cacheRead, rec.cacheWrite,
+          Math.round(rec.costUsd * 1e6), rec.credits, now,
+        )
       const r = this.db
         .prepare('UPDATE wallets SET balance = balance - ?, updated_at = ? WHERE user_id = ? RETURNING balance')
         .get(rec.credits, now, rec.userId) as unknown as { balance: number }
@@ -297,9 +638,63 @@ export class SqliteStore implements Store {
     }
   }
 
+  async recordSandboxUsage(rec: SandboxUsageCharge): Promise<number | null> {
+    if (rec.runtimeMs <= 0) return null
+    const now = Date.now()
+    const id = nid()
+    const userKey = userSandboxKey(rec.userId)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+             model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+             cost_micros, credits_charged, created_at)
+           VALUES (?, ?, NULL, 'sandbox_runtime', ?, ?, NULL, 0, 0, 0, 0, ?, ?, ?)`,
+        )
+        .run(id, userKey, rec.sandboxId, rec.runtimeMs, Math.round(rec.costUsd * 1e6), rec.credits, now)
+
+      let balance: number | null = null
+      if (rec.userId && rec.credits > 0) {
+        this.ensureWalletRow(rec.userId, now)
+        const r = this.db
+          .prepare('UPDATE wallets SET balance = balance - ?, updated_at = ? WHERE user_id = ? RETURNING balance')
+          .get(rec.credits, now, rec.userId) as unknown as { balance: number }
+        balance = r.balance
+        this.db
+          .prepare('INSERT INTO credit_ledger (id, user_id, delta, reason, ref, balance_after, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(nid(), rec.userId, -rec.credits, 'usage', id, balance, now)
+      }
+      this.db.exec('COMMIT')
+      return balance
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async sumUserSandboxUsage(userId?: string | null): Promise<UserSandboxUsageSummary> {
+    const key = userSandboxKey(userId)
+    const r = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(sandbox_runtime_ms), 0) AS totalRuntimeMs,
+           COALESCE(SUM(cost_micros), 0) AS totalCostMicros,
+           COALESCE(SUM(credits_charged), 0) AS totalCredits
+         FROM usage_records
+         WHERE user_id = ? AND record_type = 'sandbox_runtime'`,
+      )
+      .get(key) as unknown as UserSandboxUsageSummary
+    return {
+      totalRuntimeMs: r.totalRuntimeMs ?? 0,
+      totalCostMicros: r.totalCostMicros ?? 0,
+      totalCredits: r.totalCredits ?? 0,
+    }
+  }
+
   async sumSessionCredits(sessionId: string): Promise<number> {
     const r = this.db
-      .prepare('SELECT COALESCE(SUM(credits_charged), 0) AS total FROM usage_records WHERE session_id = ?')
+      .prepare("SELECT COALESCE(SUM(credits_charged), 0) AS total FROM usage_records WHERE session_id = ? AND record_type = 'llm_turn'")
       .get(sessionId) as unknown as { total: number }
     return r.total
   }
@@ -335,7 +730,7 @@ export class SqliteStore implements Store {
         .prepare("UPDATE orders SET status = 'completed', waffo_order_id = ?, completed_at = ? WHERE id = ? AND status = 'pending' RETURNING user_id, credits")
         .get(waffoOrderId, now, orderId) as unknown as { user_id: string; credits: number } | undefined
       if (!o) {
-        this.db.exec('ROLLBACK') // 重放或未知单 —— 幂等返回
+        this.db.exec('ROLLBACK')
         return false
       }
       this.ensureWalletRow(o.user_id, now)
@@ -377,6 +772,11 @@ export class SqliteStore implements Store {
   }
 }
 
+interface TableInfoRow {
+  name: string
+  notnull: number
+}
+
 interface SessionRow {
   id: string
   title: string
@@ -386,20 +786,60 @@ interface SessionRow {
   sandbox_id: string | null
   user_id: string | null
   pinned_at: number | null
+  user_sandbox_id: string | null
+  user_sbx_id: string | null
+  user_sbx_status: SandboxStatus | null
+}
+
+interface UserSandboxRow {
+  id: string
+  user_id: string | null
+  sandbox_id: string | null
+  status: SandboxStatus
+  template: string | null
+  created_at: number
+  last_active_at: number
+  total_runtime_ms: number
+  active_since: number | null
 }
 
 interface EventRow {
   payload: string
 }
 
+function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    sandboxId: currentSandboxId(r.sandbox_id),
+    status: r.status,
+    template: r.template ?? undefined,
+    createdAt: r.created_at,
+    lastActiveAt: r.last_active_at,
+    totalRuntimeMs: r.total_runtime_ms,
+    activeSince: r.active_since ?? undefined,
+  }
+}
+
 function toSummary(r: SessionRow): SessionSummary {
+  const shared = isSharedSandbox()
+  const sandboxRaw = shared
+    ? (r.user_sandbox_id ? r.user_sbx_id : r.sandbox_id)
+    : r.sandbox_id
   return {
     id: r.id,
     title: r.title,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     agentStatus: r.agent_status,
-    sandboxId: currentSandboxId(r.sandbox_id),
+    sandboxId: currentSandboxId(sandboxRaw),
+    ...(shared
+      ? {
+          userSandboxId: r.user_sandbox_id ?? undefined,
+          sandboxShared: true,
+          sandboxStatus: r.user_sbx_status ?? undefined,
+        }
+      : { sandboxShared: false }),
     pinnedAt: r.pinned_at ?? undefined,
   }
 }

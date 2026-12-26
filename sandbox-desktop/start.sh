@@ -14,6 +14,7 @@ export HOME="${HOME:-/home/user}"
 export DISPLAY=:1
 export SCREEN_GEOMETRY="${SCREEN_GEOMETRY:-1280x800x24}"
 export WORKSPACE="${WORKSPACE:-/home/user/workspace}"
+export CASSIA_SHARED_HOME="${CASSIA_SHARED_HOME:-$HOME}"
 export PORT="${PORT:-8330}"
 
 mkdir -p "$WORKSPACE" "$HOME/.supervisor" "$HOME/.chromium"

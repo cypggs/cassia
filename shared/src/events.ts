@@ -15,6 +15,7 @@
 export type AgentStatus = 'running' | 'stopped' | 'failed'
 export type ToolStatus = 'running' | 'success' | 'error'
 export type PlanTaskStatus = 'todo' | 'doing' | 'done' | 'failed'
+export type SandboxStatus = 'starting' | 'running' | 'paused' | 'stopped'
 
 export interface EventBase {
   /** 22 位 nanoid，同时充当客户端续传游标 */
@@ -146,10 +147,12 @@ export interface SandboxUpdateEvent extends EventBase {
   type: 'sandboxUpdate'
   sandboxId: string
   /** paused = 休眠（快照保留，不计费），下次活跃时恢复，文件和进程状态都在 */
-  status: 'starting' | 'running' | 'paused' | 'stopped'
+  status: SandboxStatus
   /** 浏览器直连沙箱，控制面不中转视频流 */
   vncUrl?: string
   webRTCUrl?: string
+  /** true = 一用户一共享沙箱（同一用户所有会话共用这台电脑） */
+  shared?: boolean
 }
 
 /**
@@ -196,6 +199,12 @@ export interface SessionSummary {
   updatedAt: number
   agentStatus: AgentStatus
   sandboxId?: string
+  /** 共享沙箱模式下的用户沙箱行 ID（引用 user_sandboxes.id） */
+  userSandboxId?: string
+  /** 是否处于共享沙箱模式（UI 据此提示「同一台电脑」与删除确认文案） */
+  sandboxShared?: boolean
+  /** 共享沙箱当前状态（用于跨会话实时感知） */
+  sandboxStatus?: SandboxStatus
   /** 置顶时间（ms epoch）；未置顶没有此字段。列表按 置顶优先 + updatedAt 排序 */
   pinnedAt?: number
 }

@@ -24,6 +24,10 @@ export interface BridgeOptions {
   env?: Record<string, string>
   /** 发给 runtime WS 的鉴权 token（agent-runtime 的 RUNTIME_AUTH_TOKEN） */
   token?: string
+  /** 是否运行在共享沙箱模式（一用户一沙箱，默认 home 目录、按 sessionId 隔离 pi 会话目录） */
+  sharedSandbox?: boolean
+  /** 所属用户键（本地开发模式下用于区分不同用户的共享目录） */
+  userId?: string
 }
 
 export class RuntimeBridge extends EventEmitter {
@@ -59,6 +63,8 @@ export class RuntimeBridge extends EventEmitter {
         model: this.opts.model,
         env: this.opts.env,
         token: this.opts.token,
+        sharedSandbox: this.opts.sharedSandbox,
+        userId: this.opts.userId,
       }))
       this.startHeartbeat()
       this.emit('open')
@@ -157,6 +163,11 @@ export class RuntimeBridge extends EventEmitter {
 
   consoleClose(): boolean {
     return this.send({ type: 'console_close' })
+  }
+
+  /** 共享沙箱模式下删单个会话：通知 runtime 仅终止本会话的 pi 与 PTY，不杀共享沙箱 */
+  closeSession(): boolean {
+    return this.send({ type: 'session_close' })
   }
 
   close(): void {

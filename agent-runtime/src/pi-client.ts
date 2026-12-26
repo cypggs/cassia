@@ -10,6 +10,12 @@ import { EventEmitter } from 'node:events'
 
 export interface PiClientOptions {
   cwd: string
+  /**
+   * 显式会话存储目录（`--session-dir`）。
+   * 共享沙箱模式下多会话共用同一个 cwd（home），必须按 sessionId 隔离
+   * 会话落盘目录，否则崩溃自愈时 switch_session 会串到其他会话的 .jsonl。
+   */
+  sessionDir?: string
   model?: string
   provider?: string
   thinking?: string
@@ -56,6 +62,7 @@ export class PiClient extends EventEmitter {
 
   start(): void {
     const args = ['--mode', 'rpc', '--no-extensions', '--no-skills']
+    if (this.opts.sessionDir) args.push('--session-dir', this.opts.sessionDir)
     for (const ext of this.opts.extensions ?? []) args.push('-e', ext)
     if (this.opts.toolsAdjust?.length) args.push('--tools', this.opts.toolsAdjust.join(','))
     if (this.opts.model) args.push('--model', this.opts.model)
@@ -73,6 +80,11 @@ export class PiClient extends EventEmitter {
       env,
     })
 
+    // 共享沙箱里多个 pi 共存：向已崩溃子进程的 stdin 写入会异步触发 EPIPE，
+    // 不挂 error 监听会变成未捕获异常拖死整个 agent-runtime 进程。
+    this.child.stdin.on('error', (err) => {
+      this.emit('stderr', `[stdin error] ${err.message}`)
+    })
     this.child.stdout.on('data', (d: Buffer) => this.onStdout(d))
     this.child.stderr.on('data', (d: Buffer) => {
       const s = d.toString()
@@ -125,8 +137,11 @@ export class PiClient extends EventEmitter {
   }
 
   private send(o: Record<string, unknown>): void {
-    if (!this.child) throw new Error('pi not started')
-    this.child.stdin.write(JSON.stringify(o) + '\n')
+    const c = this.child
+    if (!c || c.killed || c.exitCode !== null || c.stdin.destroyed || !c.stdin.writable) {
+      throw new Error('pi not running')
+    }
+    c.stdin.write(JSON.stringify(o) + '\n')
   }
 
   prompt(message: string): void {
@@ -139,7 +154,9 @@ export class PiClient extends EventEmitter {
   }
 
   abort(): void {
-    this.send({ type: 'abort' })
+    try {
+      this.send({ type: 'abort' })
+    } catch { /* pi 已退出，无需 abort */ }
   }
 
   /**
@@ -194,10 +211,14 @@ export class PiClient extends EventEmitter {
   /** 先礼后兵：SIGTERM 给 5s 体面退出的机会，再 SIGKILL */
   stop(): void {
     const c = this.child
-    if (!c || c.killed) return
-    c.kill('SIGTERM')
+    if (!c || c.killed || c.exitCode !== null) return
+    try {
+      c.kill('SIGTERM')
+    } catch { /* 已退出 */ }
     setTimeout(() => {
-      if (c.exitCode === null && !c.killed) c.kill('SIGKILL')
+      if (c.exitCode === null && !c.killed) {
+        try { c.kill('SIGKILL') } catch { /* 已退出 */ }
+      }
     }, 5_000).unref()
   }
 }

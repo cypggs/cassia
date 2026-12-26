@@ -90,6 +90,7 @@ RUN test -f /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli
  && node -e "const t=require('typebox'); if(typeof t.Type!=='object')process.exit(1)" \
  && test -f /opt/cassia/pi-extension/persistent-shell.ts \
  && test -f /opt/cassia/pi-extension/plan.ts \
+ && test -f /opt/cassia/pi-extension/file-guard.ts \
  && echo 'integrity OK'
 
 COPY sandbox-lite/start.sh /opt/cassia/start.sh
@@ -98,6 +99,7 @@ RUN chmod +x /opt/cassia/start.sh
 # Agent 的工作目录。每个会话在它下面开一个以 sessionId 命名的子目录。
 RUN mkdir -p /home/user/workspace
 ENV WORKSPACE=/home/user/workspace \
+    CASSIA_SHARED_HOME=/home/user \
     PORT=8330 \
     NODE_ENV=production
 
