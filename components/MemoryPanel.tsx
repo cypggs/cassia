@@ -10,12 +10,14 @@ import type {
 } from '@cassia/shared'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 
-const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
+const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'IDENTITY.md', 'USER.md', 'AGENTS.md', 'MEMORY.md'] as const
 const MAX_MEMORY_INJECT_CHARS = 4_000
 
 const DESC_KEY: Record<MemoryFileName, I18nKey> = {
   'SOUL.md': 'memory.desc.SOUL.md',
+  'IDENTITY.md': 'memory.desc.IDENTITY.md',
   'USER.md': 'memory.desc.USER.md',
+  'AGENTS.md': 'memory.desc.AGENTS.md',
   'MEMORY.md': 'memory.desc.MEMORY.md',
 }
 

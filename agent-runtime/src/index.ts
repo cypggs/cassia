@@ -10,6 +10,7 @@ import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
   isMemoryFileName,
   nid,
+  sanitizeForDisplay,
   type AgentEvent,
   type ApprovalSpec,
   type SessionKind,
@@ -17,6 +18,12 @@ import {
 import { FileConflictTracker } from './file-guard.js'
 import { SessionLogBuffer } from './log-buffer.js'
 import { PiClient, type PiEvent } from './pi-client.js'
+import {
+  assembleSpawnPrompt,
+  fullAssemblyText,
+  reportOf,
+  type PromptAssemblyReport,
+} from './prompt-assembly.js'
 import { buildSystemPrompt, seedMemoryTemplatesIfNeeded } from './session-prompt.js'
 import { Translator } from './translate.js'
 
@@ -56,6 +63,8 @@ const THINKING = process.env.PI_THINKING ?? 'off'
 const TOOLS_ADJUST = (process.env.PI_TOOLS_ADJUST ?? '').split(',').map((s) => s.trim()).filter(Boolean)
 /** 日志回传开关（CAS-281 Stage 5）：默认开启；设 LOG_SHIPPING=0 停止向控制面推送 */
 const LOG_SHIPPING = process.env.LOG_SHIPPING !== '0'
+/** Stage 6 宪法分层 + Prompt 组装流水线：默认开启；设 CASSIA_PROMPT_PIPELINE=0 回旧组装 */
+const PROMPT_PIPELINE = process.env.CASSIA_PROMPT_PIPELINE !== '0'
 /** 推送批次间隔：1s 一批，防刷屏 */
 const LOG_FLUSH_MS = 1_000
 
@@ -125,6 +134,9 @@ interface Agent {
   logBuffer: SessionLogBuffer
   /** 若 steer 在本轮即将结束的毫秒级窗口到达并滞留在 pi 队列，settled 后自动升格为新 prompt */
   unconsumedSteers: string[]
+  /** Stage 6：组装流水线最近一次结果（prompt_get 出口 + 审计） */
+  lastAssemblyText?: string
+  lastAssemblyReport?: PromptAssemblyReport
 }
 
 /** attach 时控制面可以带的会话级配置 */
@@ -148,6 +160,8 @@ interface AttachOpts {
   browserGuard?: boolean
   /** Stage 5：凭据保险箱工具开关 */
   vaultEnabled?: boolean
+  /** Stage 6：宪法分层 + Prompt 组装流水线开关（控制面 attach 下发；env CASSIA_PROMPT_PIPELINE=0 全局回旧路径） */
+  promptPipeline?: boolean
 }
 
 const agents = new Map<string, Agent>()
@@ -235,11 +249,16 @@ function runtimeConfigKey(opts: AttachOpts): string {
     schedulerEnabled: opts.schedulerEnabled !== false,
     browserGuard: opts.browserGuard !== false,
     vaultEnabled: opts.vaultEnabled !== false,
+    promptPipeline: opts.promptPipeline !== false,
     approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
     sharedSandbox: !!opts.sharedSandbox,
     sessionKind: opts.sessionKind ?? '',
     model: opts.model ?? MODEL,
   })
+}
+
+function promptPipelineAvailable(agent: Agent): boolean {
+  return PROMPT_PIPELINE && agent.opts.promptPipeline !== false
 }
 
 function sendFrame(ws: WebSocket, frame: Record<string, unknown>): void {
@@ -576,6 +595,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
   const schedulerEnabled = agent.opts.schedulerEnabled !== false
   const browserGuard = agent.opts.browserGuard !== false
   const vaultEnabled = agent.opts.vaultEnabled !== false
+  // Stage 6：控制面 attach 下发 + 沙箱镜像 env 兜底双开关
+  const promptPipeline = PROMPT_PIPELINE && agent.opts.promptPipeline !== false
   agent.approvalGuardReady = false
   agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
@@ -624,17 +645,42 @@ function spawnPi(sessionId: string, agent: Agent): void {
     CASSIA_SCHEDULER: schedulerEnabled ? '1' : '0',
     CASSIA_BROWSER_GUARD: browserGuard ? '1' : '0',
     CASSIA_VAULT: vaultEnabled ? '1' : '0',
+    CASSIA_PROMPT_PIPELINE: promptPipeline ? '1' : '0',
     CASSIA_APPROVAL_TIMEOUT_MS: String(agent.opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS),
     ...(agent.opts.sharedSandbox ? { CASSIA_SHARED_SANDBOX: '1' } : {}),
     ...(agent.opts.sessionKind ? { CASSIA_SESSION_KIND: agent.opts.sessionKind } : {}),
   }
 
-  const pi = new PiClient({
-    cwd: agent.cwd,
-    sessionDir: agent.sessionDir,
-    model: agent.opts.model ?? MODEL,
-    thinking: THINKING,
-    systemPromptAppend: buildSystemPrompt({
+  // Stage 6 组装流水线：确定性 L0→L1→能力目录→L2，缓存命中不重组装
+  let systemPromptAppend: string
+  if (promptPipeline) {
+    const timed = assembleSpawnPrompt({
+      cwd: agent.cwd,
+      sessionKind: agent.opts.sessionKind === 'side' ? 'side' : 'main',
+      model: agent.opts.model ?? MODEL,
+      hasDisplay: !!process.env.DISPLAY,
+      capabilitiesOpts: {
+        approvalGate: approvalEnabled,
+        steerControlPlane: agent.opts.steerControlPlane,
+        memoryFiles: memoryEnabled,
+        spacesEnabled,
+        schedulerEnabled,
+        vaultEnabled,
+        sharedSandbox: !!agent.opts.sharedSandbox,
+        hasDisplay: !!process.env.DISPLAY,
+      },
+    })
+    systemPromptAppend = fullAssemblyText(timed)
+    agent.lastAssemblyText = systemPromptAppend
+    agent.lastAssemblyReport = reportOf(timed, agent.opts.sessionKind)
+    const layerStats = agent.lastAssemblyReport.layers.map((l) => `${l.id}:${l.tokens}tok`).join(' ')
+    agent.logBuffer.push(
+      'runtime',
+      `prompt assembly v=${agent.lastAssemblyReport.promptVersion} hash=${agent.lastAssemblyReport.inputHash} ` +
+        `tokens=${agent.lastAssemblyReport.totalTokens} elapsed=${timed.elapsedMs}ms cacheHit=${timed.cacheHit} [${layerStats}]`,
+    )
+  } else {
+    systemPromptAppend = buildSystemPrompt({
       sharedSandbox: agent.opts.sharedSandbox,
       sessionKind: agent.opts.sessionKind,
       cwd: agent.cwd,
@@ -642,7 +688,17 @@ function spawnPi(sessionId: string, agent: Agent): void {
       memoryFilesEnabled: memoryEnabled,
       spacesEnabled,
       schedulerEnabled,
-    }),
+    })
+    agent.lastAssemblyText = undefined
+    agent.lastAssemblyReport = undefined
+  }
+
+  const pi = new PiClient({
+    cwd: agent.cwd,
+    sessionDir: agent.sessionDir,
+    model: agent.opts.model ?? MODEL,
+    thinking: THINKING,
+    systemPromptAppend,
     env: childEnv,
     extensions,
     toolsAdjust: TOOLS_ADJUST,
@@ -706,10 +762,14 @@ function spawnPi(sessionId: string, agent: Agent): void {
   pi.on('ready', () => {
     if (agent.pi !== pi) return
     console.log(
-      `[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} kind=${agent.opts.sessionKind ?? 'legacy'} approval=${approvalEnabled ? 'on' : 'off'} memory=${memoryEnabled ? 'on' : 'off'}`,
+      `[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} kind=${agent.opts.sessionKind ?? 'legacy'} approval=${approvalEnabled ? 'on' : 'off'} memory=${memoryEnabled ? 'on' : 'off'} pipeline=${promptPipeline ? 'on' : 'off'}`,
     )
     // 允许连续多条插话消息全部按序送达模型，避免 one-at-a-time 滞留
     void pi.setSteeringMode('all').catch(() => {})
+    // Stage 6：把本次组装结果（版本/哈希/各层 token/冲突）推给控制面供查看器使用
+    if (agent.lastAssemblyReport) {
+      broadcastFrame(sessionId, { type: 'prompt_assembly', report: agent.lastAssemblyReport })
+    }
   })
   pi.on('exit', (code: number | null) => {
     if (agent.pi !== pi) return
@@ -1103,6 +1163,7 @@ wss.on('connection', (ws, req) => {
       schedulerEnabled?: boolean
       browserGuard?: boolean
       vaultEnabled?: boolean
+      promptPipeline?: boolean
       approvalId?: string
       decision?: 'approve' | 'deny'
       specHash?: string
@@ -1147,11 +1208,12 @@ wss.on('connection', (ws, req) => {
             schedulerEnabled: msg.schedulerEnabled,
             browserGuard: msg.browserGuard,
             vaultEnabled: msg.vaultEnabled,
+            promptPipeline: msg.promptPipeline,
           },
           ws,
         )
         console.log(
-          `[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'} approval=${msg.approvalGate !== false ? 'on' : 'off'} memory=${msg.memoryFiles !== false ? 'on' : 'off'} spaces=${msg.spacesEnabled !== false ? 'on' : 'off'} scheduler=${msg.schedulerEnabled !== false ? 'on' : 'off'})`,
+          `[ws] attached to ${sessionId} (shared=${!!msg.sharedSandbox} kind=${msg.sessionKind ?? 'legacy'} approval=${msg.approvalGate !== false ? 'on' : 'off'} memory=${msg.memoryFiles !== false ? 'on' : 'off'} spaces=${msg.spacesEnabled !== false ? 'on' : 'off'} scheduler=${msg.schedulerEnabled !== false ? 'on' : 'off'} pipeline=${msg.promptPipeline !== false ? 'on' : 'off'})`,
         )
         return
       }
@@ -1285,6 +1347,28 @@ wss.on('connection', (ws, req) => {
           const lines = target?.logBuffer.snapshot() ?? []
           target?.logBuffer.drain()
           sendFrame(ws, { type: 'logs_snapshot', sessionId, lines })
+          break
+        }
+        case 'prompt_get': {
+          // Stage 6：生效 Prompt 查看器的数据源。全文经脱敏后仅此出口。
+          if (!agent.lastAssemblyText || !agent.lastAssemblyReport) {
+            sendFrame(ws, {
+              type: 'prompt_snapshot',
+              sessionId,
+              ok: false,
+              error: promptPipelineAvailable(agent)
+                ? '组装结果尚未生成（pi 未就绪）'
+                : 'PROMPT_PIPELINE=0：当前为旧组装路径，无组装结果',
+            })
+            break
+          }
+          sendFrame(ws, {
+            type: 'prompt_snapshot',
+            sessionId,
+            ok: true,
+            report: agent.lastAssemblyReport,
+            text: sanitizeForDisplay(agent.lastAssemblyText),
+          })
           break
         }
       }

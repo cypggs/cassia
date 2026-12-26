@@ -228,6 +228,8 @@ const dict = {
     zh: '存于共享 home（~）。主聊天每轮自动注入，旁聊按需注入；文件即记忆，可直接查看、编辑与删除。',
   },
   'memory.desc.SOUL.md': { en: 'Agent persona, tone & working principles', zh: 'Agent 人格、语气与工作原则' },
+  'memory.desc.IDENTITY.md': { en: 'Agent identity: name, role & boundaries', zh: 'Agent 身份档案：名字、角色与边界' },
+  'memory.desc.AGENTS.md': { en: 'Conventions for agents sharing this home', zh: '共享 home 的协作约定' },
   'memory.desc.USER.md': { en: 'Your profile, preferred name & workflow habits', zh: '用户称呼、偏好与常用习惯' },
   'memory.desc.MEMORY.md': { en: 'Durable facts learned by the agent across sessions', zh: 'Agent 跨会话学到的长期持久事实' },
   'memory.loading': { en: 'Loading memory files from shared PC…', zh: '正在读取共享电脑中的记忆文件…' },
