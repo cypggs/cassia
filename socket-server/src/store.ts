@@ -1,5 +1,52 @@
-import type { AgentEvent, SessionSummary } from '@cassia/shared'
+import type { AgentEvent, SandboxStatus, SessionSummary } from '@cassia/shared'
 import type { CommercialStore } from './commercial/store.js'
+
+/**
+ * 开放模式（无登录用户）下，所有会话共享这一个逻辑 user_sandboxes.id。
+ * 鉴权模式下 id = InsForge userId（UUID）。
+ */
+export const DEFAULT_USER_SANDBOX_ID = 'default'
+
+/**
+ * 共享沙箱开关（一用户一沙箱）。
+ * 默认开启；设 SHARED_SANDBOX=0 / false / off 立即回退「一 session 一沙箱」。
+ */
+export function isSharedSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.SHARED_SANDBOX?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/** 归一化的 user_sandboxes.id：鉴权模式是 userId，开放模式是 'default' */
+export function userSandboxKey(userId?: string | null): string {
+  return userId?.trim() || DEFAULT_USER_SANDBOX_ID
+}
+
+export interface UserSandboxRecord {
+  /** 主键：鉴权模式为 userId，开放模式为 'default' */
+  id: string
+  /** 真实登录用户 ID（开放模式为 undefined） */
+  userId?: string
+  /** 当前 provider/地域解码后的真实 sandboxId */
+  sandboxId?: string
+  status: SandboxStatus
+  template?: string
+  createdAt: number
+  lastActiveAt: number
+  /** 累计运行时长（毫秒），按用户计一份，不随并发 session 翻倍 */
+  totalRuntimeMs: number
+  /** 本轮连续运行的起始时间（仅 status='running' 时有值，用于精确累加时长） */
+  activeSince?: number
+}
+
+export interface UpsertUserSandboxInput {
+  userId?: string | null
+  /** undefined = 保持现有 sandbox_id；null = 清空；string = 写入（带 provider 前缀） */
+  sandboxId?: string | null
+  status: SandboxStatus
+  template?: string
+  now?: number
+}
 
 /**
  * 事件与会话存储(CoreStore)。两个实现,env 驱动:
@@ -33,6 +80,28 @@ export interface CoreStore {
   setPinned(id: string, pinned: boolean): Promise<void>
   /** 删会话;事件随外键级联删除 */
   deleteSession(id: string): Promise<void>
+
+  // ── 一用户一沙箱（user_sandboxes） ──
+  getUserSandbox(userId?: string | null): Promise<UserSandboxRecord | undefined>
+  upsertUserSandbox(input: UpsertUserSandboxInput): Promise<UserSandboxRecord>
+  touchUserSandbox(userId?: string | null, now?: number): Promise<void>
+  /**
+   * 原子结算自 active_since 以来经过的运行时长并累加到 total_runtime_ms。
+   * - nextStatus 为 'paused' | 'stopped' 时清零 active_since 并更新状态
+   * - nextStatus 为 'running' 或省略时滚动 active_since = now（定期检查点）
+   */
+  flushUserSandboxRuntime(
+    userId?: string | null,
+    nextStatus?: SandboxStatus,
+    now?: number,
+  ): Promise<{ deltaMs: number; record?: UserSandboxRecord }>
+  /** 把会话关联到其所属用户的 user_sandboxes 行（幂等） */
+  linkSessionSandbox(sessionId: string, userId?: string | null): Promise<void>
+  /** 列全部用户沙箱（供存储对账脚本与运维检查） */
+  listUserSandboxes(): Promise<UserSandboxRecord[]>
+  /** 将历史 sessions.sandbox_id 幂等迁移至 user_sandboxes + sessions.user_sandbox_id */
+  migrateLegacySandboxes(): Promise<{ migratedUsers: number; linkedSessions: number }>
+
   close(): Promise<void>
 }
 
@@ -54,7 +123,7 @@ export async function createStore(): Promise<Store> {
   return new SqliteStore()
 }
 
-// 仅给 sessions.sandbox_id 标记 AGS 地域，事件仍使用原始 ID。
+// 仅给 sandbox_id 持久化列标记 AGS 地域，事件仍使用原始 ID。
 // 历史无前缀记录属于原生 E2B。迁移和回滚都不向另一家供应商发送旧 ID。
 function sandboxPrefix(): string {
   const domain = process.env.E2B_DOMAIN
@@ -65,7 +134,7 @@ export function storedSandboxId(id: string): string {
   return sandboxPrefix() + id
 }
 
-export function currentSandboxId(stored: string | null): string | undefined {
+export function currentSandboxId(stored: string | null | undefined): string | undefined {
   const prefix = sandboxPrefix()
   if (!stored || !stored.startsWith(prefix) || (!prefix && stored.includes(':'))) return
   return stored.slice(prefix.length)

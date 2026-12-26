@@ -37,19 +37,47 @@ const { DatabaseSync } = await import('node:sqlite')
 const pg = require('pg')
 
 const lite = new DatabaseSync(sqlitePath)
+const hasTable = (name) =>
+  !!lite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+const userSandboxes = hasTable('user_sandboxes')
+  ? lite.prepare('SELECT * FROM user_sandboxes').all()
+  : []
 const sessions = lite.prepare('SELECT * FROM sessions').all()
 const events = lite.prepare('SELECT * FROM events').all()
-console.log(`SQLite 读出：${sessions.length} 条会话，${events.length} 条事件`)
+console.log(
+  `SQLite 读出：${userSandboxes.length} 条 user_sandboxes，${sessions.length} 条会话，${events.length} 条事件`,
+)
 
 const client = new pg.Client({ connectionString: databaseUrl, ssl: { rejectUnauthorized: false } })
 await client.connect()
 
+let uOk = 0
+for (const u of userSandboxes) {
+  const r = await client.query(
+    `INSERT INTO public.user_sandboxes
+       (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
+    [
+      u.id, u.user_id ?? null, u.sandbox_id ?? null, u.status ?? 'stopped',
+      u.template ?? null, u.created_at, u.last_active_at,
+      u.total_runtime_ms ?? 0, u.active_since ?? null,
+    ],
+  )
+  uOk += r.rowCount
+}
+if (userSandboxes.length) {
+  console.log(`user_sandboxes：新插入 ${uOk}，跳过（已存在）${userSandboxes.length - uOk}`)
+}
+
 let sOk = 0
 for (const s of sessions) {
   const r = await client.query(
-    `INSERT INTO public.sessions (id, title, created_at, updated_at, agent_status, sandbox_id, user_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING`,
-    [s.id, s.title, s.created_at, s.updated_at, s.agent_status, s.sandbox_id, s.user_id ?? null],
+    `INSERT INTO public.sessions (id, title, created_at, updated_at, agent_status, sandbox_id, user_id, pinned_at, user_sandbox_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
+    [
+      s.id, s.title, s.created_at, s.updated_at, s.agent_status,
+      s.sandbox_id ?? null, s.user_id ?? null, s.pinned_at ?? null, s.user_sandbox_id ?? null,
+    ],
   )
   sOk += r.rowCount
 }

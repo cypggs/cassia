@@ -10,6 +10,7 @@ import {
   CODE_BUDGET_CAP,
   CODE_INSUFFICIENT,
   creditsEnabled,
+  priceSandboxRuntime,
   priceUsage,
   SESSION_CREDIT_CAP,
   TRIAL_CREDITS,
@@ -65,7 +66,13 @@ export interface Commercial {
    * 广播+持久化的就是扣费那一刻的快照），再异步扣费不挡广播。
    * Noop 版什么都不做。
    */
-  onUsageReport(sessionId: string, e: UsageReportEvent): void
+  onUsageReport(sessionId: string, e: UsageReportEvent, sandboxId?: string): void
+  /**
+   * 用户级沙箱运行时长结算（按 user 计一份，不按 session 重复计）：
+   * 写入 usage_records(record_type='sandbox_runtime')；若配置了显式沙箱费率
+   * 则同步扣钱包并推送 wallet_update。开放模式也记录时长对账（不扣积分）。
+   */
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void
   /** 注册钱包/收银台/e2e 后门的 socket handlers。Noop 版不注册 */
   registerSocketHandlers(socket: Socket, userId: string | undefined): void
   /** 商业化的 HTTP 路由（waffo webhook）。返回 true 表示已接管 */
@@ -73,7 +80,7 @@ export interface Commercial {
 }
 
 export function createCommercial(deps: CommercialDeps): Commercial {
-  if (!authEnabled) return new NoopCommercial()
+  if (!authEnabled) return new NoopCommercial(deps.store)
   return new EnabledCommercial(deps)
 }
 
@@ -82,9 +89,10 @@ function json(res: ServerResponse, code: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
-/** 开放模式：所有商业化能力静默关闭，行为与引入前完全一致 */
+/** 开放模式：商业化拦截与扣费静默关闭，仅保留用户级沙箱运行时长计量对账 */
 class NoopCommercial implements Commercial {
   readonly enabled = false
+  constructor(private store: Pick<CommercialStore, 'recordSandboxUsage'>) {}
   logStartup(): void {
     console.log('auth: 开放模式（未配 INSFORGE_URL）')
   }
@@ -101,6 +109,13 @@ class NoopCommercial implements Commercial {
     return true
   }
   onUsageReport(): void {}
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void {
+    if (runtimeMs <= 0) return
+    const { costUsd } = priceSandboxRuntime(runtimeMs)
+    void this.store
+      .recordSandboxUsage({ userId, sandboxId, runtimeMs, costUsd, credits: 0 })
+      .catch((e) => console.warn('[usage] 记录沙箱时长失败:', e instanceof Error ? e.message : e))
+  }
   registerSocketHandlers(socket: Socket): void {
     // 保持协议一致：开放模式 get_wallet 明确回 null（前端据此隐藏钱包 UI），
     // 而不是让 ack 永远不回。其他商业化 handler 一律不注册。
@@ -169,12 +184,26 @@ class EnabledCommercial implements Commercial {
     return false
   }
 
-  onUsageReport(sessionId: string, e: UsageReportEvent): void {
+  onUsageReport(sessionId: string, e: UsageReportEvent, sandboxId?: string): void {
     if (!creditsEnabled) return
     const priced = priceUsage(e, e.costUsd)
     e.costUsd = priced.costUsd
     e.credits = priced.credits
-    void this.chargeForUsage(sessionId, e)
+    void this.chargeForUsage(sessionId, e, sandboxId)
+  }
+
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void {
+    if (runtimeMs <= 0) return
+    const { costUsd, credits } = priceSandboxRuntime(runtimeMs)
+    const chargeCredits = creditsEnabled && userId ? credits : 0
+    void this.deps.store
+      .recordSandboxUsage({ userId, sandboxId, runtimeMs, costUsd, credits: chargeCredits })
+      .then((balance) => {
+        if (balance !== null && userId) {
+          this.deps.io.to(`user:${userId}`).emit('wallet_update', { balance })
+        }
+      })
+      .catch((err) => console.error(`[sandbox-usage] 记录失败 sandbox=${sandboxId}:`, err))
   }
 
   /**
@@ -182,7 +211,7 @@ class EnabledCommercial implements Commercial {
    * 扣完做两道后续：推 wallet_update（前端余额实时刷新）；
    * 查会话预算保险丝（到顶 abort 当前 turn）。
    */
-  private async chargeForUsage(sessionId: string, e: UsageReportEvent): Promise<void> {
+  private async chargeForUsage(sessionId: string, e: UsageReportEvent, sandboxId?: string): Promise<void> {
     const { store, io } = this.deps
     try {
       const owner = await store.sessionOwner(sessionId)
@@ -191,6 +220,7 @@ class EnabledCommercial implements Commercial {
       const balance = await store.chargeUsage({
         sessionId,
         userId: owner,
+        sandboxId,
         model: e.model,
         input: e.input,
         output: e.output,

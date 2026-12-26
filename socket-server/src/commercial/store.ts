@@ -13,9 +13,12 @@ export interface WalletInfo {
   grantedTrial: boolean
 }
 
+export type UsageRecordType = 'llm_turn' | 'sandbox_runtime'
+
 export interface UsageCharge {
   sessionId: string
   userId: string
+  sandboxId?: string
   model?: string
   input: number
   output: number
@@ -25,6 +28,24 @@ export interface UsageCharge {
   costUsd: number
   /** 已按倍率换算好的积分(换算规则在 credits.ts,store 只管记账) */
   credits: number
+}
+
+/**
+ * 用户级沙箱运行时长计量（按 user 计一份，不按 session 重复计）。
+ * session_id 为空；credits=0 表示成本由模型倍率统一覆盖，credits>0 时同事务扣钱包。
+ */
+export interface SandboxUsageCharge {
+  userId?: string | null
+  sandboxId: string
+  runtimeMs: number
+  costUsd: number
+  credits: number
+}
+
+export interface UserSandboxUsageSummary {
+  totalRuntimeMs: number
+  totalCostMicros: number
+  totalCredits: number
 }
 
 export interface LedgerEntry {
@@ -62,7 +83,11 @@ export interface CommercialStore {
   getBalance(userId: string): Promise<number>
   /** 扣一轮用量(usage_records + ledger + wallet 原子落账)。返回扣后余额 */
   chargeUsage(rec: UsageCharge): Promise<number>
-  /** 某会话累计已扣积分(会话预算用) */
+  /** 记录一条用户级沙箱运行时长用量；若 credits > 0 且存在真实 userId，原子扣费并返回扣后余额 */
+  recordSandboxUsage(rec: SandboxUsageCharge): Promise<number | null>
+  /** 汇总用户级沙箱计量（供成本看板与对账） */
+  sumUserSandboxUsage(userId?: string | null): Promise<UserSandboxUsageSummary>
+  /** 某会话累计已扣积分(会话预算用，仅统计 llm_turn) */
   sumSessionCredits(sessionId: string): Promise<number>
   recentLedger(userId: string, limit?: number): Promise<LedgerEntry[]>
   createOrder(o: CreditOrder): Promise<void>

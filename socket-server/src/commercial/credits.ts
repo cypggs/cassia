@@ -100,6 +100,28 @@ export function creditsFor(costUsd: number): number {
   return Math.ceil(costUsd * 100 * MARKUP)
 }
 
+/**
+ * 用户级沙箱运行时长估算成本（美元/小时，用于 usage_records 成本对账与看板）。
+ * 2C4G 沙箱参考单价：AGS/E2B 约 $0.05~$0.10/h，默认 $0.05/h，可按实际云账单调整。
+ */
+export const SANDBOX_USD_PER_HOUR = Number(process.env.SANDBOX_USD_PER_HOUR ?? 0.05)
+
+/**
+ * 沙箱时长是否单独额外扣积分（积分/小时）。
+ * 默认 0：沿用「模型倍率（CREDIT_MARKUP=2）统一覆盖沙箱/带宽/通道费」口径，
+ * 不向用户重复扣费；若运营方希望改为按小时显式扣沙箱积分，设 >0 即可按用户计一份扣减。
+ */
+export const SANDBOX_CREDITS_PER_HOUR = Number(process.env.SANDBOX_CREDITS_PER_HOUR ?? 0)
+
+/** 计算一段用户级沙箱运行时长（ms）的成本与积分（按 user 计一份，不按 session 重复计） */
+export function priceSandboxRuntime(runtimeMs: number): { costUsd: number; credits: number } {
+  if (runtimeMs <= 0) return { costUsd: 0, credits: 0 }
+  const hours = runtimeMs / 3_600_000
+  const costUsd = hours * SANDBOX_USD_PER_HOUR
+  const credits = SANDBOX_CREDITS_PER_HOUR > 0 ? Math.ceil(hours * SANDBOX_CREDITS_PER_HOUR) : 0
+  return { costUsd, credits }
+}
+
 /** 事件里的「积分不足」标记 —— 前端凭 code 开充值弹框，不匹配文案 */
 export const CODE_INSUFFICIENT = 'insufficient_credits'
 /** 会话预算到顶 */
