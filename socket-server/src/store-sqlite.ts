@@ -483,7 +483,7 @@ export class SqliteStore implements Store {
       let activeSince = existing?.active_since ?? null
 
       if (input.status === 'running') {
-        if (activeSince == null) activeSince = now
+        if (input.resetActiveSince || activeSince == null) activeSince = now
       } else if (input.status === 'paused' || input.status === 'stopped') {
         if (activeSince != null) {
           totalRuntimeMs += Math.max(0, now - activeSince)
@@ -529,7 +529,7 @@ export class SqliteStore implements Store {
     userId?: string | null,
     nextStatus?: SandboxStatus,
     now = Date.now(),
-  ): Promise<{ deltaMs: number; record?: UserSandboxRecord }> {
+  ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }> {
     const key = userSandboxKey(userId)
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -538,12 +538,13 @@ export class SqliteStore implements Store {
         .get(key) as unknown as UserSandboxRow | undefined
       if (!row) {
         this.db.exec('COMMIT')
-        return { deltaMs: 0 }
+        return { prevTotalMs: 0, deltaMs: 0 }
       }
+      const prevTotalMs = row.total_runtime_ms
       const deltaMs = row.active_since != null ? Math.max(0, now - row.active_since) : 0
       const finalStatus = nextStatus ?? row.status
       const nextActiveSince = finalStatus === 'running' ? now : null
-      const nextTotal = row.total_runtime_ms + deltaMs
+      const nextTotal = prevTotalMs + deltaMs
       this.db
         .prepare(
           `UPDATE user_sandboxes
@@ -555,7 +556,7 @@ export class SqliteStore implements Store {
         .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
         .get(key) as unknown as UserSandboxRow
       this.db.exec('COMMIT')
-      return { deltaMs, record: toUserSandbox(updated) }
+      return { prevTotalMs, deltaMs, record: toUserSandbox(updated) }
     } catch (e) {
       this.db.exec('ROLLBACK')
       throw e

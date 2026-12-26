@@ -113,13 +113,27 @@ export const SANDBOX_USD_PER_HOUR = Number(process.env.SANDBOX_USD_PER_HOUR ?? 0
  */
 export const SANDBOX_CREDITS_PER_HOUR = Number(process.env.SANDBOX_CREDITS_PER_HOUR ?? 0)
 
-/** 计算一段用户级沙箱运行时长（ms）的成本与积分（按 user 计一份，不按 session 重复计） */
-export function priceSandboxRuntime(runtimeMs: number): { costUsd: number; credits: number } {
+/**
+ * 计算一段用户级沙箱运行时长（ms）的成本与积分（按 user 计一份，不按 session 重复计）。
+ *
+ * 传 prevTotalMs 时按累计总时长做差分取整（floor(newTotal * rate) - floor(prevTotal * rate)），
+ * 消除 60s 心跳检查点反复向上取整导致的倍数放大；累计满 1 积分自动进位，跨重启不丢余数。
+ */
+export function priceSandboxRuntime(
+  runtimeMs: number,
+  prevTotalMs?: number,
+  creditsPerHour = SANDBOX_CREDITS_PER_HOUR,
+): { costUsd: number; credits: number } {
   if (runtimeMs <= 0) return { costUsd: 0, credits: 0 }
   const hours = runtimeMs / 3_600_000
   const costUsd = hours * SANDBOX_USD_PER_HOUR
-  const credits = SANDBOX_CREDITS_PER_HOUR > 0 ? Math.ceil(hours * SANDBOX_CREDITS_PER_HOUR) : 0
-  return { costUsd, credits }
+  if (creditsPerHour <= 0) return { costUsd, credits: 0 }
+  if (prevTotalMs !== undefined) {
+    const before = Math.floor((prevTotalMs * creditsPerHour) / 3_600_000)
+    const after = Math.floor(((prevTotalMs + runtimeMs) * creditsPerHour) / 3_600_000)
+    return { costUsd, credits: Math.max(0, after - before) }
+  }
+  return { costUsd, credits: Math.ceil(hours * creditsPerHour) }
 }
 
 /** 事件里的「积分不足」标记 —— 前端凭 code 开充值弹框，不匹配文案 */

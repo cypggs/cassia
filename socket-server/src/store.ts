@@ -46,6 +46,8 @@ export interface UpsertUserSandboxInput {
   status: SandboxStatus
   template?: string
   now?: number
+  /** 重启接回时置 true：从 now 重新起算 active_since，避免把控制面离线窗口计入沙箱时长 */
+  resetActiveSince?: boolean
 }
 
 /**
@@ -94,7 +96,7 @@ export interface CoreStore {
     userId?: string | null,
     nextStatus?: SandboxStatus,
     now?: number,
-  ): Promise<{ deltaMs: number; record?: UserSandboxRecord }>
+  ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }>
   /** 把会话关联到其所属用户的 user_sandboxes 行（幂等） */
   linkSessionSandbox(sessionId: string, userId?: string | null): Promise<void>
   /** 列全部用户沙箱（供存储对账脚本与运维检查） */

@@ -248,7 +248,7 @@ export class PgStore implements Store {
       let activeSince = existing?.active_since == null ? null : num(existing.active_since)
 
       if (input.status === 'running') {
-        if (activeSince == null) activeSince = now
+        if (input.resetActiveSince || activeSince == null) activeSince = now
       } else if (input.status === 'paused' || input.status === 'stopped') {
         if (activeSince != null) {
           totalRuntimeMs += Math.max(0, now - activeSince)
@@ -286,17 +286,18 @@ export class PgStore implements Store {
     userId?: string | null,
     nextStatus?: SandboxStatus,
     now = Date.now(),
-  ): Promise<{ deltaMs: number; record?: UserSandboxRecord }> {
+  ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }> {
     const key = userSandboxKey(userId)
     return this.tx(async (q) => {
       const cur = await q('SELECT * FROM user_sandboxes WHERE id = $1 FOR UPDATE', [key])
-      if (!cur.rows.length) return { deltaMs: 0 }
+      if (!cur.rows.length) return { prevTotalMs: 0, deltaMs: 0 }
       const row = cur.rows[0] as UserSandboxRow
+      const prevTotalMs = num(row.total_runtime_ms)
       const activeSince = row.active_since == null ? null : num(row.active_since)
       const deltaMs = activeSince != null ? Math.max(0, now - activeSince) : 0
       const finalStatus = nextStatus ?? row.status
       const nextActiveSince = finalStatus === 'running' ? now : null
-      const nextTotal = num(row.total_runtime_ms) + deltaMs
+      const nextTotal = prevTotalMs + deltaMs
       const upd = await q(
         `UPDATE user_sandboxes
          SET status = $2, last_active_at = $3, total_runtime_ms = $4, active_since = $5
@@ -304,7 +305,7 @@ export class PgStore implements Store {
          RETURNING *`,
         [key, finalStatus, now, nextTotal, nextActiveSince],
       )
-      return { deltaMs, record: toUserSandbox(upd.rows[0]) }
+      return { prevTotalMs, deltaMs, record: toUserSandbox(upd.rows[0]) }
     })
   }
 

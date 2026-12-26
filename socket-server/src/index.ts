@@ -469,9 +469,27 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive): RuntimeBridge 
   })
   bridge.on('unreachable', () => {
     const sr = sessionRuntimes.get(sessionId)
-    if (sr && sr.bridge === bridge && !u.dormant) {
-      void markUserDormant(u)
+    if (!sr || sr.bridge !== bridge || u.dormant) return
+    // 其他会话还在活跃跑任务时，先探活共享沙箱本身：若沙箱仍健康，只断开本条故障 bridge，
+    // 不误伤同机其他会话；确认沙箱整体不可达再走整机休眠。
+    const otherRunning = [...u.runningSessions].some((sid) => sid !== sessionId)
+    if (otherRunning) {
+      void isRuntimeHealthy(u.handle).then((healthy) => {
+        if (healthy) {
+          console.warn(`[${sessionId}] 单会话 bridge 不可达，但共享沙箱仍健康，仅断开本会话 bridge`)
+          if (sr.bridge === bridge) {
+            sr.bridge = null
+            sr.agentRunning = false
+            u.runningSessions.delete(sessionId)
+          }
+          bridge.close()
+          return
+        }
+        if (!u.dormant) void markUserDormant(u)
+      })
+      return
     }
+    void markUserDormant(u)
   })
   bridge.connect()
   return bridge
@@ -547,7 +565,7 @@ async function ensureUserSandbox(
         existing.lastActive = resumedAt
         existing.runtimeFlushedAt = resumedAt
         existing.clientSockets = activeSocketsForUser(userKey)
-        existing.disconnectedAt = existing.clientSockets.size === 0 ? undefined : undefined
+        existing.disconnectedAt = existing.clientSockets.size === 0 ? resumedAt : undefined
         ensureUserScreen(existing)
         await store.upsertUserSandbox({
           userId: realUserId,
@@ -595,6 +613,7 @@ async function ensureUserSandbox(
             runningSessions: new Set(),
             consoleSessions: new Set(),
             clientSockets: clients,
+            disconnectedAt: clients.size === 0 ? connectedAt : undefined,
           }
           ensureUserScreen(u)
           userSandboxes.set(userKey, u)
@@ -604,6 +623,7 @@ async function ensureUserSandbox(
             status: 'running',
             template: handle.template,
             now: connectedAt,
+            resetActiveSince: true,
           })
           const targets = new Set([...joinedSessionsForUser(userKey), triggerSessionId])
           announceSharedRunning(u, targets)
@@ -646,6 +666,7 @@ async function ensureUserSandbox(
       runningSessions: new Set(),
       consoleSessions: new Set(),
       clientSockets: clients,
+      disconnectedAt: clients.size === 0 ? readyAt : undefined,
     }
     ensureUserScreen(u)
     userSandboxes.set(userKey, u)
@@ -711,13 +732,27 @@ async function ensureSharedRuntime(sessionId: string): Promise<ActiveRuntime> {
 async function flushUserRuntime(u: UserSandboxLive, nextStatus?: 'running' | 'paused' | 'stopped'): Promise<void> {
   const now = Date.now()
   try {
-    const { deltaMs } = await store.flushUserSandboxRuntime(u.userId, nextStatus, now)
+    const { prevTotalMs, deltaMs } = await store.flushUserSandboxRuntime(u.userId, nextStatus, now)
     u.runtimeFlushedAt = now
     if (deltaMs > 0) {
-      commercial.onSandboxRuntime(u.userId, u.handle.sandboxId, deltaMs)
+      commercial.onSandboxRuntime(u.userId, u.handle.sandboxId, deltaMs, prevTotalMs)
     }
   } catch (e) {
     console.warn(`[user:${u.userKey}] 结算沙箱运行时长失败:`, e instanceof Error ? e.message : e)
+  }
+}
+
+async function isRuntimeHealthy(handle: RuntimeHandle): Promise<boolean> {
+  try {
+    const healthUrl = handle.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '/healthz')
+    const r = await fetch(healthUrl, {
+      headers: handle.headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(4000),
+    })
+    return r.ok
+  } catch {
+    return false
   }
 }
 
@@ -1473,9 +1508,10 @@ http.listen(PORT, () => {
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, async () => {
     if (SHARED_SANDBOX) {
-      // 关机不杀共享沙箱：只结算未落账时长并断开全部 bridge，重启后由 user_sandboxes 透明接回
+      // 关机不杀也不 pause 云端沙箱，但在 DB 中把 active_since 结算并清零（status='paused'），
+      // 避免把控制面离线停机窗口错误累加进用户沙箱运行时长；重启 reconnect 后重新起算。
       await Promise.allSettled(
-        [...userSandboxes.values()].filter((u) => !u.dormant).map((u) => flushUserRuntime(u, 'running')),
+        [...userSandboxes.values()].filter((u) => !u.dormant).map((u) => flushUserRuntime(u, 'paused')),
       )
       for (const sr of sessionRuntimes.values()) sr.bridge?.close()
     } else {

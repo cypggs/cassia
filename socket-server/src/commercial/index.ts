@@ -72,7 +72,7 @@ export interface Commercial {
    * 写入 usage_records(record_type='sandbox_runtime')；若配置了显式沙箱费率
    * 则同步扣钱包并推送 wallet_update。开放模式也记录时长对账（不扣积分）。
    */
-  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number, prevTotalMs?: number): void
   /** 注册钱包/收银台/e2e 后门的 socket handlers。Noop 版不注册 */
   registerSocketHandlers(socket: Socket, userId: string | undefined): void
   /** 商业化的 HTTP 路由（waffo webhook）。返回 true 表示已接管 */
@@ -109,9 +109,9 @@ class NoopCommercial implements Commercial {
     return true
   }
   onUsageReport(): void {}
-  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void {
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number, prevTotalMs?: number): void {
     if (runtimeMs <= 0) return
-    const { costUsd } = priceSandboxRuntime(runtimeMs)
+    const { costUsd } = priceSandboxRuntime(runtimeMs, prevTotalMs)
     void this.store
       .recordSandboxUsage({ userId, sandboxId, runtimeMs, costUsd, credits: 0 })
       .catch((e) => console.warn('[usage] 记录沙箱时长失败:', e instanceof Error ? e.message : e))
@@ -192,9 +192,9 @@ class EnabledCommercial implements Commercial {
     void this.chargeForUsage(sessionId, e, sandboxId)
   }
 
-  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number): void {
+  onSandboxRuntime(userId: string | undefined, sandboxId: string, runtimeMs: number, prevTotalMs?: number): void {
     if (runtimeMs <= 0) return
-    const { costUsd, credits } = priceSandboxRuntime(runtimeMs)
+    const { costUsd, credits } = priceSandboxRuntime(runtimeMs, prevTotalMs)
     const chargeCredits = creditsEnabled && userId ? credits : 0
     void this.deps.store
       .recordSandboxUsage({ userId, sandboxId, runtimeMs, costUsd, credits: chargeCredits })

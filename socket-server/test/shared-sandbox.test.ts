@@ -366,3 +366,78 @@ test('pi-extension/file-guard blocks blind cross-session overwrite and cleans up
   assert.equal(allowed, undefined)
   await onResult({ type: 'tool_result', toolCallId: 'call-3', toolName: 'write', input: { path: target }, content: [], isError: false })
 })
+
+test('priceSandboxRuntime cumulative delta prevents 60s flush ceil amplification', () => {
+  // 费率 6 积分/小时（每 10 分钟 1 积分），按 60s 粒度 flush 60 次应精确扣 6 积分而非 60 积分
+  let totalMs = 0
+  let totalCredits = 0
+  for (let i = 0; i < 60; i++) {
+    const { credits } = priceSandboxRuntime(60_000, totalMs, 6)
+    totalCredits += credits
+    totalMs += 60_000
+  }
+  assert.equal(totalCredits, 6)
+})
+
+test('upsertUserSandbox resetActiveSince avoids billing control-plane downtime across restart', async (t) => {
+  const store = new SqliteStore(':memory:')
+  t.after(() => store.close())
+
+  const t0 = 1_700_000_000_000
+  await store.upsertUserSandbox({
+    userId: 'u-down',
+    sandboxId: 'sbx-1',
+    status: 'running',
+    template: 'cassia',
+    now: t0,
+  })
+  // 模拟控制面意外离线 10 分钟后重启 reconnect，resetActiveSince=true 重置起算点
+  const reconnectAt = t0 + 600_000
+  await store.upsertUserSandbox({
+    userId: 'u-down',
+    sandboxId: 'sbx-1',
+    status: 'running',
+    template: 'cassia',
+    now: reconnectAt,
+    resetActiveSince: true,
+  })
+  // 重连后实际运行 30s 暂停，应只计 30s 而非 630s
+  const flushed = await store.flushUserSandboxRuntime('u-down', 'paused', reconnectAt + 30_000)
+  assert.equal(flushed.prevTotalMs, 0)
+  assert.equal(flushed.deltaMs, 30_000)
+  assert.equal(flushed.record?.totalRuntimeMs, 30_000)
+})
+
+test('scripts/migrate-shared-sandbox.mjs runs directly with plain node on legacy SQLite DB', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-cli-mig-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'old.db')
+  const raw = new DatabaseSync(dbPath)
+  raw.exec(`
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, agent_status TEXT NOT NULL, sandbox_id TEXT, user_id TEXT
+    );
+    CREATE TABLE usage_records (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id TEXT NOT NULL, model TEXT,
+      input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_micros INTEGER NOT NULL, credits_charged INTEGER NOT NULL, created_at INTEGER NOT NULL
+    );
+    INSERT INTO sessions VALUES ('s1', 't1', 100, 100, 'stopped', 'sbx-old', NULL);
+    INSERT INTO usage_records VALUES ('u1', 'user1', 's1', 'm', 1, 2, 0, 0, 50, 1, 100);
+  `)
+  raw.close()
+
+  const script = fileURLToPath(new URL('../../scripts/migrate-shared-sandbox.mjs', import.meta.url))
+  const dry = execFileSync(process.execPath, [script, '--db', dbPath, '--dry-run'], { encoding: 'utf8' })
+  assert.match(dry, /dry-run SQLite/)
+  const out1 = execFileSync(process.execPath, [script, '--db', dbPath], { encoding: 'utf8' })
+  assert.match(out1, /新增 user_sandboxes=1/)
+  // 幂等重跑
+  const out2 = execFileSync(process.execPath, [script, '--db', dbPath], { encoding: 'utf8' })
+  assert.match(out2, /新增 user_sandboxes=0/)
+})
