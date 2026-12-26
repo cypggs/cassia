@@ -27,11 +27,27 @@ export interface ConsoleOps {
   consoleClose: (sessionId: string) => void
 }
 
-export function ComputerPanel({ events, sessionId, sandboxShared, onClose, ...consoleOps }: { events: AgentEvent[]; sessionId: string | null; sandboxShared?: boolean; onClose?(): void } & ConsoleOps) {
+export function ComputerPanel({
+  events,
+  sessionId,
+  sandboxShared,
+  stickySharedSandbox,
+  onClose,
+  ...consoleOps
+}: {
+  events: AgentEvent[]
+  sessionId: string | null
+  sandboxShared?: boolean
+  stickySharedSandbox?: SandboxUpdateEvent | null
+  onClose?(): void
+} & ConsoleOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
-  const sandbox = lastSandboxUpdate(events)
-  const isShared = sandbox?.shared ?? sandboxShared ?? false
+  const eventSandbox = lastSandboxUpdate(events)
+  const isShared = eventSandbox?.shared ?? sandboxShared ?? stickySharedSandbox?.shared ?? false
+  // 共享沙箱模式下切换 session 时 events 短暂清空等待 join_session ack，
+  // 用 stickySharedSandbox 稳住同一个 vncUrl，确保 VNC 视图绝不卸载重连。
+  const sandbox = eventSandbox ?? (isShared ? stickySharedSandbox ?? undefined : undefined)
 
   return (
     <div className="panel computer">
@@ -216,7 +232,7 @@ function TerminalView({
     }
   }, [events, ready])
 
-  return <div className="term-host" ref={hostRef} />
+  return <div className="term-host" data-persistent-view="terminal" ref={hostRef} />
 }
 
 function terminalDetail(e: ToolUsedEvent): TerminalDetail | null {
@@ -351,7 +367,7 @@ function ConsoleView({
     if (active && ready && sessionId && startedForRef.current !== sessionId) start()
   }, [active, ready, sessionId, start])
 
-  return <div className="term-host" ref={hostRef} />
+  return <div className="term-host" data-persistent-view="console" ref={hostRef} />
 }
 
 type ScreenState = 'connecting' | 'connected' | 'disconnected'
@@ -512,39 +528,37 @@ function ScreenView({ vncUrl, status }: { vncUrl?: string; status?: string }) {
   const vnc = useVnc(vncUrl, status)
   const [expanded, setExpanded] = useState(false)
 
-  if (!vncUrl) {
-    return (
-      <div className="empty">
-        <p>{t('screen.emptyTitle')}</p>
-        <p className="dim">{t('screen.emptyBody')}</p>
-      </div>
-    )
-  }
-
   return (
-    <div className="screen-wrap">
-      <div className="screen-bar">
-        <span className={`dot ${status === 'paused' ? 'paused' : vnc.state}`} />
-        <ScreenStatusText status={status} state={vnc.state} />
-        <button
-          className="screen-expand"
-          onClick={() => setExpanded(true)}
-          disabled={vnc.state !== 'connected'}
-          title={t('screen.expandTitle')}
-        >
-          {t('screen.expand')}
-        </button>
-        <button
-          className={vnc.viewOnly ? 'takeover' : 'takeover on'}
-          onClick={() => vnc.setViewOnly(!vnc.viewOnly)}
-          disabled={vnc.state !== 'connected'}
-          title={vnc.viewOnly ? t('screen.takeoverTitle') : t('screen.releaseTitle')}
-        >
-          {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
-        </button>
-      </div>
-      <div className="screen-host" ref={vnc.hostRef} />
-      {expanded && (
+    <div className="screen-wrap" data-persistent-view="screen">
+      {!vncUrl ? (
+        <div className="empty">
+          <p>{t('screen.emptyTitle')}</p>
+          <p className="dim">{t('screen.emptyBody')}</p>
+        </div>
+      ) : (
+        <div className="screen-bar">
+          <span className={`dot ${status === 'paused' ? 'paused' : vnc.state}`} />
+          <ScreenStatusText status={status} state={vnc.state} />
+          <button
+            className="screen-expand"
+            onClick={() => setExpanded(true)}
+            disabled={vnc.state !== 'connected'}
+            title={t('screen.expandTitle')}
+          >
+            {t('screen.expand')}
+          </button>
+          <button
+            className={vnc.viewOnly ? 'takeover' : 'takeover on'}
+            onClick={() => vnc.setViewOnly(!vnc.viewOnly)}
+            disabled={vnc.state !== 'connected'}
+            title={vnc.viewOnly ? t('screen.takeoverTitle') : t('screen.releaseTitle')}
+          >
+            {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
+          </button>
+        </div>
+      )}
+      <div className={vncUrl ? 'screen-host' : 'screen-host off'} data-persistent-host="vnc" ref={vnc.hostRef} />
+      {expanded && vncUrl && (
         <ScreenModal
           vncUrl={vncUrl}
           status={status}

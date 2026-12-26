@@ -135,6 +135,14 @@ function Workspace({
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<PendingFile[]>([])
   const pickerRef = useRef<HTMLInputElement>(null)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+  const [sendingToMain, setSendingToMain] = useState(false)
+  const [summaryToast, setSummaryToast] = useState<{
+    text: string
+    mainSessionId?: string
+    eventId?: string
+    isError?: boolean
+  } | null>(null)
 
   // ── 三栏布局：折叠态 + 两条可拖分隔条 ──
   // 列宽存在 .layout 的内联 CSS 变量里（--side-w / --right-w），
@@ -279,6 +287,60 @@ function Workspace({
   const running = os.status === 'running'
   const readyAttachments = files.filter((f) => f.status === 'done' && f.attachment)
   const uploading = files.some((f) => f.status === 'uploading')
+  const activeSession = os.sessions.find((s) => s.id === os.sessionId)
+  const hasChatMessages = os.events.some((e) => e.type === 'chat')
+  const showMainSide = os.features.mainSideChat && os.sessions.some((s) => s.kind === 'main')
+
+  const focusComposer = useCallback(() => {
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }, [])
+
+  /** 一键新建旁聊 → 自动关闭移动端抽屉并直达输入框 */
+  const handleNewSide = useCallback(() => {
+    setMobileSide(false)
+    os.newSession(() => {
+      focusComposer()
+    })
+  }, [os, focusComposer])
+
+  /** 旁聊结论一键发回主聊天 */
+  const handleSendToMain = useCallback(async () => {
+    if (!activeSession || activeSession.kind !== 'side' || sendingToMain) return
+    setSendingToMain(true)
+    try {
+      const res = await os.sendToMain(activeSession.id)
+      if (res.ok && res.mainSessionId) {
+        setSummaryToast({
+          text: t('chat.sentToMainToast'),
+          mainSessionId: res.mainSessionId,
+          eventId: res.eventId,
+        })
+      } else {
+        setSummaryToast({
+          text: res.error ? `${t('chat.sendToMainFailed')}: ${res.error}` : t('chat.sendToMainFailed'),
+          isError: true,
+        })
+      }
+    } finally {
+      setSendingToMain(false)
+    }
+  }, [activeSession, sendingToMain, os, t])
+
+  useEffect(() => {
+    if (!summaryToast) return
+    const timer = setTimeout(() => setSummaryToast(null), 6500)
+    return () => clearTimeout(timer)
+  }, [summaryToast])
+
+  const activeSessionLabel = activeSession
+    ? activeSession.kind === 'main'
+      ? activeSession.title === '主聊天' || activeSession.title === 'Main Chat'
+        ? t('nav.mainChat')
+        : activeSession.title
+      : showMainSide && activeSession.title === '新任务'
+        ? t('nav.untitledSide')
+        : activeSession.title
+    : ''
 
   function pick(selected: FileList | File[] | null) {
     if (!selected?.length) return
@@ -340,15 +402,22 @@ function Workspace({
         sessions={os.sessions}
         current={os.sessionId}
         connected={os.connected}
+        mainSideChat={os.features.mainSideChat}
         onOpen={(id) => {
           // 手机上点完会话就收起抽屉，露出对话
           setMobileSide(false)
           os.openSession(id)
         }}
-        onNew={os.newSession}
+        onOpenHit={(sid, eventId) => {
+          setMobileSide(false)
+          os.openSession(sid, eventId)
+        }}
+        onNew={handleNewSide}
         onRename={os.renameSession}
         onPin={os.togglePin}
+        onArchive={os.archiveSession}
         onDelete={os.deleteSession}
+        onSearch={os.searchMessages}
         user={user}
         onSignOut={onSignOut}
         balance={os.wallet?.balance}
@@ -387,7 +456,8 @@ function Workspace({
             ☰
           </button>
           <span className="mb-brand">
-            Cassia <i className={os.connected ? 'led on' : 'led'} title={os.connected ? t('nav.connected') : t('nav.disconnected')} />
+            {activeSessionLabel ? activeSessionLabel : 'Cassia'}{' '}
+            <i className={os.connected ? 'led on' : 'led'} title={os.connected ? t('nav.connected') : t('nav.disconnected')} />
           </span>
           <button
             className={mobilePc ? 'mb-btn on' : 'mb-btn'}
@@ -400,8 +470,54 @@ function Workspace({
             🖥️
           </button>
         </div>
+
+        {showMainSide && activeSession && (
+          <div className="session-bar" data-session-bar-kind={activeSession.kind ?? 'side'}>
+            <span className={`kind-pill ${activeSession.kind === 'main' ? 'main' : 'side'}`}>
+              {activeSession.kind === 'main' ? `✦ ${t('nav.kindMain')}` : `↳ ${t('nav.kindSide')}`}
+            </span>
+            <span className="session-bar-title" title={activeSessionLabel}>
+              {activeSessionLabel}
+            </span>
+            {activeSession.archived && (
+              <span className="session-bar-archived">
+                <span className="hit-archived">{t('nav.archivedBadge')}</span>
+                <button
+                  className="session-bar-btn"
+                  onClick={() => os.archiveSession(activeSession.id, false)}
+                >
+                  ↩ {t('nav.unarchive')}
+                </button>
+              </span>
+            )}
+            {activeSession.kind === 'side' && (
+              <button
+                className="send-main-btn"
+                data-action="send-to-main"
+                onClick={() => void handleSendToMain()}
+                disabled={sendingToMain || !hasChatMessages}
+                title={t('chat.sendToMainTitle')}
+              >
+                ↗ {sendingToMain ? t('chat.sendingToMain') : t('chat.sendToMain')}
+              </button>
+            )}
+          </div>
+        )}
+
+        {showMainSide && activeSession?.archived && (
+          <div className="archived-banner">
+            <span>{t('chat.archivedHint')}</span>
+          </div>
+        )}
+
         <div className="panel-body">
-          <Timeline events={os.events} sessionId={os.sessionId} />
+          <Timeline
+            events={os.events}
+            sessionId={os.sessionId}
+            highlightEventId={os.highlightEventId}
+            onClearHighlight={os.clearHighlight}
+            onOpenSession={(sid) => os.openSession(sid)}
+          />
         </div>
         <div className="composer">
           {files.length > 0 && (
@@ -424,6 +540,7 @@ function Workspace({
             </div>
           )}
           <textarea
+            ref={composerRef}
             value={draft}
             placeholder={
               running ? t('composer.steerPlaceholder') : t('composer.goalPlaceholder')
@@ -484,7 +601,8 @@ function Workspace({
       <ComputerPanel
         events={os.events}
         sessionId={os.sessionId}
-        sandboxShared={os.sessions.find((s) => s.id === os.sessionId)?.sandboxShared}
+        sandboxShared={activeSession?.sandboxShared ?? os.features.sharedSandbox}
+        stickySharedSandbox={os.stickySharedSandbox}
         onClose={() => setMobilePc(false)}
         subscribeConsole={os.subscribeConsole}
         consoleStart={os.consoleStart}
@@ -495,6 +613,22 @@ function Workspace({
 
       {checkoutToast && <div className="toast">{t('recharge.successToast')}</div>}
       {loadErrorToast && <div className="toast">{t('error.loadSession')}</div>}
+      {summaryToast && (
+        <div className={summaryToast.isError ? 'toast toast-err' : 'toast'} role="status">
+          <span>{summaryToast.text}</span>
+          {summaryToast.mainSessionId && (
+            <button
+              className="toast-action"
+              onClick={() => {
+                os.openSession(summaryToast.mainSessionId!, summaryToast.eventId)
+                setSummaryToast(null)
+              }}
+            >
+              {t('chat.viewMain')} →
+            </button>
+          )}
+        </div>
+      )}
       {(mobileSide || mobilePc) && (
         <div
           className="drawer-backdrop"

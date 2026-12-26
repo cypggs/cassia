@@ -3,7 +3,7 @@
 import { memo, useEffect, useRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { AgentEvent, PlanTask, PlanUpdateEvent, ToolUsedEvent } from '@cassia/shared'
+import type { AgentEvent, ChatOrigin, PlanTask, PlanUpdateEvent, ToolUsedEvent } from '@cassia/shared'
 import { downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n } from '@/lib/i18n'
 
@@ -16,19 +16,47 @@ import { useI18n } from '@/lib/i18n'
  * 同一个 actionId 的多条事件折叠成一行，状态原地变化，
  * 否则一个跑 30 秒的命令会刷出几十条重复气泡。
  */
-export function Timeline({ events, sessionId }: { events: AgentEvent[]; sessionId: string | null }) {
+export function Timeline({
+  events,
+  sessionId,
+  highlightEventId,
+  onClearHighlight,
+  onOpenSession,
+}: {
+  events: AgentEvent[]
+  sessionId: string | null
+  highlightEventId?: string | null
+  onClearHighlight?(): void
+  onOpenSession?(sessionId: string): void
+}) {
   const { t } = useI18n()
+  const rootRef = useRef<HTMLDivElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [events.length])
 
   const rows = collapse(events)
   const live = lastLiveStatus(events)
   const plan = lastPlan(events)
 
+  // 跨聊搜索命中定位：滚动到目标消息并高亮 3 秒
+  useEffect(() => {
+    if (!highlightEventId || !rootRef.current) return
+    const target = rootRef.current.querySelector<HTMLElement>(
+      `[data-event-id="${CSS.escape(highlightEventId)}"]`,
+    )
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    const timer = setTimeout(() => onClearHighlight?.(), 3200)
+    return () => clearTimeout(timer)
+  }, [highlightEventId, rows.length, onClearHighlight])
+
+  // 普通新消息到达自动滚到底部（搜索跳转定位时不抢滚动）
+  useEffect(() => {
+    if (highlightEventId) return
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [events.length, highlightEventId])
+
   return (
-    <div className="timeline">
+    <div className="timeline" ref={rootRef}>
       {plan && <PlanCard plan={plan} planLabel={t('timeline.plan')} />}
       {rows.length === 0 && (
         <div className="empty">
@@ -39,9 +67,24 @@ export function Timeline({ events, sessionId }: { events: AgentEvent[]; sessionI
 
       {rows.map((e) => {
         if (e.type === 'chat') {
+          const isHit = highlightEventId === e.id
           return (
-            <div key={e.id} className={e.sender === 'user' ? 'row user' : 'row assistant'}>
+            <div
+              key={e.id}
+              data-event-id={e.id}
+              className={[
+                'row',
+                e.sender === 'user' ? 'user' : 'assistant',
+                e.origin ? 'from-origin' : '',
+                isHit ? 'hit-highlight' : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
               <div className="bubble">
+                {e.origin && (
+                  <OriginBadge origin={e.origin} onOpenSession={onOpenSession} />
+                )}
                 {e.sender === 'user' ? (
                   e.content
                 ) : (
@@ -108,6 +151,35 @@ export function Timeline({ events, sessionId }: { events: AgentEvent[]; sessionI
         </div>
       )}
       <div ref={endRef} />
+    </div>
+  )
+}
+
+function OriginBadge({
+  origin,
+  onOpenSession,
+}: {
+  origin: ChatOrigin
+  onOpenSession?(sessionId: string): void
+}) {
+  const { t } = useI18n()
+  if (origin.kind === 'side_summary') {
+    const label = `${t('chat.originSidePrefix')} ${origin.sourceTitle ?? origin.sourceSessionId ?? ''}`
+    if (origin.sourceSessionId && onOpenSession) {
+      return (
+        <button
+          className="bubble-origin clickable"
+          onClick={() => onOpenSession(origin.sourceSessionId!)}
+        >
+          ↗ {label}
+        </button>
+      )
+    }
+    return <div className="bubble-origin">↗ {label}</div>
+  }
+  return (
+    <div className="bubble-origin">
+      {origin.kind === 'scheduled' ? `⏱ ${t('chat.originScheduled')}` : `⚡ ${t('chat.originProactive')}`}
     </div>
   )
 }
