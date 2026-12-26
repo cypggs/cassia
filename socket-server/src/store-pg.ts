@@ -308,11 +308,11 @@ export class PgStore implements Store {
     return (res.rowCount ?? 0) > 0
   }
 
-  /** events 外键是 ON DELETE CASCADE，删会话一行就够；MAIN_SIDE_CHAT=1 时拒绝删 main */
+  /** events 外键是 ON DELETE CASCADE，删会话一行就够；按持久化 kind='main' 无条件拒绝删除 */
   async deleteSession(id: string): Promise<boolean> {
     const cur = await this.pool.query('SELECT kind FROM sessions WHERE id = $1', [id])
     if (!cur.rows.length) return false
-    if (isMainSideChat() && cur.rows[0].kind === 'main') return false
+    if (cur.rows[0].kind === 'main') return false
     const res = await this.pool.query('DELETE FROM sessions WHERE id = $1', [id])
     return (res.rowCount ?? 0) > 0
   }
@@ -838,5 +838,6 @@ function toSummary(r: SessionRow): SessionSummary {
     pinned: r.pinned_at != null,
     archivedAt: r.archived_at == null ? undefined : num(r.archived_at),
     archived: r.archived_at != null,
+    ...(kind === 'main' ? { protected: true } : {}),
   }
 }

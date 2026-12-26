@@ -153,7 +153,7 @@ export interface CoreStore {
   setPinned(id: string, pinned: boolean): Promise<void>
   /** 归档/取消归档旁聊。main session 不可归档（返回 false） */
   setArchived(id: string, archived: boolean): Promise<boolean>
-  /** 删会话;事件随外键级联删除。MAIN_SIDE_CHAT=1 时 main session 不可删除（返回 false） */
+  /** 删会话;事件随外键级联删除。按持久化 kind='main' 无条件拒绝删除（即使 MAIN_SIDE_CHAT=0） */
   deleteSession(id: string): Promise<boolean>
   /** 跨聊关键词搜索全部会话消息（及会话标题），按 userId 严格隔离 */
   searchMessages(opts: SearchMessagesOptions): Promise<SearchHit[]>

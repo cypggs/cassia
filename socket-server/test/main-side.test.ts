@@ -124,10 +124,26 @@ test('SqliteStore enforces unique main per user, protects main from delete/archi
   assert.equal(await store.getSession(s1.id), undefined)
   assert.ok(await store.getSession(m1.id))
 
-  // 回滚开关 MAIN_SIDE_CHAT=0：隐藏 kind 字段
+  // 回滚开关 MAIN_SIDE_CHAT=0：隐藏 kind 字段，但持久化 kind='main' 的保护位与不可删/不可归档约束依然生效；
+  // 再次打开 MAIN_SIDE_CHAT=1 时原 main ID 与全部历史事件完整保留
   process.env.MAIN_SIDE_CHAT = '0'
-  const rolledBack = await store.getSession(s2.id)
-  assert.equal(rolledBack?.kind, undefined)
+  const rolledBackSide = await store.getSession(s2.id)
+  const rolledBackMain = await store.getSession(m1.id)
+  assert.equal(rolledBackSide?.kind, undefined)
+  assert.equal(rolledBackSide?.protected, undefined)
+  assert.equal(rolledBackMain?.kind, undefined)
+  assert.equal(rolledBackMain?.protected, true)
+  assert.equal(await store.deleteSession(m1.id), false)
+  assert.equal(await store.setArchived(m1.id, true), false)
+  assert.equal(await store.deleteSession(s2.id), true)
+
+  process.env.MAIN_SIDE_CHAT = '1'
+  const restoredMain = await store.ensureMainSession('user-a')
+  assert.equal(restoredMain.id, m1.id)
+  assert.equal(restoredMain.kind, 'main')
+  const restoredEvents = await store.eventsSince(m1.id)
+  assert.equal(restoredEvents.length, 1)
+  assert.equal(restoredEvents[0].id, 'ev-m1-u1')
 })
 
 test('SqliteStore migrates pre-Stage-2 legacy DB without losing sessions and keeps old sessions as side', async (t) => {
@@ -347,9 +363,17 @@ test('PgStore issues consistent main/side, archive, delete-guard, and search SQL
   assert.equal(main.kind, 'main')
   assert.ok(queries.some((q) => q.sql.includes("ON CONFLICT (user_id) WHERE kind = 'main' AND user_id IS NOT NULL DO NOTHING")))
 
-  // main 不可归档/不可删除
+  // main 不可归档/不可删除（即使关闭 MAIN_SIDE_CHAT=0 依然按持久化 kind 拦截）
   assert.equal(await pgStore.setArchived('pg-main-1', true), false)
   assert.equal(await pgStore.deleteSession('pg-main-1'), false)
+  const prevFlag = process.env.MAIN_SIDE_CHAT
+  process.env.MAIN_SIDE_CHAT = '0'
+  try {
+    assert.equal(await pgStore.deleteSession('pg-main-1'), false)
+  } finally {
+    if (prevFlag === undefined) delete process.env.MAIN_SIDE_CHAT
+    else process.env.MAIN_SIDE_CHAT = prevFlag
+  }
   assert.equal(await pgStore.setArchived('pg-side-1', true), true)
   assert.equal(await pgStore.deleteSession('pg-side-1'), true)
 

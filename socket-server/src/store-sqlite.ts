@@ -598,7 +598,8 @@ export class SqliteStore implements Store {
       | { kind: SessionKind }
       | undefined
     if (!row) return false
-    if (isMainSideChat() && row.kind === 'main') return false
+    // 按持久化 kind 无条件保护 main session，避免关闭 MAIN_SIDE_CHAT=0 期间误删主聊导致数据丢失
+    if (row.kind === 'main') return false
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id)
     const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
     return Number(res.changes ?? 0) > 0
@@ -1110,5 +1111,6 @@ function toSummary(r: SessionRow): SessionSummary {
     pinned: r.pinned_at != null,
     archivedAt: r.archived_at ?? undefined,
     archived: r.archived_at != null,
+    ...(kind === 'main' ? { protected: true } : {}),
   }
 }

@@ -1363,7 +1363,7 @@ io.on('connection', (socket) => {
 
   /**
    * 删会话：
-   *   - MAIN_SIDE_CHAT=1 时，main session 不可删除（直接拒绝并返回 false）；
+   *   - 按持久化 kind='main' / protected 无条件禁止删除主聊天（即使 MAIN_SIDE_CHAT=0 也不允许误删）；
    *   - SHARED_SANDBOX=1：仅终止本会话的 pi 进程与 Console PTY，**保留用户的共享沙箱与文件**；
    *   - SHARED_SANDBOX=0：直接 kill 本会话独占的沙箱。
    */
@@ -1371,7 +1371,7 @@ io.on('connection', (socket) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.(false)
     const target = await store.getSession(p.sessionId)
     if (!target) return ack?.(false)
-    if (MAIN_SIDE_CHAT && target.kind === 'main') return ack?.(false)
+    if (target.kind === 'main' || target.protected) return ack?.(false)
 
     if (SHARED_SANDBOX) {
       const sr = sessionRuntimes.get(p.sessionId)

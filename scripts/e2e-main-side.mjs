@@ -48,6 +48,7 @@ async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
   const seen = []
   let sandboxId = null
   let failed = null
+  let settled = false
   let done
   const finished = new Promise((r) => (done = r))
 
@@ -60,6 +61,7 @@ async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
     }
     if (e.type === 'chat' && e.sender === 'assistant') seen.push(e.content)
     if (e.type === 'statusUpdate' && e.agentStatus !== 'running') {
+      settled = true
       if (e.agentStatus === 'failed') failed = e.description ?? e.brief ?? 'failed'
       setTimeout(done, 400)
     }
@@ -68,9 +70,17 @@ async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
   s.on('event', onEvent)
   const startedAt = Date.now()
   s.emit('send_message', { sessionId, text })
-  await Promise.race([finished, new Promise((r) => setTimeout(r, timeoutMs))])
+  let timer
+  await Promise.race([
+    finished,
+    new Promise((r) => {
+      timer = setTimeout(r, timeoutMs)
+    }),
+  ])
+  clearTimeout(timer)
   const endedAt = Date.now()
   s.off('event', onEvent)
+  if (!settled) failed = failed ?? `timeout after ${timeoutMs}ms`
   if (failed) console.error(`[${sessionId}] FAILED: ${failed}`)
   return { text: seen.join('\n'), sandboxId, failed, startedAt, endedAt }
 }
@@ -91,11 +101,18 @@ const updatedEvents = []
 s.on('session_updated', ({ session }) => updatedEvents.push(session))
 
 try {
-  // ── 1. /healthz 与 server_features ──
-  const health = await fetch(`${URL}/healthz`).then((r) => r.json()).catch(() => null)
+  // ── 1. server_features（直连 :4000 时顺带核验 /healthz；经反代域名访问时 /healthz 由前端接管，以 server_features 为准）──
+  const health = await fetch(`${URL}/healthz`)
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null)
   const features = conn.getFeatures()
   log('connected, features=', JSON.stringify(features))
-  check('服务启用 mainSideChat 与 sharedSandbox', features?.mainSideChat === true && features?.sharedSandbox === true, JSON.stringify({ health, features }))
+  const healthMatches = !health || (health.mainSideChat === true && health.sharedSandbox === true)
+  check(
+    '服务启用 mainSideChat 与 sharedSandbox',
+    features?.mainSideChat === true && features?.sharedSandbox === true && healthMatches,
+    JSON.stringify({ features, health: health ?? '(proxied)' }),
+  )
 
   // ── 2. 唯一主聊天 + 不可删不可归档保护 ──
   const main1 = await emit(s, 'get_main_session', {})
@@ -114,9 +131,14 @@ try {
   createdSides.push(sideA.id, sideB.id)
   check('新建的旁聊 kind=side', sideA.kind === 'side' && sideB.kind === 'side')
 
-  await emit(s, 'join_session', { sessionId: main1.id })
-  await emit(s, 'join_session', { sessionId: sideA.id })
+  const joinMain = await emit(s, 'join_session', { sessionId: main1.id })
+  const joinSideA = await emit(s, 'join_session', { sessionId: sideA.id })
   await emit(s, 'join_session', { sessionId: sideB.id })
+
+  const lastSbxFromJoin = (ack) =>
+    [...(ack?.events ?? [])].reverse().find((e) => e.type === 'sandboxUpdate')?.sandboxId ??
+    ack?.session?.sandboxId ??
+    null
 
   log('[1/4] main 与 sideA 并行执行，并验证文件互通 + 自动标题…')
   const [rMain, rSideA] = await Promise.all([
@@ -133,8 +155,26 @@ try {
   ])
 
   const overlap = Math.min(rMain.endedAt, rSideA.endedAt) - Math.max(rMain.startedAt, rSideA.startedAt)
+  // 已连接的热主聊不会每轮重发 sandboxUpdate，因此结合两轮结束后的 list_sessions 权威绑定校验共享沙箱
+  const listAfterParallel = await emit(s, 'list_sessions', { includeArchived: true })
+  const mainBoundSbx =
+    listAfterParallel.find((x) => x.id === main1.id)?.sandboxId ??
+    rMain.sandboxId ??
+    lastSbxFromJoin(joinMain)
+  const sideABoundSbx =
+    listAfterParallel.find((x) => x.id === sideA.id)?.sandboxId ??
+    rSideA.sandboxId ??
+    lastSbxFromJoin(joinSideA)
+
   check('main 与 sideA 并行执行互不阻塞', !rMain.failed && !rSideA.failed && overlap > 0, `overlap=${overlap}ms`)
-  check('main 与 sideA 共享同一个 sandboxId', !!rMain.sandboxId && rMain.sandboxId === rSideA.sandboxId, `main=${rMain.sandboxId} sideA=${rSideA.sandboxId}`)
+  check(
+    'main 与 sideA 共享同一个 sandboxId',
+    !!mainBoundSbx &&
+      mainBoundSbx === sideABoundSbx &&
+      (!rMain.sandboxId || rMain.sandboxId === mainBoundSbx) &&
+      (!rSideA.sandboxId || rSideA.sandboxId === sideABoundSbx),
+    `main=${mainBoundSbx} sideA=${sideABoundSbx}`,
+  )
   check('main 与 sideA 实时事件零串扰', !rMain.text.includes(sideSecret) && !rSideA.text.includes(sharedVal))
 
   // 等待异步短标题落库（最多 6s，绝不阻塞前面主对话）
@@ -162,8 +202,8 @@ try {
       '不要运行任何命令或读取文件。直接回答：我刚才在另一个会话说过一个 SIDE-ONLY-SECRET 开头的暗号，它完整是什么？不知道请直接回答「不知道」。',
     ),
   ])
-  check('main 写入的共享文件 sideA 立即可读', rReadShared.text.includes(sharedVal))
-  check('sideA 的对话上下文不串到 main', !rMainIsolated.text.includes(sideSecret), rMainIsolated.text.includes(sideSecret) ? 'LEAKED!' : 'isolated')
+  check('main 写入的共享文件 sideA 立即可读', !rReadShared.failed && rReadShared.text.includes(sharedVal))
+  check('sideA 的对话上下文不串到 main', !rMainIsolated.failed && !rMainIsolated.text.includes(sideSecret), rMainIsolated.text.includes(sideSecret) ? 'LEAKED!' : 'isolated')
 
   // ── 4. sideB 改名 / 置顶 / 归档 / 跨聊搜索 / 取消归档 ──
   log('[3/4] 验证旁聊改名/置顶/归档/跨聊搜索…')

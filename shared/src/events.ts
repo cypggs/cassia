@@ -227,6 +227,8 @@ export interface SessionSummary {
   archivedAt?: number
   /** 归档布尔便捷位（与 archivedAt 同步） */
   archived?: boolean
+  /** 持久化主聊天保护位（即使 MAIN_SIDE_CHAT=0 仍不可删除/归档，防回滚期误删主聊） */
+  protected?: boolean
 }
 
 /** 跨聊关键词搜索命中项（点击直接跳转会话并定位消息） */

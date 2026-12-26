@@ -126,6 +126,7 @@ export function TaskList({
   const renderSideRow = (s: SessionSummary, isArchived = false) => {
     const label = displayTitle(s)
     const ts = s.lastActivity || s.updatedAt
+    const isProtectedMain = s.kind === 'main' || s.protected === true
     return (
       <div
         key={s.id}
@@ -137,7 +138,10 @@ export function TaskList({
         className={['task', s.id === current && 'on', isArchived && 'archived'].filter(Boolean).join(' ')}
         title={label}
         onClick={() => onOpen(s.id)}
-        onKeyDown={(e) => e.key === 'Enter' && onOpen(s.id)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key === 'Enter') onOpen(s.id)
+        }}
       >
         <span className={`state ${s.agentStatus}`} />
         {editingId === s.id ? (
@@ -148,8 +152,16 @@ export function TaskList({
             onFocus={(e) => e.target.select()}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') commitRename(s.id, e.currentTarget.value)
-              if (e.key === 'Escape') setEditingId(null)
+              // 阻止按键冒泡到整行 role="button"，避免按 Enter 误触发 onOpen 切会话/关抽屉
+              e.stopPropagation()
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitRename(s.id, e.currentTarget.value)
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setEditingId(null)
+              }
             }}
             onBlur={(e) => commitRename(s.id, e.target.value)}
           />
@@ -185,7 +197,7 @@ export function TaskList({
             >
               ✎
             </button>
-            {mainSideChat && (
+            {mainSideChat && !isProtectedMain && (
               <button
                 className="task-act"
                 title={isArchived ? t('nav.unarchive') : t('nav.archive')}
@@ -195,14 +207,16 @@ export function TaskList({
                 {isArchived ? '↩' : '📦'}
               </button>
             )}
-            <button
-              className="task-act danger"
-              title={t('nav.delete')}
-              aria-label={t('nav.delete')}
-              onClick={() => setConfirming(s)}
-            >
-              ×
-            </button>
+            {!isProtectedMain && (
+              <button
+                className="task-act danger"
+                title={t('nav.delete')}
+                aria-label={t('nav.delete')}
+                onClick={() => setConfirming(s)}
+              >
+                ×
+              </button>
+            )}
           </span>
         </span>
       </div>

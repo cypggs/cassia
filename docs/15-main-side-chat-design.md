@@ -85,3 +85,4 @@
 
 - **开关**：`MAIN_SIDE_CHAT=1`（默认开启）。
 - **回滚**：在 `.env.production` 设 `MAIN_SIDE_CHAT=0` 并重启 `cassia-socket`（`systemctl restart cassia-socket`）。控制面通过 `server_features` 通知前端自动回退平铺会话列表，**无需重建前端、无需回滚数据库或沙箱镜像**。
+- **无损保护**：即使在 `MAIN_SIDE_CHAT=0` 回滚期间，控制面与存储层（SQLite / PG）仍按持久化 `kind='main'` 无条件拦截删除/归档（`SessionSummary.protected = true`，平铺 UI 同步隐藏主聊删除按钮），再次切回 `MAIN_SIDE_CHAT=1` 时原 `main` ID 与全部历史事件完整保留。
