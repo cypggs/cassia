@@ -63,13 +63,26 @@ for (let i = 0; i < 60; i++) {
   await new Promise((r) => setTimeout(r, 400))
 }
 
-async function runTask(s, sessionId, text) {
+async function runTask(s, sessionId, text, allowDeleteTokens = []) {
   const events = []
   let done
   const finished = new Promise((r) => (done = r))
   const handler = ({ sessionId: sid, event: e }) => {
     if (sid !== sessionId) return
     events.push(e)
+    if (
+      e.type === 'approvalUpdate' &&
+      e.status === 'pending' &&
+      e.spec?.category === 'delete_file' &&
+      allowDeleteTokens.some((tok) => e.spec.target?.includes(tok))
+    ) {
+      s.emit('approval_decision', {
+        sessionId,
+        approvalId: e.approvalId,
+        decision: 'approve',
+        specHash: e.spec.specHash,
+      })
+    }
     if (e.type === 'statusUpdate' && e.agentStatus !== 'running') setTimeout(done, 500)
   }
   s.on('event', handler)
@@ -139,6 +152,7 @@ try {
     s,
     sessB.id,
     '用 bash 执行：cat ~/dormant-marker.txt && rm -f ~/dormant-marker.txt。把看到的内容原样告诉我。',
+    ['dormant-marker.txt'],
   )
   const sb2 = [...ev2].reverse().find((e) => e.type === 'sandboxUpdate' && e.status === 'running')
   results.sameId = !!results.sandboxId && sb2?.sandboxId === results.sandboxId
