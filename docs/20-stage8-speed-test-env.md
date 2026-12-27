@@ -9,6 +9,12 @@
 
 广州测试站当前使用 [rootless Podman 本地沙箱](21-local-sandbox.md)。原 AGS 测试实例已暂停。下方为第一次部署的历史基线。新版探针从发送消息开始计时，并通过分段 printf 排除终端输入回显，不能直接与旧探针数值相除。
 
+## 测试站右栏改动
+
+桌面端通过右上角的 `»` 收起电脑面板，通过右边缘的 `«` 展开。四个常用标签旁的「更多」在窄栏显示为省略号。安装 Playwright 及 Chromium 后可运行 `WEB_URL=https://cassiatest.cypggs.com node scripts/verify-computer-panel.mjs`，脚本隔离 Socket.IO，不读写在线会话。
+
+测试站的 `cassia-web` 使用 systemd 覆盖文件 `40-cas288-panel.conf` 单独挂载前端构建，保留 main 的原始构建。回退前端或合并后切回常规构建时，先确认主目录已有可用的 `.next`，再移除 `/etc/systemd/system/cassia-web.service.d/40-cas288-panel.conf`，执行 `sudo systemctl daemon-reload` 与 `sudo systemctl restart cassia-web`。这一步无需改动 socket 服务或沙箱。
+
 ## 0. 实测结论（2026-12-27，观测点 = 广州测试机，方法 = scripts/perf-probe.mjs，3 次中位）
 
 | 指标 | 生产 cassia.cypggs.com | 测试 cassiatest.cypggs.com | 改善 |

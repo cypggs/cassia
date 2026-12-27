@@ -29,7 +29,9 @@ html, body {
   display: grid;
   /* 列宽由 CSS 变量驱动：拖动分隔条时 JS 写入 --side-w/--right-w，
      未拖动时用默认值（与改动前的行为完全一致） */
-  grid-template-columns: var(--side-w, clamp(220px, 22vw, 260px)) minmax(0, 1fr) var(--right-w, minmax(0, 1fr));
+  --left-track: var(--side-w, clamp(220px, 22vw, 260px));
+  --right-track: var(--right-w, minmax(0, 1fr));
+  grid-template-columns: var(--left-track) minmax(0, 1fr) var(--right-track);
   /* 移动端软键盘弹出时 visualViewport 收缩（Stage 5 处理虚拟键盘挤压）：
      JS 把可视高度写进 --app-height，这里优先取；桌面无此变量回落 dvh */
   height: 100vh;
@@ -42,10 +44,14 @@ html, body {
 .layout.dragging { transition: none; }
 /* 侧边栏折叠：整列归零。tasks 面板 visibility 一并收掉，
    不然宽度为 0 时里面的按钮还在 Tab 键序列里 */
-.layout.side-collapsed { grid-template-columns: 0 minmax(0, 1fr) minmax(0, 1fr); }
-.layout.side-collapsed .panel.tasks { visibility: hidden; }
+@media (min-width: 821px) {
+  .layout.side-collapsed { --left-track: 0px; }
+  .layout.right-collapsed { --right-track: 0px; }
+  .layout.side-collapsed .panel.tasks,
+  .layout.right-collapsed .panel.computer { visibility: hidden; }
+}
 
-/* 折叠后露出的展开按钮：贴在左边缘的小把手 */
+/* 两侧共用镜像的展开把手 */
 .side-expand {
   position: fixed; left: 0; top: 64px; z-index: 20;
   background: var(--panel); color: var(--dim);
@@ -53,6 +59,7 @@ html, body {
   border-radius: 0 6px 6px 0;
   padding: 10px 5px; cursor: pointer; font-size: 12px;
 }
+.pc-expand { left: auto; right: 0; border-left: 1px solid var(--line); border-right: 0; border-radius: 6px 0 0 6px; }
 .side-expand:hover { color: var(--fg); border-color: var(--accent); }
 
 /* ── 移动端（≤820px）：单栏 + 左右抽屉 ─────────────────────
@@ -79,12 +86,10 @@ html, body {
   .layout .panel.computer { right: 0; width: min(100vw, 560px); transform: translateX(105%); }
   .layout.m-side-open .panel.tasks { transform: none; }
   .layout.m-pc-open .panel.computer { transform: none; }
-  /* 桌面折叠态的 visibility:hidden 不能挡住移动端抽屉（后定义同优先级覆盖） */
-  .layout.side-collapsed .panel.tasks { visibility: visible; }
 
   /* 拖分隔条 / 折叠把手在触屏上没有意义；侧边栏自带的折叠钮也一样
      （折叠态是桌面概念，移动端由抽屉接管） */
-  .layout .gutter, .side-expand, .layout .panel.tasks .side-toggle { display: none; }
+  .layout .gutter, .side-expand, .layout .side-toggle { display: none; }
 
   .pc-close {
     display: block;
@@ -421,14 +426,58 @@ button.attach:disabled { opacity: .35; cursor: default; }
 /* ── 右：计算环境 ────────────────────────────────── */
 
 .computer { background: #0e1116; }
-.tabs { display: flex; gap: 4px; flex: none; }
+.computer > .panel-head {
+  container: computer-head / inline-size;
+  position: relative; z-index: 5; justify-content: flex-start; gap: 4px;
+}
+.tabs { display: flex; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
 .tab {
+  white-space: nowrap; flex: none;
   background: none; border: 0; color: var(--dim);
   padding: 4px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer;
 }
+.tab:hover { color: var(--fg); }
 .tab.on { background: var(--panel-2); color: var(--fg); }
+.tabs .tab:focus-visible { outline-offset: -2px; }
+.pc-toggle { flex: none; }
+.computer .pc-close { margin-left: auto; }
+.pc-more { position: relative; flex: none; }
+.pc-more-toggle { display: flex; gap: 4px; align-items: center; }
+.pc-more-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.pc-more-icon { display: none; }
+.pc-more-list {
+  position: absolute; top: calc(100% + 6px); right: 0; width: 158px;
+  padding: 5px; max-height: calc(100dvh - 64px); overflow-y: auto;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 28px #0007;
+}
+.pc-more-list button {
+  display: flex; align-items: center; width: 100%; padding: 8px 10px;
+  border: none; border-radius: 6px; background: none; color: var(--fg);
+  font-size: 13px; cursor: pointer;
+}
+.pc-more-list button:hover, .pc-more-list button:focus-visible { background: var(--line); }
+.pc-more-list button[aria-pressed="true"] { color: var(--accent); }
+.pc-more-list button [aria-hidden] { margin-left: auto; }
 .sandbox-meta {
-  display: flex; align-items: center; gap: 6px; min-width: 0;
+  display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0 4px 0 auto;
+}
+/* 右栏可单独拖窄，按面板宽度让出空间，四个常用入口优先。 */
+@container computer-head (max-width: 540px) {
+  .computer .sandbox-id { display: none; }
+}
+@container computer-head (max-width: 448px) {
+  .computer .sandbox-meta { display: none; }
+  .computer .pc-toggle { margin-left: auto; }
+  .computer .tab { padding-inline: 6px; }
+}
+@container computer-head (max-width: 355px) {
+  .computer .tabs { gap: 0; }
+  .computer .tab { padding-inline: 5px; font-size: 12px; }
+  .pc-more-label, .pc-more-toggle svg { display: none; }
+  .pc-more-icon { display: inline; letter-spacing: 1px; }
+  .pc-more-toggle .tab-badge { position: absolute; right: -5px; top: -6px; }
 }
 .sandbox-badge {
   flex: none;
@@ -1218,9 +1267,6 @@ select:focus-visible,
 
 /* ── Stage 3：插话控制面 + 审批卡 + 记忆/人格文件（CAS-279）────────── */
 
-.tabs { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-.tabs::-webkit-scrollbar { display: none; }
-.tab { position: relative; white-space: nowrap; flex: none; }
 .tab-badge {
   display: inline-flex;
   align-items: center;
