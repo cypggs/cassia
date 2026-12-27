@@ -303,6 +303,15 @@ export interface UserSandboxRecord {
   totalRuntimeMs: number
   /** 本轮连续运行的起始时间（仅 status='running' 时有值，用于精确累加时长） */
   activeSince?: number
+  /**
+   * 创建时生效的沙箱镜像标识（CAS-286 Stage 7，env SANDBOX_IMAGE_TAG 下发）。
+   * 存量行无此值（NULL）= 旧 runtime 沙箱，Prompt 查看器等新能力不可用，可一键升级。
+   */
+  imageTag?: string
+  /** 升级前的旧沙箱 sandboxId：升级后保留（暂停不删），回滚目标；NULL = 未升级过 */
+  legacySandboxId?: string
+  /** 最近一次升级完成时间（毫秒 epoch）；NULL = 未升级过 */
+  upgradedAt?: number
 }
 
 /** 凭据保险箱条目（CAS-281 Stage 5）。ciphertext 是 AES-256-GCM 密文，明文永不落库 */
@@ -340,6 +349,12 @@ export interface UpsertUserSandboxInput {
   now?: number
   /** 重启接回时置 true：从 now 重新起算 active_since，避免把控制面离线窗口计入沙箱时长 */
   resetActiveSince?: boolean
+  /** 仅在新建沙箱时写入 / 回滚时清空（null）：当前镜像标识（env SANDBOX_IMAGE_TAG）；不写保持原值 */
+  imageTag?: string | null
+  /** 升级/回滚换绑沙箱时记录旧沙箱 sandboxId（回滚目标）；不写保持原值，null 清除 */
+  legacySandboxId?: string | null
+  /** 升级/回滚完成时间（毫秒 epoch）；不写保持原值 */
+  upgradedAt?: number
 }
 
 /**

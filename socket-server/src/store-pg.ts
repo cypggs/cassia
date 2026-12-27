@@ -591,6 +591,12 @@ export class PgStore implements Store {
             ? null
             : storedSandboxId(input.sandboxId)
       const nextTemplate = input.template ?? existing?.template ?? null
+      const nextImageTag =
+        input.imageTag === undefined ? (existing?.image_tag ?? null) : input.imageTag
+      const nextLegacyId =
+        input.legacySandboxId === undefined ? (existing?.legacy_sandbox_id ?? null) : input.legacySandboxId
+      const nextUpgradedAt =
+        input.upgradedAt ?? (existing?.upgraded_at == null ? null : num(existing.upgraded_at))
 
       let totalRuntimeMs = existing ? num(existing.total_runtime_ms) : 0
       let activeSince = existing?.active_since == null ? null : num(existing.active_since)
@@ -607,19 +613,19 @@ export class PgStore implements Store {
       if (!existing) {
         const ins = await q(
           `INSERT INTO user_sandboxes
-             (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since, image_tag, legacy_sandbox_id, upgraded_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
            RETURNING *`,
-          [key, realUserId, nextSandboxId, input.status, nextTemplate, now, now, totalRuntimeMs, activeSince],
+          [key, realUserId, nextSandboxId, input.status, nextTemplate, now, now, totalRuntimeMs, activeSince, nextImageTag, nextLegacyId, nextUpgradedAt],
         )
         return toUserSandbox(ins.rows[0])
       }
       const upd = await q(
         `UPDATE user_sandboxes
-         SET sandbox_id = $2, status = $3, template = $4, last_active_at = $5, total_runtime_ms = $6, active_since = $7
+         SET sandbox_id = $2, status = $3, template = $4, last_active_at = $5, total_runtime_ms = $6, active_since = $7, image_tag = $8, legacy_sandbox_id = $9, upgraded_at = $10
          WHERE id = $1
          RETURNING *`,
-        [key, nextSandboxId, input.status, nextTemplate, now, totalRuntimeMs, activeSince],
+        [key, nextSandboxId, input.status, nextTemplate, now, totalRuntimeMs, activeSince, nextImageTag, nextLegacyId, nextUpgradedAt],
       )
       return toUserSandbox(upd.rows[0])
     })
@@ -1769,6 +1775,9 @@ interface UserSandboxRow {
   last_active_at: string | number
   total_runtime_ms: string | number
   active_since: string | number | null
+  image_tag?: string | null
+  legacy_sandbox_id?: string | null
+  upgraded_at?: string | number | null
 }
 
 function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
@@ -1782,6 +1791,9 @@ function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
     lastActiveAt: num(r.last_active_at),
     totalRuntimeMs: num(r.total_runtime_ms),
     activeSince: r.active_since == null ? undefined : num(r.active_since),
+    imageTag: r.image_tag ?? undefined,
+    legacySandboxId: r.legacy_sandbox_id ? currentSandboxId(r.legacy_sandbox_id) : undefined,
+    upgradedAt: r.upgraded_at == null ? undefined : num(r.upgraded_at),
   }
 }
 
