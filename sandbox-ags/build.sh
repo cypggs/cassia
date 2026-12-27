@@ -4,8 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ENGINE="${CONTAINER_ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
+extra_args=()
 if [[ "$ENGINE" == docker ]]; then
   export DOCKER_BUILDKIT=1
+  # 关闭默认 provenance 证明清单，避免 docker save 出 OCI 多清单索引导致部分 podman load 版本兼容问题
+  extra_args+=(--provenance=false)
 fi
 {
   cat sandbox-desktop/e2b.Dockerfile
@@ -18,4 +21,4 @@ COPY --chmod=755 sandbox-ags/start.sh /opt/cassia-desktop/start-ags.sh
 EXPOSE 49983
 CMD ["/opt/cassia-desktop/start-ags.sh"]
 DOCKERFILE
-} | "$ENGINE" build --platform linux/amd64 -f - -t "${1:-cassia-ags:local}" .
+} | "$ENGINE" build --platform linux/amd64 "${extra_args[@]}" -f - -t "${1:-cassia-ags:local}" .

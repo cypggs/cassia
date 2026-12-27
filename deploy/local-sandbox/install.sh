@@ -29,8 +29,11 @@ systemctl start "user@$uid.service"
 if [[ ! -d "/run/user/$uid" ]]; then
   install -d -m 700 -o "$uid" -g "$gid" "/run/user/$uid"
 fi
+# podman load unpacks into TMPDIR; keep it on the sandbox home filesystem so small root disks don't fill /var/tmp.
+tmp_dir="$sbx_home/.tmp"
+install -d -m 700 -o "$uid" -g "$gid" "$tmp_dir"
 podman_sbx() {
-  (cd / && runuser -u cassia-sbx -- env HOME="$sbx_home" XDG_RUNTIME_DIR="/run/user/$uid" podman "$@")
+  (cd / && runuser -u cassia-sbx -- env HOME="$sbx_home" TMPDIR="$tmp_dir" XDG_RUNTIME_DIR="/run/user/$uid" podman "$@")
 }
 if [[ -n ${1:-} ]]; then
   podman_sbx load
