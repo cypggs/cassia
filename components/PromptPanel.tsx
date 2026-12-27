@@ -22,6 +22,9 @@ export interface PromptAssemblyViewModel {
   text?: string
   cached?: boolean
   error?: string
+  /** Stage 7：沙箱 runtime 版本较旧，不支持 Prompt 查看器；可一键升级 */
+  code?: 'LEGACY_RUNTIME' | string
+  upgradeAvailable?: boolean
 }
 
 /**
@@ -34,11 +37,17 @@ export function PromptView({
   sessionId,
   pipelineEnabled,
   onLoad,
+  onUpgrade,
+  onRollback,
 }: {
   active: boolean
   sessionId: string | null
   pipelineEnabled?: boolean
   onLoad(sid: string): Promise<PromptAssemblyViewModel | null>
+  /** Stage 7：一键升级旧沙箱（可选，未提供时不显示升级入口） */
+  onUpgrade?(sid: string): Promise<{ ok: boolean; error?: string } | null>
+  /** Stage 7：回滚到升级前的沙箱（可选） */
+  onRollback?(sid: string): Promise<{ ok: boolean; error?: string } | null>
 }) {
   const { t } = useI18n()
   const [data, setData] = useState<PromptAssemblyViewModel | null>(null)
@@ -47,6 +56,10 @@ export function PromptView({
   const [error, setError] = useState<string | null>(null)
   const [showText, setShowText] = useState(false)
   const [openLayers, setOpenLayers] = useState<Record<string, boolean>>({})
+  const [upgrading, setUpgrading] = useState(false)
+  const [upgradeMsg, setUpgradeMsg] = useState<string | null>(null)
+  const [upgraded, setUpgraded] = useState(false)
+  const [rollingBack, setRollingBack] = useState(false)
 
   const refresh = useCallback(async () => {
     const sid = sessionId
@@ -65,6 +78,48 @@ export function PromptView({
     }
   }, [onLoad, sessionId, t])
 
+  const doUpgrade = useCallback(async () => {
+    const sid = sessionId
+    if (!sid || !onUpgrade || upgrading) return
+    setUpgrading(true)
+    setUpgradeMsg(null)
+    try {
+      const res = await onUpgrade(sid)
+      if (res?.ok) {
+        setUpgraded(true)
+        setUpgradeMsg(t('prompt.upgradeDone'))
+        setLoadedOnce(false)
+        await refresh()
+      } else {
+        setUpgradeMsg(res?.error ?? t('prompt.upgradeFailed'))
+      }
+    } catch {
+      setUpgradeMsg(t('prompt.upgradeFailed'))
+    } finally {
+      setUpgrading(false)
+    }
+  }, [onUpgrade, sessionId, upgrading, refresh, t])
+
+  const doRollback = useCallback(async () => {
+    const sid = sessionId
+    if (!sid || !onRollback || rollingBack) return
+    setRollingBack(true)
+    setUpgradeMsg(null)
+    try {
+      const res = await onRollback(sid)
+      setUpgradeMsg(res?.ok ? t('prompt.rollbackDone') : (res?.error ?? t('prompt.upgradeFailed')))
+      if (res?.ok) {
+        setUpgraded(false)
+        setLoadedOnce(false)
+        await refresh()
+      }
+    } catch {
+      setUpgradeMsg(t('prompt.upgradeFailed'))
+    } finally {
+      setRollingBack(false)
+    }
+  }, [onRollback, sessionId, rollingBack, refresh, t])
+
   useEffect(() => {
     if (active && !loadedOnce && !loading) void refresh()
   }, [active, loadedOnce, loading, refresh])
@@ -82,6 +137,23 @@ export function PromptView({
   return (
     <div className="prompt-panel" data-prompt-panel="1">
       <div className="memory-banner dim">{t('prompt.banner')}</div>
+
+      {data?.code === 'LEGACY_RUNTIME' && (
+        <div className="memory-banner" data-prompt-legacy="1">
+          <div>{t('prompt.legacySandbox')}</div>
+          {data.upgradeAvailable && onUpgrade && (
+            <button className="session-bar-btn" onClick={() => void doUpgrade()} disabled={upgrading}>
+              {upgrading ? t('prompt.upgrading') : t('prompt.upgradeNow')}
+            </button>
+          )}
+        </div>
+      )}
+      {upgradeMsg && <div className="memory-banner dim">{upgradeMsg}</div>}
+      {upgraded && onRollback && (
+        <button className="session-bar-btn" onClick={() => void doRollback()} disabled={rollingBack}>
+          {rollingBack ? t('prompt.rollingBack') : t('prompt.rollback')}
+        </button>
+      )}
 
       {conflicts.length > 0 && (
         <div className="prompt-conflicts" data-prompt-conflicts="1">

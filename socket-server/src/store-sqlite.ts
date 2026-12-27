@@ -343,6 +343,16 @@ export class SqliteStore implements Store {
     if (!sessionCols.some((c) => c.name === 'last_activity_at')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0')
     }
+    const sandboxCols = this.db.prepare('PRAGMA table_info(user_sandboxes)').all() as unknown as TableInfoRow[]
+    if (!sandboxCols.some((c) => c.name === 'image_tag')) {
+      this.db.exec('ALTER TABLE user_sandboxes ADD COLUMN image_tag TEXT')
+    }
+    if (!sandboxCols.some((c) => c.name === 'legacy_sandbox_id')) {
+      this.db.exec('ALTER TABLE user_sandboxes ADD COLUMN legacy_sandbox_id TEXT')
+    }
+    if (!sandboxCols.some((c) => c.name === 'upgraded_at')) {
+      this.db.exec('ALTER TABLE user_sandboxes ADD COLUMN upgraded_at INTEGER')
+    }
     this.db.exec(`
       UPDATE sessions SET kind = 'side' WHERE kind IS NULL OR kind NOT IN ('main', 'side');
       UPDATE sessions SET last_activity_at = updated_at WHERE last_activity_at IS NULL OR last_activity_at = 0;
@@ -1021,6 +1031,15 @@ export class SqliteStore implements Store {
             ? null
             : storedSandboxId(input.sandboxId)
       const nextTemplate = input.template ?? existing?.template ?? null
+      const nextImageTag =
+        input.imageTag === undefined ? (existing?.image_tag ?? null) : input.imageTag
+      const nextLegacyId =
+        input.legacySandboxId === undefined
+          ? (existing?.legacy_sandbox_id ?? null)
+          : input.legacySandboxId === null
+            ? null
+            : storedSandboxId(input.legacySandboxId)
+      const nextUpgradedAt = input.upgradedAt ?? existing?.upgraded_at ?? null
 
       let totalRuntimeMs = existing?.total_runtime_ms ?? 0
       let activeSince = existing?.active_since ?? null
@@ -1038,18 +1057,18 @@ export class SqliteStore implements Store {
         this.db
           .prepare(
             `INSERT INTO user_sandboxes
-               (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (id, user_id, sandbox_id, status, template, created_at, last_active_at, total_runtime_ms, active_since, image_tag, legacy_sandbox_id, upgraded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(key, realUserId, nextSandboxId, input.status, nextTemplate, now, now, totalRuntimeMs, activeSince)
+          .run(key, realUserId, nextSandboxId, input.status, nextTemplate, now, now, totalRuntimeMs, activeSince, nextImageTag, nextLegacyId, nextUpgradedAt)
       } else {
         this.db
           .prepare(
             `UPDATE user_sandboxes
-             SET sandbox_id = ?, status = ?, template = ?, last_active_at = ?, total_runtime_ms = ?, active_since = ?
+             SET sandbox_id = ?, status = ?, template = ?, last_active_at = ?, total_runtime_ms = ?, active_since = ?, image_tag = ?, legacy_sandbox_id = ?, upgraded_at = ?
              WHERE id = ?`,
           )
-          .run(nextSandboxId, input.status, nextTemplate, now, totalRuntimeMs, activeSince, key)
+          .run(nextSandboxId, input.status, nextTemplate, now, totalRuntimeMs, activeSince, nextImageTag, nextLegacyId, nextUpgradedAt, key)
       }
 
       const updated = this.db
@@ -2314,6 +2333,9 @@ interface UserSandboxRow {
   last_active_at: number
   total_runtime_ms: number
   active_since: number | null
+  image_tag?: string | null
+  legacy_sandbox_id?: string | null
+  upgraded_at?: number | null
 }
 
 interface EventRow {
@@ -2331,6 +2353,9 @@ function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
     lastActiveAt: r.last_active_at,
     totalRuntimeMs: r.total_runtime_ms,
     activeSince: r.active_since ?? undefined,
+    imageTag: r.image_tag ?? undefined,
+    legacySandboxId: r.legacy_sandbox_id ? currentSandboxId(r.legacy_sandbox_id) : undefined,
+    upgradedAt: r.upgraded_at ?? undefined,
   }
 }
 
