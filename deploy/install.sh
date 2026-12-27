@@ -445,11 +445,21 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [[ $ok == 1 ]] || die "socket-server /healthz 未返回 sandboxProvider=$SANDBOX_PROVIDER。日志：journalctl -u cassia-socket -n 80"
-curl --noproxy '*' -fsS -o /dev/null --max-time 10 "http://127.0.0.1:$WEB_PORT/" || die 'Web 首页自检未通过'
+ok=0
+for _ in $(seq 1 30); do
+  if curl --noproxy '*' -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null; then ok=1; break; fi
+  sleep 1
+done
+[[ $ok == 1 ]] || die "Web 首页（127.0.0.1:$WEB_PORT）自检未通过。日志：journalctl -u cassia-web -n 80"
 if [[ $SKIP_CADDY != 1 ]]; then
   caddy_port=$HTTP_PORT
   if [[ $CADDY_ADDRESS == :* ]]; then caddy_port=${CADDY_ADDRESS#:}; fi
-  curl --noproxy '*' -fsS -o /dev/null --max-time 10 "http://127.0.0.1:$caddy_port/" || die "Caddy（127.0.0.1:$caddy_port）自检未通过"
+  ok=0
+  for _ in $(seq 1 15); do
+    if curl --noproxy '*' -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$caddy_port/" 2>/dev/null; then ok=1; break; fi
+    sleep 1
+  done
+  [[ $ok == 1 ]] || die "Caddy（127.0.0.1:$caddy_port）自检未通过"
 fi
 if [[ $SANDBOX_PROVIDER == local ]]; then
   curl --noproxy '*' -fsS -o /dev/null http://127.0.0.1:18330/healthz || die '本地沙箱 runtime 自检未通过'
