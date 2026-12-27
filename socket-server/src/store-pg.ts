@@ -50,12 +50,16 @@ import {
   type UpdateSpaceRunInput,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
+  type UserSecretRecord,
 } from './store.js'
 import type {
   CreditOrder,
   LedgerEntry,
   SandboxUsageCharge,
   UsageCharge,
+  UsageRecordEntry,
+  UsageRecordType,
+  UserLlmUsageSummary,
   UserSandboxUsageSummary,
 } from './commercial/store.js'
 
@@ -311,6 +315,66 @@ export class PgStore implements Store {
       if (total.rows[0].n > 0) return this.eventsSince(sessionId)
     }
     return rows.map((r) => r.payload as AgentEvent)
+  }
+
+  // ── 凭据保险箱（CAS-281 Stage 5） ──────────────────────────────────
+  async listSecrets(userId: string | null): Promise<UserSecretRecord[]> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM user_secrets WHERE user_key = $1 ORDER BY updated_at DESC',
+      [userSandboxKey(userId)],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_key,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: num(r.created_at),
+      updatedAt: num(r.updated_at),
+    }))
+  }
+
+  async putSecret(rec: { id: string; userId: string; name: string; ciphertext: string; now?: number }): Promise<UserSecretRecord> {
+    const now = rec.now ?? Date.now()
+    await this.pool.query(
+      `INSERT INTO user_secrets (id, user_key, user_id, name, ciphertext, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)
+       ON CONFLICT (user_key, name)
+       DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at`,
+      [rec.id, userSandboxKey(rec.userId), rec.userId?.trim() || null, rec.name, rec.ciphertext, now],
+    )
+    return {
+      id: rec.id,
+      userId: userSandboxKey(rec.userId),
+      name: rec.name,
+      ciphertext: rec.ciphertext,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  async getSecret(userId: string | null, name: string): Promise<UserSecretRecord | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM user_secrets WHERE user_key = $1 AND name = $2',
+      [userSandboxKey(userId), name],
+    )
+    if (!rows.length) return undefined
+    const r = rows[0]
+    return {
+      id: r.id,
+      userId: r.user_key,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: num(r.created_at),
+      updatedAt: num(r.updated_at),
+    }
+  }
+
+  async deleteSecret(userId: string | null, name: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      'DELETE FROM user_secrets WHERE user_key = $1 AND name = $2',
+      [userSandboxKey(userId), name],
+    )
+    return (rowCount ?? 0) > 0
   }
 
   async close(): Promise<void> {
@@ -711,6 +775,61 @@ export class PgStore implements Store {
       totalCostMicros: num(rows[0].total_cost_micros),
       totalCredits: num(rows[0].total_credits),
     }
+  }
+
+  async recordLlmUsage(rec: UsageCharge): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+         model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+         cost_micros, credits_charged, created_at)
+       VALUES ($1, $2, $3, 'llm_turn', $4, 0, $5, $6, $7, $8, $9, $10, 0, $11)`,
+      [nid(), rec.userId, rec.sessionId, rec.sandboxId ?? null, rec.model ?? null,
+       rec.input, rec.output, rec.cacheRead, rec.cacheWrite,
+       Math.round(rec.costUsd * 1e6), Date.now()],
+    )
+  }
+
+  async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
+    const { rows } = await this.pool.query(
+      `SELECT
+         COUNT(*) AS turns,
+         COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+         COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+         COALESCE(SUM(cost_micros), 0) AS total_cost_micros,
+         COALESCE(SUM(credits_charged), 0) AS total_credits
+       FROM usage_records
+       WHERE user_id = $1 AND record_type = 'llm_turn'`,
+      [userId],
+    )
+    return {
+      turns: num(rows[0].turns),
+      totalInputTokens: num(rows[0].total_input_tokens),
+      totalOutputTokens: num(rows[0].total_output_tokens),
+      totalCostMicros: num(rows[0].total_cost_micros),
+      totalCredits: num(rows[0].total_credits),
+    }
+  }
+
+  async listUserUsageRecords(userId: string, limit = 30): Promise<UsageRecordEntry[]> {
+    const { rows } = await this.pool.query(
+      `SELECT id, record_type, session_id, sandbox_id, sandbox_runtime_ms, model,
+              input_tokens, output_tokens, cost_micros, credits_charged, created_at
+       FROM usage_records WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [userId, Math.max(1, Math.min(100, limit))],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      recordType: r.record_type as UsageRecordType,
+      sessionId: r.session_id,
+      sandboxId: r.sandbox_id ?? undefined,
+      sandboxRuntimeMs: num(r.sandbox_runtime_ms),
+      model: r.model ?? undefined,
+      inputTokens: num(r.input_tokens),
+      outputTokens: num(r.output_tokens),
+      costMicros: num(r.cost_micros),
+      creditsCharged: num(r.credits_charged),
+      createdAt: num(r.created_at),
+    }))
   }
 
   async sumSessionCredits(sessionId: string): Promise<number> {

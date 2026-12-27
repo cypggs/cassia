@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SandboxUpdateEvent,
@@ -11,7 +12,7 @@ import type {
   TextEditorDetail,
   ToolUsedEvent,
 } from '@cassia/shared'
-import { SOCKET_URL } from '@/lib/useCassia'
+import { SOCKET_URL, type UsageRecordItem, type UsageSummary, type VaultSecretMeta } from '@/lib/useCassia'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 import { ApprovalAuditView, MemoryView } from './MemoryPanel'
@@ -27,7 +28,7 @@ import { ApprovalAuditView, MemoryView } from './MemoryPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost' | 'vault'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -35,6 +36,26 @@ export interface ConsoleOps {
   consoleInput: (sessionId: string, data: string) => void
   consoleResize: (sessionId: string, cols: number, rows: number) => void
   consoleClose: (sessionId: string) => void
+}
+
+/** Stage 5 沙箱日志：快照拉取 + 实时推送累积（useCassia 持有） */
+export interface LogsOps {
+  logs: LogLine[]
+  loadLogs: (sessionId: string, limit?: number) => Promise<LogLine[]>
+}
+
+/** Stage 5 成本看板（useCassia 持有） */
+export interface CostOps {
+  usageSummary: UsageSummary | null
+  loadUsageSummary: () => Promise<UsageSummary | null>
+}
+
+/** Stage 5 凭据保险箱（useCassia 持有） */
+export interface VaultOps {
+  vaultSecrets: VaultSecretMeta[]
+  loadVault: () => Promise<VaultSecretMeta[]>
+  saveVaultSecret: (name: string, value: string) => Promise<{ ok: boolean; error?: string }>
+  deleteVaultSecret: (name: string) => Promise<boolean>
 }
 
 export interface Stage3PanelOps {
@@ -68,6 +89,14 @@ export function ComputerPanel({
   approvalAudits,
   pendingApprovalCount,
   refreshApprovals,
+  logs,
+  loadLogs,
+  usageSummary,
+  loadUsageSummary,
+  vaultSecrets,
+  loadVault,
+  saveVaultSecret,
+  deleteVaultSecret,
   ...consoleOps
 }: {
   events: AgentEvent[]
@@ -75,7 +104,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps & Stage3PanelOps) {
+} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -118,6 +147,36 @@ export function ComputerPanel({
               {pendingApprovalCount > 0 && <span className="tab-badge">{pendingApprovalCount}</span>}
             </button>
           )}
+          <button
+            className={tab === 'logs' ? 'tab on' : 'tab'}
+            data-tab="logs"
+            onClick={() => {
+              setTab('logs')
+              if (sessionId) void loadLogs(sessionId)
+            }}
+          >
+            {t('tab.logs')}
+          </button>
+          <button
+            className={tab === 'cost' ? 'tab on' : 'tab'}
+            data-tab="cost"
+            onClick={() => {
+              setTab('cost')
+              void loadUsageSummary()
+            }}
+          >
+            {t('tab.cost')}
+          </button>
+          <button
+            className={tab === 'vault' ? 'tab on' : 'tab'}
+            data-tab="vault"
+            onClick={() => {
+              setTab('vault')
+              void loadVault()
+            }}
+          >
+            {t('tab.vault')}
+          </button>
         </div>
         {onClose && (
           <button className="pc-close" onClick={onClose} title={t('mobile.close')}>
@@ -180,6 +239,21 @@ export function ComputerPanel({
             />
           </div>
         )}
+        <div className={tab === 'logs' ? 'view' : 'view off'}>
+          <LogsView logs={logs} sessionId={sessionId} active={tab === 'logs'} onRefresh={() => sessionId && loadLogs(sessionId)} />
+        </div>
+        <div className={tab === 'cost' ? 'view' : 'view off'}>
+          <CostView summary={usageSummary} active={tab === 'cost'} onRefresh={() => loadUsageSummary()} />
+        </div>
+        <div className={tab === 'vault' ? 'view' : 'view off'}>
+          <VaultView
+            secrets={vaultSecrets}
+            active={tab === 'vault'}
+            onRefresh={() => loadVault()}
+            onSave={saveVaultSecret}
+            onDelete={deleteVaultSecret}
+          />
+        </div>
       </div>
     </div>
   )
@@ -452,7 +526,24 @@ interface Vnc {
   state: ScreenState
   viewOnly: boolean
   setViewOnly(v: boolean): void
+  /** 虚拟键盘（触屏接管输入，Stage 5）：打开时画面下方出现输入条 */
+  kbOpen: boolean
+  setKbOpen(v: boolean): void
+  sendKeySym(keysym: number): void
+  sendText(text: string): void
 }
+
+/** X11 keysym：特殊键（可打印 ASCII 的 keysym == charCode） */
+const KEYSYM = {
+  enter: 0xff0d,
+  backspace: 0xff08,
+  escape: 0xff1b,
+  tab: 0xff09,
+  up: 0xff52,
+  down: 0xff54,
+  left: 0xff51,
+  right: 0xff53,
+} as const
 
 /**
  * 一条 noVNC 连接的生命周期。内嵌画面和全屏弹框各持有一条
@@ -460,9 +551,15 @@ interface Vnc {
  */
 function useVnc(vncUrl: string | undefined, status: string | undefined, initialViewOnly = true): Vnc {
   const hostRef = useRef<HTMLDivElement>(null)
-  const rfbRef = useRef<{ viewOnly: boolean; disconnect(): void; focus(): void } | null>(null)
+  const rfbRef = useRef<{
+    viewOnly: boolean
+    disconnect(): void
+    focus(): void
+    sendKey(keysym: number, code?: string): void
+  } | null>(null)
   const [state, setState] = useState<ScreenState>('connecting')
   const [viewOnly, setViewOnly] = useState(initialViewOnly)
+  const [kbOpen, setKbOpen] = useState(false)
   /** 重连次数，用来做退避；连上就清零 */
   const retryRef = useRef(0)
 
@@ -519,7 +616,29 @@ function useVnc(vncUrl: string | undefined, status: string | undefined, initialV
     if (!viewOnly) rfbRef.current.focus()
   }, [viewOnly, state])
 
-  return { hostRef, state, viewOnly, setViewOnly }
+  const sendKeySym = useCallback((keysym: number) => {
+    rfbRef.current?.sendKey(keysym)
+  }, [])
+
+  /**
+   * 虚拟键盘文本注入：可打印 ASCII 的 X11 keysym == charCode，逐键按下抬起。
+   * CJK 等非 ASCII 字符 X11 keysym 无直接映射（需输入法合成），跳过 ——
+   * 虚拟键盘的定位是密码/命令/URL 等 ASCII 输入。
+   */
+  const sendText = useCallback(
+    (text: string) => {
+      const rfb = rfbRef.current
+      if (!rfb || viewOnly) return
+      for (const ch of text) {
+        const code = ch.codePointAt(0) ?? 0
+        if (code < 0x80 && code >= 0x20) rfb.sendKey(code)
+        else if (code === 0x0a) rfb.sendKey(KEYSYM.enter)
+      }
+    },
+    [viewOnly],
+  )
+
+  return { hostRef, state, viewOnly, setViewOnly, kbOpen, setKbOpen, sendKeySym, sendText }
 }
 
 function ScreenStatusText({ status, state }: { status?: string; state: ScreenState }) {
@@ -534,6 +653,72 @@ function ScreenStatusText({ status, state }: { status?: string; state: ScreenSta
             ? t('screen.connecting')
             : t('screen.reconnecting')}
     </span>
+  )
+}
+
+/**
+ * 虚拟键盘条（Stage 5 触控）：接管模式下给触屏设备用的输入通道。
+ * 文本经 rfb.sendKey 注入；中文等 CJK 输入经 IME composition 提交后也走 sendText
+ *（非 ASCII 字符会被 sendText 丢弃 —— 虚拟键盘定位是 ASCII 输入）。
+ */
+function VncKeyboardBar({
+  onText,
+  onSpecial,
+}: {
+  onText: (text: string) => void
+  onSpecial: (keysym: number) => void
+}) {
+  const { t } = useI18n()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const composingRef = useRef(false)
+  useEffect(() => {
+    // 打开即聚焦，软键盘立刻弹起
+    inputRef.current?.focus()
+  }, [])
+  const keys: Array<{ sym: number; label: string; title: string }> = [
+    { sym: KEYSYM.escape, label: 'Esc', title: 'Escape' },
+    { sym: KEYSYM.tab, label: 'Tab', title: 'Tab' },
+    { sym: KEYSYM.up, label: '↑', title: 'Up' },
+    { sym: KEYSYM.down, label: '↓', title: 'Down' },
+    { sym: KEYSYM.left, label: '←', title: 'Left' },
+    { sym: KEYSYM.right, label: '→', title: 'Right' },
+    { sym: KEYSYM.backspace, label: '⌫', title: 'Backspace' },
+    { sym: KEYSYM.enter, label: '⏎', title: 'Enter' },
+  ]
+  return (
+    <div className="vnc-kb">
+      <input
+        ref={inputRef}
+        className="vnc-kb-input"
+        placeholder={t('screen.kbPlaceholder')}
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        onCompositionStart={() => {
+          composingRef.current = true
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false
+          if (e.data) onText(e.data)
+          if (inputRef.current) inputRef.current.value = ''
+        }}
+        onInput={(e) => {
+          if (composingRef.current) return
+          const v = e.currentTarget.value
+          if (v) {
+            onText(v)
+            e.currentTarget.value = ''
+          }
+        }}
+      />
+      <div className="vnc-kb-keys">
+        {keys.map((k) => (
+          <button key={k.sym} className="vnc-kb-key" title={k.title} onClick={() => onSpecial(k.sym)}>
+            {k.label}
+          </button>
+        ))}
+      </div>
+    </div>
   )
 }
 
@@ -582,11 +767,22 @@ function ScreenModal({
         >
           {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
         </button>
+        <button
+          className={vnc.kbOpen ? 'takeover on' : 'takeover'}
+          onClick={() => vnc.setKbOpen(!vnc.kbOpen)}
+          disabled={vnc.state !== 'connected' || vnc.viewOnly}
+          title={t('screen.kbTitle')}
+        >
+          {t('screen.kb')}
+        </button>
         <button className="screen-close" onClick={onClose} title={t('screen.close')}>
           ×
         </button>
       </div>
       <div className="screen-host screen-modal-host" ref={vnc.hostRef} />
+      {vnc.kbOpen && !vnc.viewOnly && (
+        <VncKeyboardBar onText={vnc.sendText} onSpecial={vnc.sendKeySym} />
+      )}
     </div>
   )
 }
@@ -630,9 +826,20 @@ function ScreenView({ vncUrl, status }: { vncUrl?: string; status?: string }) {
           >
             {vnc.viewOnly ? t('screen.takeover') : t('screen.release')}
           </button>
+          <button
+            className={vnc.kbOpen ? 'takeover on' : 'takeover'}
+            onClick={() => vnc.setKbOpen(!vnc.kbOpen)}
+            disabled={vnc.state !== 'connected' || vnc.viewOnly}
+            title={t('screen.kbTitle')}
+          >
+            {t('screen.kb')}
+          </button>
         </div>
       )}
       <div className={vncUrl ? 'screen-host' : 'screen-host off'} data-persistent-host="vnc" ref={vnc.hostRef} />
+      {vncUrl && vnc.kbOpen && !vnc.viewOnly && (
+        <VncKeyboardBar onText={vnc.sendText} onSpecial={vnc.sendKeySym} />
+      )}
       {expanded && vncUrl && (
         <ScreenModal
           vncUrl={vncUrl}
@@ -830,6 +1037,264 @@ function OpView({ op }: { op: FileOp }) {
         : op.status === 'running'
           ? <div className="dim op-loading">{t('files.opRunning')}</div>
           : null}
+    </div>
+  )
+}
+
+/**
+ * 沙箱日志视图（Stage 5 日志回传）：pi stderr + runtime 生命周期。
+ * 行来自控制面环形缓冲（logs_update 实时推送 + get_logs 快照对账），
+ * 视图常驻挂载、切 tab 只切显隐；新行到达自动滚到底部。
+ */
+function LogsView({
+  logs,
+  sessionId,
+  active,
+  onRefresh,
+}: {
+  logs: LogLine[]
+  sessionId: string | null
+  active: boolean
+  onRefresh: () => void
+}) {
+  const { t, locale } = useI18n()
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
+
+  useEffect(() => {
+    if (active && sessionId) onRefresh()
+    // 打开面板时拉一次快照对账（断线期间的推送会丢）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, sessionId])
+
+  useEffect(() => {
+    const el = bodyRef.current
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight
+  }, [logs])
+
+  return (
+    <div className="logs-view">
+      <div className="logs-bar">
+        <span className="dim">{t('logs.hint')}</span>
+        <button className="ghost" onClick={onRefresh} disabled={!sessionId}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div
+        className="logs-body"
+        ref={bodyRef}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+        }}
+      >
+        {logs.length === 0 ? (
+          <div className="empty">
+            <p>{t('logs.empty')}</p>
+          </div>
+        ) : (
+          logs.map((l, i) => (
+            <div key={i} className={`log-line src-${l.src}`}>
+              <span className="log-ts">{new Date(l.ts).toLocaleTimeString(locale, { hour12: false })}</span>
+              <span className="log-src">{l.src}</span>
+              <span className="log-text">{l.line}</span>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  )
+}
+
+function fmtMicros(micros: number): string {
+  return `$${(micros / 1e6).toFixed(4)}`
+}
+
+function fmtDuration(ms: number): string {
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  const h = Math.floor(m / 60)
+  return `${h}h ${m % 60}m`
+}
+
+/**
+ * 成本看板（Stage 5）：按 user 的 usage_records 汇总 + 最近流水。
+ * 数字直接来自 get_usage_summary（SQL 汇总），前端不做任何换算 ——
+ * 展示与扣费事实来源（usage_records / credit_ledger）天然对得上。
+ */
+function CostView({
+  summary,
+  active,
+  onRefresh,
+}: {
+  summary: UsageSummary | null
+  active: boolean
+  onRefresh: () => void
+}) {
+  const { t, locale } = useI18n()
+  useEffect(() => {
+    if (active && !summary) onRefresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
+
+  const recLabel = (r: UsageRecordItem): string => {
+    if (r.recordType === 'sandbox_runtime') return t('cost.recSandbox')
+    return r.model ?? t('cost.recLlm')
+  }
+  const recDetail = (r: UsageRecordItem): string => {
+    if (r.recordType === 'sandbox_runtime') return fmtDuration(r.sandboxRuntimeMs)
+    return `${r.inputTokens}→${r.outputTokens} tok`
+  }
+
+  return (
+    <div className="cost-view">
+      <div className="logs-bar">
+        <span className="dim">{t('cost.hint')}</span>
+        <button className="ghost" onClick={onRefresh}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div className="cost-body">
+        {summary?.balance != null && (
+          <div className="cost-balance">
+            <span className="dim">{t('cost.balance')}</span>
+            <strong>{summary.balance}</strong>
+          </div>
+        )}
+        <div className="cost-cards">
+          <div className="cost-card">
+            <div className="cost-card-title">{t('cost.sandboxTitle')}</div>
+            <div className="cost-card-value">{fmtDuration(summary?.sandbox.totalRuntimeMs ?? 0)}</div>
+            <div className="cost-card-sub">
+              {fmtMicros(summary?.sandbox.totalCostMicros ?? 0)} · {summary?.sandbox.totalCredits ?? 0} {t('cost.credits')}
+            </div>
+          </div>
+          <div className="cost-card">
+            <div className="cost-card-title">{t('cost.llmTitle')}</div>
+            <div className="cost-card-value">{summary?.llm.turns ?? 0} {t('cost.turns')}</div>
+            <div className="cost-card-sub">
+              {fmtMicros(summary?.llm.totalCostMicros ?? 0)} · {summary?.llm.totalCredits ?? 0} {t('cost.credits')}
+            </div>
+          </div>
+        </div>
+        <div className="cost-records">
+          <div className="cost-records-head">{t('cost.recent')}</div>
+          {!summary || summary.records.length === 0 ? (
+            <div className="dim cost-empty">{t('cost.empty')}</div>
+          ) : (
+            summary.records.map((r) => (
+              <div key={r.id} className="cost-record-row">
+                <span className="cost-record-type">{recLabel(r)}</span>
+                <span className="dim">{recDetail(r)}</span>
+                <span>{r.creditsCharged} {t('cost.credits')}</span>
+                <span className="dim cost-record-time">
+                  {new Date(r.createdAt).toLocaleString(locale, { hour12: false })}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 凭据保险箱视图（Stage 5）：用户密钥的增删查。
+ * 条目以 AES-256-GCM 密文存控制面；agent 侧永远拿不到明文 ——
+ * 只能经 vault_inject 受控注入沙箱文件。这里只列名字与更新时间，不显示值。
+ */
+function VaultView({
+  secrets,
+  active,
+  onRefresh,
+  onSave,
+  onDelete,
+}: {
+  secrets: VaultSecretMeta[]
+  active: boolean
+  onRefresh: () => void
+  onSave: (name: string, value: string) => Promise<{ ok: boolean; error?: string }>
+  onDelete: (name: string) => Promise<boolean>
+}) {
+  const { t, locale } = useI18n()
+  const [name, setName] = useState('')
+  const [value, setValue] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (active) onRefresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
+
+  const submit = async () => {
+    if (!name.trim() || !value) return
+    setBusy(true)
+    setError(null)
+    const r = await onSave(name.trim(), value)
+    setBusy(false)
+    if (r.ok) {
+      setName('')
+      setValue('')
+    } else {
+      setError(r.error ?? t('vault.saveFail'))
+    }
+  }
+
+  return (
+    <div className="vault-view">
+      <div className="logs-bar">
+        <span className="dim">{t('vault.hint')}</span>
+        <button className="ghost" onClick={onRefresh}>
+          {t('logs.refresh')}
+        </button>
+      </div>
+      <div className="vault-body">
+        <div className="vault-form">
+          <input
+            className="vault-name"
+            placeholder={t('vault.namePlaceholder')}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <input
+            className="vault-value"
+            type="password"
+            placeholder={t('vault.valuePlaceholder')}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+          <button className="send" onClick={() => void submit()} disabled={busy || !name.trim() || !value}>
+            {t('vault.save')}
+          </button>
+        </div>
+        {error && <div className="vault-err">{error}</div>}
+        <div className="vault-list">
+          {secrets.length === 0 ? (
+            <div className="dim cost-empty">{t('vault.empty')}</div>
+          ) : (
+            secrets.map((s) => (
+              <div key={s.name} className="vault-row">
+                <span className="vault-row-name">🔑 {s.name}</span>
+                <span className="dim vault-row-time">
+                  {new Date(s.updatedAt).toLocaleString(locale, { hour12: false })}
+                </span>
+                <button
+                  className="ghost"
+                  onClick={() => {
+                    if (window.confirm(`${t('vault.deleteConfirm')} ${s.name}?`)) void onDelete(s.name)
+                  }}
+                >
+                  {t('vault.delete')}
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
     </div>
   )
 }

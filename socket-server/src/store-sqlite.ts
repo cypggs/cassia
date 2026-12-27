@@ -51,12 +51,16 @@ import {
   type UpdateSpaceRunInput,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
+  type UserSecretRecord,
 } from './store.js'
 import type {
   CreditOrder,
   LedgerEntry,
   SandboxUsageCharge,
   UsageCharge,
+  UsageRecordEntry,
+  UsageRecordType,
+  UserLlmUsageSummary,
   UserSandboxUsageSummary,
 } from './commercial/store.js'
 
@@ -286,6 +290,17 @@ export class SqliteStore implements Store {
         ON scheduled_task_runs(task_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_user
         ON scheduled_task_runs(user_id, started_at DESC);
+      CREATE TABLE IF NOT EXISTS user_secrets (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ciphertext TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (user_id, name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_secrets_user
+        ON user_secrets(user_id, updated_at DESC);
     `)
     this.migrateSchema()
     this.migrateLegacySandboxesSync()
@@ -713,6 +728,68 @@ export class SqliteStore implements Store {
     return rows.map((r) => JSON.parse(r.payload) as AgentEvent)
   }
 
+  // ── 凭据保险箱（CAS-281 Stage 5） ──────────────────────────────────
+  async listSecrets(userId: string | null): Promise<UserSecretRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM user_secrets WHERE user_id = ? ORDER BY updated_at DESC')
+      .all(userSandboxKey(userId)) as unknown as {
+      id: string; user_id: string; name: string; ciphertext: string
+      created_at: number; updated_at: number
+    }[]
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_id,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }))
+  }
+
+  async putSecret(rec: { id: string; userId: string; name: string; ciphertext: string; now?: number }): Promise<UserSecretRecord> {
+    const now = rec.now ?? Date.now()
+    this.db
+      .prepare(
+        `INSERT INTO user_secrets (id, user_id, name, ciphertext, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, name)
+         DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at`,
+      )
+      .run(rec.id, userSandboxKey(rec.userId), rec.name, rec.ciphertext, now, now)
+    return {
+      id: rec.id,
+      userId: userSandboxKey(rec.userId),
+      name: rec.name,
+      ciphertext: rec.ciphertext,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  async getSecret(userId: string | null, name: string): Promise<UserSecretRecord | undefined> {
+    const r = this.db
+      .prepare('SELECT * FROM user_secrets WHERE user_id = ? AND name = ?')
+      .get(userSandboxKey(userId), name) as unknown as
+      | { id: string; user_id: string; name: string; ciphertext: string; created_at: number; updated_at: number }
+      | undefined
+    if (!r) return undefined
+    return {
+      id: r.id,
+      userId: r.user_id,
+      name: r.name,
+      ciphertext: r.ciphertext,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  async deleteSecret(userId: string | null, name: string): Promise<boolean> {
+    const r = this.db
+      .prepare('DELETE FROM user_secrets WHERE user_id = ? AND name = ?')
+      .run(userSandboxKey(userId), name)
+    return r.changes > 0
+  }
+
   async close(): Promise<void> {
     this.db.close()
   }
@@ -1093,6 +1170,70 @@ export class SqliteStore implements Store {
       totalCostMicros: r.totalCostMicros ?? 0,
       totalCredits: r.totalCredits ?? 0,
     }
+  }
+
+  async recordLlmUsage(rec: UsageCharge): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO usage_records (id, user_id, session_id, record_type, sandbox_id, sandbox_runtime_ms,
+           model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+           cost_micros, credits_charged, created_at)
+         VALUES (?, ?, ?, 'llm_turn', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        nid(), rec.userId, rec.sessionId, rec.sandboxId ?? null, rec.model ?? null,
+        rec.input, rec.output, rec.cacheRead, rec.cacheWrite,
+        Math.round(rec.costUsd * 1e6), Date.now(),
+      )
+  }
+
+  async sumUserLlmUsage(userId: string): Promise<UserLlmUsageSummary> {
+    const r = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS turns,
+           COALESCE(SUM(input_tokens), 0) AS totalInputTokens,
+           COALESCE(SUM(output_tokens), 0) AS totalOutputTokens,
+           COALESCE(SUM(cost_micros), 0) AS totalCostMicros,
+           COALESCE(SUM(credits_charged), 0) AS totalCredits
+         FROM usage_records
+         WHERE user_id = ? AND record_type = 'llm_turn'`,
+      )
+      .get(userId) as unknown as UserLlmUsageSummary
+    return {
+      turns: r.turns ?? 0,
+      totalInputTokens: r.totalInputTokens ?? 0,
+      totalOutputTokens: r.totalOutputTokens ?? 0,
+      totalCostMicros: r.totalCostMicros ?? 0,
+      totalCredits: r.totalCredits ?? 0,
+    }
+  }
+
+  async listUserUsageRecords(userId: string, limit = 30): Promise<UsageRecordEntry[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, record_type, session_id, sandbox_id, sandbox_runtime_ms, model,
+                input_tokens, output_tokens, cost_micros, credits_charged, created_at
+         FROM usage_records WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(userId, Math.max(1, Math.min(100, limit))) as unknown as {
+      id: string; record_type: UsageRecordType; session_id: string | null; sandbox_id: string | null
+      sandbox_runtime_ms: number; model: string | null; input_tokens: number; output_tokens: number
+      cost_micros: number; credits_charged: number; created_at: number
+    }[]
+    return rows.map((r) => ({
+      id: r.id,
+      recordType: r.record_type,
+      sessionId: r.session_id,
+      sandboxId: r.sandbox_id ?? undefined,
+      sandboxRuntimeMs: r.sandbox_runtime_ms,
+      model: r.model ?? undefined,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      costMicros: r.cost_micros,
+      creditsCharged: r.credits_charged,
+      createdAt: r.created_at,
+    }))
   }
 
   async sumSessionCredits(sessionId: string): Promise<number> {

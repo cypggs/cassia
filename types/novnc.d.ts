@@ -20,5 +20,7 @@ declare module '@novnc/novnc' {
     background: string
     disconnect(): void
     focus(): void
+    /** 发送按键；down 缺省为一次完整的按下+抬起。虚拟键盘注入用 */
+    sendKey(keysym: number, code?: string, down?: boolean): void
   }
 }

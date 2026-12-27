@@ -357,6 +357,20 @@ export type AgentEvent =
 
 export type AgentEventType = AgentEvent['type']
 
+// ── 沙箱日志（CAS-281 Stage 5 日志回传） ─────────────────────────────
+
+/**
+ * 一行沙箱日志。src='pi' 来自 pi 子进程 stderr；src='runtime' 来自
+ * agent-runtime 生命周期事件（spawn/exit/自愈/扩展报错）。
+ * 经 runtime WS 的 log_batch / logs_snapshot 帧与控制面 logs_update 广播流转，
+ * 不进 AgentEvent 事件流、不持久化 —— 排障「最近窗口」，不是审计事实来源。
+ */
+export interface LogLine {
+  ts: number
+  src: 'pi' | 'runtime'
+  line: string
+}
+
 // ── 会话 ────────────────────────────────────────────────────────────
 
 export interface SessionSummary {

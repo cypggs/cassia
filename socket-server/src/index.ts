@@ -21,6 +21,7 @@ import type {
   JobSnapshot,
   JoinSessionAck,
   JoinSessionPayload,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SearchHit,
@@ -53,6 +54,7 @@ import {
   createStore,
   DEFAULT_SIDE_TITLE,
   isApprovalGate,
+  isBrowserGuard,
   isMainSideChat,
   isMemoryFiles,
   isSchedulerEnabled,
@@ -63,6 +65,7 @@ import {
 } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
 import { compactHistory } from './compact.js'
+import { decryptSecret, encryptSecret } from './vault-crypto.js'
 
 /**
  * 控制面。三件事：会话 CRUD、事件流广播、沙箱生命周期。
@@ -85,6 +88,7 @@ const APPROVAL_GATE = isApprovalGate()
 const MEMORY_FILES_ENABLED = isMemoryFiles()
 const SPACES_ENABLED = isSpacesEnabled()
 const SCHEDULER_ENABLED = isSchedulerEnabled()
+const BROWSER_GUARD = isBrowserGuard()
 const APPROVAL_TIMEOUT_MS = Math.max(
   3_000,
   Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
@@ -189,6 +193,33 @@ const startWaiters = new Map<string, Set<() => void>>()
 const dormantWaiters = new Map<string, Set<() => void>>()
 
 const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB ?? 100) * 1024 * 1024
+/** 上传磁盘配额：每用户沙箱 uploads/ 目录总量硬上限（Stage 5，服务端强制） */
+const UPLOAD_QUOTA = Number(process.env.UPLOAD_QUOTA_MB ?? 1024) * 1024 * 1024
+
+// ── 沙箱日志回传（CAS-281 Stage 5） ─────────────────────────────────────
+// 控制面侧会话日志环形缓冲：runtime 每秒推 log_batch，断线重连后对账用
+// logs_snapshot 全量替换。不持久化 —— 排障「最近窗口」。LOG_SHIPPING=0 时
+// 控制面不回填也不广播（runtime 侧同时停止推送，双向静音）。
+const LOG_SHIPPING = process.env.LOG_SHIPPING !== '0'
+const SESSION_LOG_CAP = 1_000
+const sessionLogs = new Map<string, LogLine[]>()
+
+function pushSessionLogs(sessionId: string, lines: LogLine[], replace = false): void {
+  if (!LOG_SHIPPING || !lines.length) return
+  const buf = replace ? [] : sessionLogs.get(sessionId) ?? []
+  buf.push(...lines)
+  if (buf.length > SESSION_LOG_CAP) buf.splice(0, buf.length - SESSION_LOG_CAP)
+  sessionLogs.set(sessionId, buf)
+  io.to(sessionId).emit('logs_update', { sessionId, lines, reset: replace })
+}
+
+/** bridge 接好日志通道：批量追加 + 快照替换；bridge open 时主动要一份全量对账 */
+function attachLogBridgeHandlers(sessionId: string, bridge: RuntimeBridge): void {
+  if (!LOG_SHIPPING) return
+  bridge.on('log_batch', (lines: LogLine[]) => pushSessionLogs(sessionId, lines))
+  bridge.on('logs_snapshot', (lines: LogLine[]) => pushSessionLogs(sessionId, lines, true))
+  bridge.on('open', () => bridge.logsGet())
+}
 
 function screenScopeOf(userKey: string): string {
   return 'u-' + createHash('sha256').update(userKey).digest('hex').slice(0, 16)
@@ -209,6 +240,46 @@ function joinedSessionsForUser(userKey: string): Set<string> {
     for (const room of socketRooms.get(sid) ?? []) out.add(room)
   }
   return out
+}
+
+/** 凭据保险箱开关（CAS-281 Stage 5）。设 VAULT_ENABLED=0 关闭（数据表无损保留）。 */
+const VAULT_ENABLED = !['0', 'false', 'off', 'no'].includes((process.env.VAULT_ENABLED ?? '1').toLowerCase())
+const SECRET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/
+const SECRET_MAX_BYTES = 16 * 1024
+
+/** 校验并返回规范化保险箱条目名；不合法返回 null */
+function sanitizeSecretName(raw: unknown): string | null {
+  const name = String(raw ?? '').trim()
+  return SECRET_NAME_RE.test(name) ? name : null
+}
+
+/**
+ * 凭据注入（agent 经 tool_rpc 触发）：解密 → 直写用户沙箱 home 的 .cassia-vault/<name>。
+ * 明文只活在这一个函数调用里 —— 不进返回值、不进事件流、不进日志。
+ */
+async function injectSecretToSandbox(
+  userId: string | undefined,
+  sessionId: string,
+  name: string,
+): Promise<Record<string, unknown>> {
+  const rec = await store.getSecret(userId ?? null, name)
+  if (!rec) return { ok: false, error: `保险箱里没有名为 ${name} 的凭据` }
+  const plain = decryptSecret(rec.ciphertext)
+  try {
+    const { handle } = await ensureRuntime(sessionId)
+    const rel = `.cassia-vault/${name}`
+    await handle.writeFile(rel, Buffer.from(`${plain}\n`, 'utf8'))
+    // 返回注入路径（沙箱内绝对路径，方便 agent 直接引用）
+    const abs = process.env.AGENT_RUNTIME_URL
+      ? `${process.env.WORKSPACE ?? ''}/${SHARED_SANDBOX ? `shared/${userSandboxKey(userId)}` : sessionId}/${rel}`
+      : SHARED_SANDBOX
+        ? `/home/user/${rel}`
+        : `/home/user/workspace/${sessionId}/${rel}`
+    return { ok: true, path: abs, hint: '用 bash 读取该文件获取凭据值；不要把值写进回复或代码里' }
+  } finally {
+    // 尽力缩小明文在内存的存活窗口（Node 无法强制清零，语义上到此为止）
+    void plain
+  }
 }
 
 const http = createServer((req, res) => {
@@ -363,6 +434,24 @@ async function uploadFile(
     return json(res, 502, { error: `计算环境不可用：${e instanceof Error ? e.message : e}` })
   }
 
+  // ── Stage 5 硬限制 1：单文件大小（Content-Length 预检，流式上传仍走下面的计数器）
+  const declared = Number(req.headers['content-length'] ?? 0)
+  if (declared > MAX_UPLOAD) {
+    return json(res, 413, { error: `文件超过 ${MAX_UPLOAD / 1024 / 1024}MB 上限` })
+  }
+
+  // ── Stage 5 硬限制 2：磁盘配额（上传前预检已声明大小）
+  try {
+    const used = await rt.handle.uploadsSize()
+    if (used + Math.max(declared, 0) > UPLOAD_QUOTA) {
+      return json(res, 413, {
+        error: `上传空间已用尽（配额 ${UPLOAD_QUOTA / 1024 / 1024}MB，已用 ${(used / 1024 / 1024).toFixed(1)}MB）`,
+      })
+    }
+  } catch {
+    // 配额预检失败不挡上传（写后还有一次强制结算）
+  }
+
   let size = 0
   const counter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctrl) {
@@ -377,8 +466,18 @@ async function uploadFile(
       Readable.toWeb(req).pipeThrough(counter) as ReadableStream<Uint8Array>,
     )
     touchSession(sessionId)
+    // ── Stage 5 硬限制 2 结算：实际落盘字节超配额 → 删掉刚写的文件，不留超限残留
+    const used = await rt.handle.uploadsSize().catch(() => 0)
+    if (used > UPLOAD_QUOTA) {
+      await rt.handle.deleteFile(`uploads/${name}`).catch(() => {})
+      return json(res, 413, {
+        error: `上传超出空间配额（${UPLOAD_QUOTA / 1024 / 1024}MB），已拒绝本次上传`,
+      })
+    }
   } catch (e) {
     req.destroy()
+    // 超限/中断会留半截文件 —— 尽力清掉
+    await rt.handle.deleteFile(`uploads/${name}`).catch(() => {})
     const msg = e instanceof Error ? e.message : String(e)
     return json(res, size > MAX_UPLOAD ? 413 : 502, { error: msg })
   }
@@ -786,6 +885,22 @@ function attachStage3BridgeHandlers(
   })
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
+    // Stage 5 凭据注入：不经过 stage4，直接走保险箱通道（解密→写沙箱文件，明文不出控制面）
+    if (VAULT_ENABLED && req.tool === 'vault_inject') {
+      const name = sanitizeSecretName(req.args?.name)
+      void (name
+        ? injectSecretToSandbox(ownerUserId, sessionId, name)
+        : Promise.resolve({ ok: false, error: '凭据名不合法（仅限字母数字._-，≤64 字符）' })
+      )
+        .then((result) => bridge.toolRpcResponse(req.callId, result))
+        .catch((err) =>
+          bridge.toolRpcResponse(req.callId, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        )
+      return
+    }
     void stage4
       .handleToolRpc(ownerUserId ?? null, sessionId, req)
       .then((result) => bridge.toolRpcResponse(req.callId, result))
@@ -948,8 +1063,11 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
+    browserGuard: BROWSER_GUARD,
+    vaultEnabled: VAULT_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
+  attachLogBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1336,8 +1454,11 @@ function openLegacyBridge(
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
     spacesEnabled: SPACES_ENABLED,
     schedulerEnabled: SCHEDULER_ENABLED,
+    browserGuard: BROWSER_GUARD,
+    vaultEnabled: VAULT_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
+  attachLogBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1842,6 +1963,7 @@ io.on('connection', (socket) => {
     eventQueue.clearSession(p.sessionId)
     jobRegistry.deleteSession(p.sessionId)
     queuedPreStartSteers.delete(p.sessionId)
+    sessionLogs.delete(p.sessionId)
     const fb = abortFallbackTimers.get(p.sessionId)
     if (fb) {
       clearTimeout(fb)
@@ -2527,6 +2649,74 @@ io.on('connection', (socket) => {
     l.bridge?.consoleClose()
   })
 
+  // ── Stage 5：沙箱日志查询（回传管道的控制面出口） ──────────────────────
+  socket.on('get_logs', async (p: { sessionId?: string; limit?: number }, ack?: (r: unknown) => void) => {
+    const sessionId = String(p?.sessionId ?? '')
+    if (!sessionId || !(await commercial.owns(userId, sessionId))) return ack?.({ ok: false })
+    const buf = sessionLogs.get(sessionId) ?? []
+    const limit = Math.max(1, Math.min(SESSION_LOG_CAP, Number(p?.limit) || 200))
+    ack?.({ ok: true, lines: buf.slice(-limit) })
+  })
+
+  // ── Stage 5：凭据保险箱（用户级，严格属主隔离；agent 侧只能经 vault_inject 受控注入） ──
+  socket.on('vault_list', async (_: unknown, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    const list = await store.listSecrets(userId ?? null)
+    ack?.({
+      ok: true,
+      secrets: list.map((s) => ({ name: s.name, createdAt: s.createdAt, updatedAt: s.updatedAt })),
+    })
+  })
+
+  socket.on('vault_put', async (p: { name?: string; value?: string }, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    try {
+      const name = sanitizeSecretName(p?.name)
+      if (!name) return ack?.({ ok: false, error: '名称仅限字母数字._-，≤64 字符' })
+      const value = String(p?.value ?? '')
+      if (!value) return ack?.({ ok: false, error: '凭据值不能为空' })
+      if (Buffer.byteLength(value, 'utf8') > SECRET_MAX_BYTES) {
+        return ack?.({ ok: false, error: `凭据值超过 ${SECRET_MAX_BYTES / 1024}KB 上限` })
+      }
+      const rec = await store.putSecret({
+        id: nid(),
+        userId: userId ?? 'default',
+        name,
+        ciphertext: encryptSecret(value),
+      })
+      ack?.({ ok: true, secret: { name: rec.name, createdAt: rec.createdAt, updatedAt: rec.updatedAt } })
+    } catch (e) {
+      ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  socket.on('vault_delete', async (p: { name?: string }, ack?: (r: unknown) => void) => {
+    if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
+    const name = sanitizeSecretName(p?.name)
+    if (!name) return ack?.({ ok: false })
+    ack?.({ ok: await store.deleteSecret(userId ?? null, name) })
+  })
+
+  // ── Stage 5：成本看板 —— 按 user 汇总 usage_records 与积分流水 ──────
+  socket.on('get_usage_summary', async (_: unknown, ack?: (r: unknown) => void) => {
+    try {
+      // 开放模式用归一化 key（'default'），与 recordSandboxUsage/chargeUsage 落库口径一致
+      const key = userSandboxKey(userId)
+      const sandbox = await store.sumUserSandboxUsage(userId ?? null)
+      const llm = await store.sumUserLlmUsage(key)
+      const records = await store.listUserUsageRecords(key, 30)
+      ack?.({
+        ok: true,
+        sandbox,
+        llm,
+        records,
+        balance: userId ? await store.getBalance(userId) : null,
+      })
+    } catch (e) {
+      ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
   // ── Stage 4：Spaces 交互空间 Socket API（所有写/读严格绑定当前 userId）──
   socket.on('space_list', async (_: unknown, ack?: (r: unknown) => void) => {
     const cb = typeof _ === 'function' ? (_ as (r: unknown) => void) : ack
@@ -2955,6 +3145,7 @@ http.listen(PORT, () => {
     memoryFiles: MEMORY_FILES_ENABLED ? 'on' : 'off',
     spaces: SPACES_ENABLED ? 'on' : 'off',
     scheduler: SCHEDULER_ENABLED ? 'on' : 'off',
+    browserGuard: BROWSER_GUARD ? 'on' : 'off',
     autoTitle: AUTO_TITLE ? 'on' : 'off',
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',

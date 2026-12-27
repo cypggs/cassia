@@ -10,6 +10,7 @@ import type {
   EventEnvelope,
   JobSnapshot,
   JoinSessionAck,
+  LogLine,
   MemoryFileEntry,
   MemoryFileName,
   SandboxUpdateEvent,
@@ -108,6 +109,40 @@ function upsertScheduleRun(list: ScheduledTaskRunRecord[], run: ScheduledTaskRun
  *   - `approvalAudits`：审批与熔断审计记录，随 `approval_audit_updated` 实时刷新；
  *   - `memoryFiles` / `memoryRevision`：共享 home 下 SOUL/USER/MEMORY 文件 CRUD 与变更通知。
  */
+export interface VaultSecretMeta {
+  name: string
+  createdAt: number
+  updatedAt: number
+}
+
+/** 成本看板汇总（get_usage_summary 应答；类型与 commercial/store.ts 对齐） */
+export interface UsageRecordItem {
+  id: string
+  recordType: 'llm_turn' | 'sandbox_runtime'
+  sessionId: string | null
+  sandboxId?: string
+  sandboxRuntimeMs: number
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  costMicros: number
+  creditsCharged: number
+  createdAt: number
+}
+
+export interface UsageSummary {
+  sandbox: { totalRuntimeMs: number; totalCostMicros: number; totalCredits: number }
+  llm: {
+    turns: number
+    totalInputTokens: number
+    totalOutputTokens: number
+    totalCostMicros: number
+    totalCredits: number
+  }
+  records: UsageRecordItem[]
+  balance: number | null
+}
+
 export function useCassia() {
   const { t } = useI18n()
   const socketRef = useRef<Socket | null>(null)
@@ -135,6 +170,8 @@ export function useCassia() {
   const [scheduleRuns, setScheduleRuns] = useState<ScheduledTaskRunRecord[]>([])
   const [highlightEventId, setHighlightEventId] = useState<string | null>(null)
   const [stickySharedSandbox, setStickySharedSandbox] = useState<SandboxUpdateEvent | null>(null)
+  /** 当前会话的沙箱日志（logs_update 推送累积；切会话清空重拉） */
+  const [logs, setLogs] = useState<LogLine[]>([])
   const lastIdRef = useRef<string | undefined>(undefined)
   /** 会话加载失败计数（join ack null）—— 页面据此弹 toast 提示重试 */
   const [loadError, setLoadError] = useState(0)
@@ -223,6 +260,7 @@ export function useCassia() {
       setSessionId(id)
       currentSessionRef.current = id
       setEvents([])
+      setLogs([])
       setActiveJob(null)
       setHighlightEventId(focusEventId ?? null)
       lastIdRef.current = undefined
@@ -383,6 +421,14 @@ export function useCassia() {
     })
     s.on('console_exited', () => {
       for (const cb of consoleExitListenersRef.current) cb()
+    })
+    s.on('logs_update', ({ sessionId: sid, lines, reset }: { sessionId: string; lines: LogLine[]; reset?: boolean }) => {
+      if (currentSessionRef.current !== sid || !Array.isArray(lines)) return
+      setLogs((prev) => {
+        const base = reset ? [] : prev
+        const merged = [...base, ...lines]
+        return merged.length > 1000 ? merged.slice(-1000) : merged
+      })
     })
 
     return () => {
@@ -680,6 +726,81 @@ export function useCassia() {
     socketRef.current?.emit('console_close', { sessionId })
   }, [])
 
+  /** 拉当前会话的沙箱日志快照（打开日志面板/重连对账用） */
+  const loadLogs = useCallback((sid: string, limit = 300): Promise<LogLine[]> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve([])
+    return new Promise((resolve) => {
+      s.emit('get_logs', { sessionId: sid, limit }, (res: { ok?: boolean; lines?: LogLine[] }) => {
+        const lines = res?.ok && Array.isArray(res.lines) ? res.lines : []
+        setLogs(lines)
+        resolve(lines)
+      })
+    })
+  }, [])
+
+  /** 成本看板：按 user 汇总 usage_records + 积分流水 */
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
+  const loadUsageSummary = useCallback((): Promise<UsageSummary | null> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      s.emit('get_usage_summary', {}, (res: { ok?: boolean } & Partial<UsageSummary>) => {
+        if (!res?.ok) return resolve(null)
+        const summary: UsageSummary = {
+          sandbox: res.sandbox ?? { totalRuntimeMs: 0, totalCostMicros: 0, totalCredits: 0 },
+          llm: res.llm ?? { turns: 0, totalInputTokens: 0, totalOutputTokens: 0, totalCostMicros: 0, totalCredits: 0 },
+          records: Array.isArray(res.records) ? res.records : [],
+          balance: typeof res.balance === 'number' ? res.balance : null,
+        }
+        setUsageSummary(summary)
+        resolve(summary)
+      })
+    })
+  }, [])
+
+  // ── Stage 5：凭据保险箱（用户级；agent 侧只能经 vault_inject 受控注入） ──
+  const [vaultSecrets, setVaultSecrets] = useState<VaultSecretMeta[]>([])
+  const loadVault = useCallback((): Promise<VaultSecretMeta[]> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve([])
+    return new Promise((resolve) => {
+      s.emit('vault_list', {}, (res: { ok?: boolean; secrets?: VaultSecretMeta[] }) => {
+        const list = res?.ok && Array.isArray(res.secrets) ? res.secrets : []
+        setVaultSecrets(list)
+        resolve(list)
+      })
+    })
+  }, [])
+
+  const saveVaultSecret = useCallback(
+    (name: string, value: string): Promise<{ ok: boolean; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: '未连接' })
+      return new Promise((resolve) => {
+        s.emit('vault_put', { name, value }, (res: { ok?: boolean; error?: string }) => {
+          if (res?.ok) void loadVault()
+          resolve({ ok: res?.ok === true, error: res?.error })
+        })
+      })
+    },
+    [loadVault],
+  )
+
+  const deleteVaultSecret = useCallback(
+    (name: string): Promise<boolean> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve(false)
+      return new Promise((resolve) => {
+        s.emit('vault_delete', { name }, (res: { ok?: boolean }) => {
+          if (res?.ok) void loadVault()
+          resolve(res?.ok === true)
+        })
+      })
+    },
+    [loadVault],
+  )
+
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
@@ -908,6 +1029,9 @@ export function useCassia() {
     renameSession, togglePin, archiveSession, deleteSession,
     searchMessages, sendToMain,
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,
+    logs, loadLogs,
+    usageSummary, loadUsageSummary,
+    vaultSecrets, loadVault, saveVaultSecret, deleteVaultSecret,
     wallet, sessionCredits, createCheckout, refreshWallet,
     rechargeOpen, setRechargeOpen, loadError,
   }
