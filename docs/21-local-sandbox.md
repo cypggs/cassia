@@ -9,7 +9,21 @@
 
 **访问边界**　开放模式下能访问站点的人共享同一个终端、文件和模型额度。仅供可信用户使用，建议在反代或 VPN 上限制访问，并关闭公网对 3000、4000 和沙箱端口的直接访问。单机容器与控制面共享内核。需要隔离不同用户时选 cloud。
 
-## 首次安装
+## 一键安装（推荐）
+
+[`deploy/install.sh`](../deploy/install.sh) 默认即 `SANDBOX_PROVIDER=local`，从一台干净的 Ubuntu 24.04+ / Debian 12+（x86_64）直接跑完系统依赖、镜像构建导入、沙箱与控制面 systemd 服务、Caddy 反代和部署自检：
+
+```bash
+# 交互式（按提示输入模型与 Key）
+curl -fsSL https://raw.githubusercontent.com/cypggs/cassia/main/deploy/install.sh | sudo bash
+
+# 或在克隆的仓库内重跑升级（已装镜像默认复用，加 REBUILD_IMAGE=1 强制重建）
+sudo APP_USER="$USER" bash deploy/install.sh
+```
+
+脚本支持 `APP_USER`、`INSTALL_DIR`、`PUBLIC_URL`、`DOMAIN`、`HTTP_PORT`、`WEB_PORT`、`SOCKET_PORT`、`SKIP_CADDY`、`SBX_HOME` 等环境变量覆盖。其中 `SBX_HOME` 可指定沙箱账号 `cassia-sbx` 的 home 位置（例如 `/data/cassia-sbx`），适合系统盘较小、需要把镜像层与 `cassia-home` 卷放到数据盘的机器（如 instabox）。
+
+## 手动分步安装
 
 按 [部署指南](deploy.md) 安装宿主机 systemd 版 Cassia。下列命令在仓库根目录执行，假设服务名为 `cassia-socket`、运行用户为 `ubuntu`、端口为 4000。模型网关及模型密钥仍配在控制面的 `.env.production`。仅用本地时无需 E2B 密钥。
 
@@ -21,7 +35,7 @@
 bash sandbox-ags/build.sh localhost/cassia-ags:local
 docker save localhost/cassia-ags:local -o cassia-desktop.tar
 
-# 将可信归档传至目标机，在目标仓库根目录执行
+# 将可信归档传至目标机，在目标仓库根目录执行（系统盘紧张时可在前面加 SBX_HOME=/data/cassia-sbx）
 sudo apt-get install -y podman uidmap slirp4netns nftables curl openssl
 sudo bash deploy/local-sandbox/install.sh localhost/cassia-ags:local < cassia-desktop.tar
 sudo bash deploy/local-sandbox/select.sh local

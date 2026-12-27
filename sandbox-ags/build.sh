@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# 复用桌面模板。额外的多阶段 COPY 只给 Docker 使用，E2B CLI 不支持。
+# 复用桌面模板。额外的多阶段 COPY 只给 Docker/Podman 使用，E2B CLI 不支持。
+# 默认使用 docker（存在时），否则回退 podman；可用 CONTAINER_ENGINE 显式指定。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+ENGINE="${CONTAINER_ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
+if [[ "$ENGINE" == docker ]]; then
+  export DOCKER_BUILDKIT=1
+fi
 {
   cat sandbox-desktop/e2b.Dockerfile
   cat <<'DOCKERFILE'
@@ -13,4 +18,4 @@ COPY --chmod=755 sandbox-ags/start.sh /opt/cassia-desktop/start-ags.sh
 EXPOSE 49983
 CMD ["/opt/cassia-desktop/start-ags.sh"]
 DOCKERFILE
-} | docker build --platform linux/amd64 -f - -t "${1:-cassia-ags:local}" .
+} | "$ENGINE" build --platform linux/amd64 -f - -t "${1:-cassia-ags:local}" .

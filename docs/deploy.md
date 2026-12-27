@@ -1,5 +1,7 @@
 # Cassia 部署指南
 
+> **更省事的新入口（推荐）**：直接使用 [`deploy/install.sh`](../deploy/install.sh) 一键部署并自检：默认 `SANDBOX_PROVIDER=local`（同机 rootless Podman 本地沙箱，更快、无需 E2B key，单用户推荐），也可 `SANDBOX_PROVIDER=cloud` 接 E2B API 兼容的云端沙箱（腾讯云 AGS / 原生 E2B）。命令示例见 [README「快速开始：极简一键部署」](../README.md#快速开始极简一键部署推荐) 与 [docs/21-local-sandbox.md](21-local-sandbox.md)。下文为手动部署、Docker Compose（云端）与 EC2 自举指南。
+
 使用腾讯云时请按[Agent Sandbox 迁移指南](tencent-ags.md)准备镜像、工具和环境变量。下面的模板构建、画面直连和超时策略说明适用于原生 E2B。
 
 给 AI agent 和人类共用的部署文档。三种方式任选其一，都已在真实环境验证。
@@ -25,7 +27,7 @@
 > 每个问题都附了「怎么获取」和「格式示例」，用户不知道时就按示例引导。
 | # | 要问的问题 | 必需 | 获取途径 / 格式示例 | 缺了的后果 |
 |---|---|---|---|---|
-| 1 | **E2B API key** | ✅ | https://e2b.dev 注册即得，`e2b_...` 开头 | 无法起沙箱。只能退到本机 runtime 开发模式（见 6.3，不推荐生产） |
+| 1 | **云端沙箱 Key**（E2B / 腾讯云 AGS 的 E2B 兼容 Key） | cloud 模式必需 | E2B: https://e2b.dev（`e2b_...`）；AGS: `E2B_DOMAIN=ap-guangzhou.tencentags.com` + E2B 兼容 Key | 云端模式无法起沙箱；选 `SANDBOX_PROVIDER=local` 本地沙箱则不需要此 key |
 | 2 | **模型三件套：provider 名 + API key + 模型 ID** | ✅ | 见下方说明 | agent 第一次 LLM 调用就无声死掉（最难排查的坑，见 7.3） |
 | 3 | **访问地址** | ✅ | 域名（推荐，自动 HTTPS）或公网 IP（纯 HTTP） | 决定 `NEXT_PUBLIC_SOCKET_URL`（构建时 baked 进前端）和 Caddy 站点地址，**必须在 build 之前定死** |
 | 4 | **服务器** | ✅ | 任意能跑 Docker（含 compose ≥ 2.23）或 Node 22 的 Linux | 方式 A/B/C 的选择依据 |

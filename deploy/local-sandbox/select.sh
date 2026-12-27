@@ -6,17 +6,20 @@ case "$mode" in
   local|cloud) ;;
   *) echo 'usage: sudo bash deploy/local-sandbox/select.sh local|cloud' >&2; exit 2 ;;
 esac
-port=${SOCKET_PORT:-4000}
 dir=/etc/systemd/system/cassia-socket.service.d
 install -d "$dir"
 file="$dir/50-sandbox-provider.conf"
 backup=$(mktemp -d)
 trap 'rm -f "$backup/previous" "$backup/next"; rmdir "$backup"' EXIT
 if [[ -f $file ]]; then cp "$file" "$backup/previous"; fi
+env_file="$(systemctl show cassia-socket -p WorkingDirectory --value)/.env.production"
+port=${SOCKET_PORT:-}
+if [[ -z $port && -f $env_file ]]; then port=$(sed -n 's/^SOCKET_PORT=//p' "$env_file" | tail -n 1); fi
+: "${port:=4000}"
 if [[ $mode == local ]]; then
   systemctl start cassia-sandbox
   for path in 18330/healthz 49983/health; do
-    curl --noproxy '*' -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$path"
+    curl --noproxy '*' -fsS --max-time 5 --retry 12 --retry-delay 1 --retry-all-errors -o /dev/null "http://127.0.0.1:$path"
   done
   cat > "$backup/next" <<'UNIT'
 [Unit]
@@ -27,7 +30,6 @@ EnvironmentFile=/etc/cassia-sandbox/runtime.env
 UnsetEnvironment=E2B_API_KEY E2B_ACCESS_TOKEN
 UNIT
 else
-  env_file="$(systemctl show cassia-socket -p WorkingDirectory --value)/.env.production"
   if ! grep -Eq '^E2B_API_KEY=.+$' "$env_file"; then
     echo 'Set E2B_API_KEY in .env.production before selecting cloud.' >&2
     exit 1

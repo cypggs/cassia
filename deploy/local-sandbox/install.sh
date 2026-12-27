@@ -1,18 +1,36 @@
 #!/usr/bin/env bash
-# Install before selecting local. Input is an OCI / docker-save archive on stdin.
+# Install before selecting local. Input is an OCI / docker-save archive on stdin when $1 is given.
+# Env: APP_USER (control-plane user, default ubuntu), SBX_HOME (optional home dir for cassia-sbx).
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${APP_USER:=ubuntu}"
+sbx_home="${SBX_HOME:-/home/cassia-sbx}"
 app_uid=$(id -u "$APP_USER")
 if ! id cassia-sbx >/dev/null 2>&1; then
-  useradd -m -s /usr/sbin/nologin cassia-sbx
+  useradd -m -d "$sbx_home" -s /usr/sbin/nologin cassia-sbx
+elif [[ -n ${SBX_HOME:-} && $(getent passwd cassia-sbx | cut -d: -f6) != "$sbx_home" ]]; then
+  usermod -d "$sbx_home" cassia-sbx
 fi
+sbx_home=$(getent passwd cassia-sbx | cut -d: -f6)
+# Ensure subuid/subgid mappings exist even if the user pre-existed without them.
+for sub in subuid subgid; do
+  if ! grep -q '^cassia-sbx:' "/etc/$sub" 2>/dev/null; then
+    start=100000
+    while grep -qE ":$start:" "/etc/$sub" 2>/dev/null; do start=$((start + 65536)); done
+    usermod "--add-$sub" "$start-$((start + 65535))" cassia-sbx
+  fi
+done
 uid=$(id -u cassia-sbx)
+gid=$(id -g cassia-sbx)
 [[ $uid != 0 && $uid != "$app_uid" ]]
+install -d -m 700 -o "$uid" -g "$gid" "$sbx_home"
 loginctl enable-linger cassia-sbx
 systemctl start "user@$uid.service"
+if [[ ! -d "/run/user/$uid" ]]; then
+  install -d -m 700 -o "$uid" -g "$gid" "/run/user/$uid"
+fi
 podman_sbx() {
-  (cd / && runuser -u cassia-sbx -- env XDG_RUNTIME_DIR="/run/user/$uid" podman "$@")
+  (cd / && runuser -u cassia-sbx -- env HOME="$sbx_home" XDG_RUNTIME_DIR="/run/user/$uid" podman "$@")
 }
 if [[ -n ${1:-} ]]; then
   podman_sbx load
