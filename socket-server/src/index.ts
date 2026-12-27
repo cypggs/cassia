@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { Server } from 'socket.io'
@@ -8,8 +11,13 @@ import {
   MAX_MEMORY_FILE_BYTES,
   MEMORY_FILES,
   MEMORY_SEED_MARKER,
+  MEMORY_SEED_MARKER_V2,
+  memoryFilesToSeed,
   MEMORY_TEMPLATES,
   nid,
+  sanitizeForDisplay,
+  SANDBOX_CONSTITUTION_META_PATH,
+  SANDBOX_CONSTITUTION_PATH,
 } from '@cassia/shared'
 import type {
   AgentEvent,
@@ -37,6 +45,8 @@ import {
   type BridgeApprovalRequest,
   type BridgeApprovalResult,
   type BridgeCircuitBroken,
+  type BridgePromptAssemblyReport,
+  type BridgePromptSnapshot,
   type BridgeSteerAck,
   type BridgeToolRpcRequest,
 } from './bridge.js'
@@ -55,6 +65,7 @@ import {
   DEFAULT_SIDE_TITLE,
   isApprovalGate,
   isBrowserGuard,
+  isPromptPipeline,
   isMainSideChat,
   isMemoryFiles,
   isSchedulerEnabled,
@@ -89,6 +100,7 @@ const MEMORY_FILES_ENABLED = isMemoryFiles()
 const SPACES_ENABLED = isSpacesEnabled()
 const SCHEDULER_ENABLED = isSchedulerEnabled()
 const BROWSER_GUARD = isBrowserGuard()
+const PROMPT_PIPELINE_ENABLED = isPromptPipeline()
 const APPROVAL_TIMEOUT_MS = Math.max(
   3_000,
   Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
@@ -221,6 +233,71 @@ function attachLogBridgeHandlers(sessionId: string, bridge: RuntimeBridge): void
   bridge.on('open', () => bridge.logsGet())
 }
 
+// ── Stage 6：生效 Prompt 组装结果（查看器数据源） ──────────────────────────
+/** 每个会话最近一次 runtime 上报的组装摘要（pi 每次 spawn/revive 都会推） */
+const lastPromptAssembly = new Map<string, BridgePromptAssemblyReport>()
+/** prompt_assembly_get 的挂起请求（bridge 断线即拒绝，防止悬空） */
+const pendingPromptGets = new Map<string, (snap: BridgePromptSnapshot) => void>()
+
+function attachPromptBridgeHandlers(sessionId: string, bridge: RuntimeBridge): void {
+  bridge.on('prompt_assembly', (report: BridgePromptAssemblyReport) => {
+    lastPromptAssembly.set(sessionId, report)
+  })
+  bridge.on('prompt_snapshot', (snap: BridgePromptSnapshot) => {
+    const resolve = pendingPromptGets.get(sessionId)
+    if (resolve) {
+      pendingPromptGets.delete(sessionId)
+      resolve(snap)
+    }
+  })
+  bridge.on('open', () => {
+    lastPromptAssembly.delete(sessionId)
+    const reject = pendingPromptGets.get(sessionId)
+    if (reject) {
+      pendingPromptGets.delete(sessionId)
+      reject({ ok: false, error: 'runtime 重连中' })
+    }
+  })
+}
+
+// ── Stage 6：L0 宪法同步进沙箱（幂等，内容哈希不变不写；改宪法不用重发镜像） ──
+const PROMPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'prompts')
+let constitutionBundle: { md: string; meta: string } | null = null
+
+function loadConstitutionBundle(): { md: string; meta: string } | null {
+  if (constitutionBundle) return constitutionBundle
+  try {
+    const md = readFileSync(join(PROMPTS_DIR, 'constitution.md'), 'utf8')
+    let meta = ''
+    try {
+      meta = readFileSync(join(PROMPTS_DIR, 'constitution.meta.json'), 'utf8')
+    } catch { /* 元数据缺失时正文里的版本号兜底 */ }
+    constitutionBundle = { md, meta }
+    return constitutionBundle
+  } catch (e) {
+    console.warn('[stage6] 读取仓库 prompts/constitution.md 失败:', e instanceof Error ? e.message : e)
+    return null
+  }
+}
+
+async function syncConstitutionToHandle(handle: RuntimeHandle): Promise<void> {
+  if (!PROMPT_PIPELINE_ENABLED) return
+  const bundle = loadConstitutionBundle()
+  if (!bundle) return
+  try {
+    const existingMd = await handle.readTextFile(SANDBOX_CONSTITUTION_PATH)
+    const existingMeta = await handle.readTextFile(SANDBOX_CONSTITUTION_META_PATH)
+    if (existingMd !== bundle.md || existingMeta !== bundle.meta) {
+      await handle.writeFile(SANDBOX_CONSTITUTION_PATH, Buffer.from(bundle.md, 'utf8'))
+      if (bundle.meta) await handle.writeFile(SANDBOX_CONSTITUTION_META_PATH, Buffer.from(bundle.meta, 'utf8'))
+      console.log(`[stage6] 宪法已同步到沙箱 ${handle.sandboxId}（${bundle.md.length}B）`)
+    }
+  } catch (e) {
+    // 同步失败不阻断会话：runtime 会落到镜像内置兜底副本
+    console.warn(`[stage6] 宪法同步到沙箱 ${handle.sandboxId} 失败:`, e instanceof Error ? e.message : e)
+  }
+}
+
 function screenScopeOf(userKey: string): string {
   return 'u-' + createHash('sha256').update(userKey).digest('hex').slice(0, 16)
 }
@@ -304,6 +381,7 @@ const http = createServer((req, res) => {
         memoryFiles: MEMORY_FILES_ENABLED,
         spaces: SPACES_ENABLED,
         scheduler: SCHEDULER_ENABLED,
+        promptPipeline: PROMPT_PIPELINE_ENABLED,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
       }))
     })
@@ -670,6 +748,21 @@ function emitMemoryUpdated(userId: string | undefined, file?: MemoryFileName): v
   else io.emit('memory_updated', { file })
 }
 
+/** Stage 6：L1 文件每次写入记一个版本（失败不阻断主流程，版本历史是增强不是门槛） */
+async function recordMemoryVersion(
+  userId: string | undefined,
+  name: MemoryFileName,
+  content: string,
+  source: 'user' | 'agent' | 'rollback',
+): Promise<void> {
+  if (!MEMORY_FILES_ENABLED) return
+  try {
+    await store.createMemoryFileVersion({ id: nid(), userId: userId ?? null, name, content, source })
+  } catch (e) {
+    console.warn(`[stage6] 记录 ${name} 版本（${source}）失败:`, e instanceof Error ? e.message : e)
+  }
+}
+
 function approvalUpdateEventFromRecord(rec: ApprovalAuditRecord): ApprovalUpdateEvent {
   return {
     id: nid(),
@@ -881,7 +974,19 @@ function attachStage3BridgeHandlers(
   })
 
   bridge.on('memory_file_changed', (file: MemoryFileName) => {
-    if (MEMORY_FILES_ENABLED) emitMemoryUpdated(ownerUserId, file)
+    if (!MEMORY_FILES_ENABLED) return
+    emitMemoryUpdated(ownerUserId, file)
+    // agent 经工具写回 L1 文件同样入版本历史（写后内容以沙箱为准）
+    void (async () => {
+      try {
+        const handle = await ensureMemoryHandle(ownerUserId, sessionId)
+        const content = await handle.readTextFile(file)
+        if (content === null) return
+        await recordMemoryVersion(ownerUserId, file, content, 'agent')
+      } catch (e) {
+        console.warn(`[stage6] 记录 ${file} agent 版本失败:`, e instanceof Error ? e.message : e)
+      }
+    })()
   })
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
@@ -957,12 +1062,20 @@ async function ensureMemoryHandle(userId: string | undefined, sessionId?: string
 }
 
 async function seedMemoryInHandleIfNeeded(handle: RuntimeHandle): Promise<void> {
-  if (await handle.fileExists(MEMORY_SEED_MARKER)) return
-  for (const name of MEMORY_FILES) {
+  // v1 标记存在的存量 home：不复活用户删过的文件，只补种 Stage 6 新增的两份（一次）
+  const plan = memoryFilesToSeed(
+    await handle.fileExists(MEMORY_SEED_MARKER),
+    await handle.fileExists(MEMORY_SEED_MARKER_V2),
+    !PROMPT_PIPELINE_ENABLED,
+  )
+  if (!plan.files.length) return
+  for (const name of plan.files) {
     if (await handle.fileExists(name)) continue
     await handle.writeFile(name, Buffer.from(MEMORY_TEMPLATES[name], 'utf8'))
   }
-  await handle.writeFile(MEMORY_SEED_MARKER, Buffer.from(`seeded_at=${new Date().toISOString()}\n`, 'utf8'))
+  const stamp = Buffer.from(`seeded_at=${new Date().toISOString()}\n`, 'utf8')
+  if (plan.writeV1) await handle.writeFile(MEMORY_SEED_MARKER, stamp)
+  if (plan.writeV2) await handle.writeFile(MEMORY_SEED_MARKER_V2, stamp)
 }
 
 async function readAllMemoryFiles(handle: RuntimeHandle): Promise<MemoryFileEntry[]> {
@@ -1065,9 +1178,11 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
     vaultEnabled: VAULT_ENABLED,
+    promptPipeline: PROMPT_PIPELINE_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
   attachLogBridgeHandlers(sessionId, bridge)
+  attachPromptBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1331,6 +1446,7 @@ async function ensureSharedRuntime(sessionId: string): Promise<ActiveRuntime> {
   const userKey = userSandboxKey(owner)
 
   const { userLive, freshlyActive } = await ensureUserSandbox(userKey, owner, sessionId)
+  await syncConstitutionToHandle(userLive.handle)
   await store.linkSessionSandbox(sessionId, owner)
   const wasKnown = userLive.sessions.has(sessionId)
   userLive.sessions.add(sessionId)
@@ -1456,9 +1572,11 @@ function openLegacyBridge(
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
     vaultEnabled: VAULT_ENABLED,
+    promptPipeline: PROMPT_PIPELINE_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
   attachLogBridgeHandlers(sessionId, bridge)
+  attachPromptBridgeHandlers(sessionId, bridge)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -1516,6 +1634,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
       emit(sessionId, systemEvent('正在唤醒计算环境…'))
       try {
         await existing.handle.resume()
+        await syncConstitutionToHandle(existing.handle)
         existing.bridge = openLegacyBridge(sessionId, existing.handle, sessionKind, ownerUserId)
         existing.dormant = false
         existing.lastActive = Date.now()
@@ -1536,6 +1655,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
       if (remembered) {
         try {
           const handle = await reconnect(remembered, sessionId, MODEL, { sharedSandbox: false })
+          await syncConstitutionToHandle(handle)
           const bridge = openLegacyBridge(sessionId, handle, sessionKind, ownerUserId)
           const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           legacyLive.set(sessionId, l)
@@ -1550,6 +1670,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
 
     emit(sessionId, systemEvent('正在准备计算环境…'))
     const handle = await provision({ model: MODEL, sessionId, sharedSandbox: false })
+    await syncConstitutionToHandle(handle)
     const bridge = openLegacyBridge(sessionId, handle, sessionKind, ownerUserId)
     const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
     legacyLive.set(sessionId, l)
@@ -1793,6 +1914,7 @@ io.on('connection', (socket) => {
     memoryFiles: MEMORY_FILES_ENABLED,
     spaces: SPACES_ENABLED,
     scheduler: SCHEDULER_ENABLED,
+    promptPipeline: PROMPT_PIPELINE_ENABLED,
   }
   socket.emit('server_features', features)
 
@@ -2504,7 +2626,7 @@ io.on('connection', (socket) => {
     ) => {
       if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
       if (!p?.name || !isMemoryFileName(p.name)) {
-        return ack?.({ ok: false, error: '仅允许编辑 SOUL.md / USER.md / MEMORY.md' })
+        return ack?.({ ok: false, error: '仅允许编辑 SOUL.md / IDENTITY.md / USER.md / AGENTS.md / MEMORY.md' })
       }
       if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
         return ack?.({ ok: false, error: '无权访问该会话' })
@@ -2518,6 +2640,7 @@ io.on('connection', (socket) => {
         const handle = await ensureMemoryHandle(userId, p.sessionId)
         await seedMemoryInHandleIfNeeded(handle)
         await handle.writeFile(p.name, Buffer.from(content, 'utf8'))
+        await recordMemoryVersion(userId, p.name, content, 'user')
         emitMemoryUpdated(userId, p.name)
         ack?.({
           ok: true,
@@ -2544,7 +2667,7 @@ io.on('connection', (socket) => {
     ) => {
       if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
       if (!p?.name || !isMemoryFileName(p.name)) {
-        return ack?.({ ok: false, error: '仅允许删除 SOUL.md / USER.md / MEMORY.md' })
+        return ack?.({ ok: false, error: '仅允许删除 SOUL.md / IDENTITY.md / USER.md / AGENTS.md / MEMORY.md' })
       }
       if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
         return ack?.({ ok: false, error: '无权访问该会话' })
@@ -2569,7 +2692,7 @@ io.on('connection', (socket) => {
     ) => {
       if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
       if (!p?.name || !isMemoryFileName(p.name)) {
-        return ack?.({ ok: false, error: '仅允许重置 SOUL.md / USER.md / MEMORY.md' })
+        return ack?.({ ok: false, error: '仅允许重置 SOUL.md / IDENTITY.md / USER.md / AGENTS.md / MEMORY.md' })
       }
       if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
         return ack?.({ ok: false, error: '无权访问该会话' })
@@ -2579,6 +2702,7 @@ io.on('connection', (socket) => {
         await seedMemoryInHandleIfNeeded(handle)
         const content = MEMORY_TEMPLATES[p.name]
         await handle.writeFile(p.name, Buffer.from(content, 'utf8'))
+        await recordMemoryVersion(userId, p.name, content, 'user')
         emitMemoryUpdated(userId, p.name)
         ack?.({
           ok: true,
@@ -2593,6 +2717,161 @@ io.on('connection', (socket) => {
         })
       } catch (e) {
         ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  // ── Stage 6：生效 Prompt 查看器 + L1 版本历史/回滚 ────────────────────
+  socket.on(
+    'prompt_assembly_get',
+    async (
+      p: { sessionId?: string },
+      ack?: (r: {
+        ok: boolean
+        report?: BridgePromptAssemblyReport
+        text?: string
+        cached?: boolean
+        error?: string
+      }) => void,
+    ) => {
+      if (!PROMPT_PIPELINE_ENABLED) {
+        return ack?.({ ok: false, error: 'PROMPT_PIPELINE=0：旧组装路径无组装结果' })
+      }
+      const sessionId = String(p?.sessionId ?? '')
+      if (!sessionId || !(await commercial.owns(userId, sessionId))) {
+        return ack?.({ ok: false, error: '会话不存在' })
+      }
+      const bridge = getActiveBridge(sessionId)
+      if (!bridge) {
+        const cached = lastPromptAssembly.get(sessionId)
+        return ack?.({
+          ok: false,
+          error: '会话未连接 runtime（发一条消息唤醒后再试）',
+          ...(cached ? { report: cached, cached: true } : {}),
+        })
+      }
+      const snap = await new Promise<BridgePromptSnapshot>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingPromptGets.delete(sessionId)
+          resolve({ ok: false, error: 'prompt_get 超时（10s）' })
+        }, 10_000)
+        timer.unref()
+        pendingPromptGets.set(sessionId, (r) => {
+          clearTimeout(timer)
+          resolve(r)
+        })
+        if (!bridge.promptGet()) {
+          pendingPromptGets.delete(sessionId)
+          clearTimeout(timer)
+          resolve({ ok: false, error: 'runtime 通道未就绪' })
+        }
+      })
+      if (!snap.ok || !snap.report) {
+        const cached = lastPromptAssembly.get(sessionId)
+        return ack?.({
+          ok: false,
+          error: snap.error ?? '组装结果不可用',
+          ...(cached ? { report: cached, cached: true } : {}),
+        })
+      }
+      lastPromptAssembly.set(sessionId, snap.report)
+      // runtime 已脱敏一次，控制面再脱敏一次双保险
+      ack?.({ ok: true, report: snap.report, text: sanitizeForDisplay(snap.text ?? '') })
+    },
+  )
+
+  socket.on(
+    'memory_versions_list',
+    async (
+      p: { name?: string; sessionId?: string; limit?: number },
+      ack?: (r: { ok: boolean; versions?: unknown[]; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name)) {
+        return ack?.({ ok: false, error: '仅支持 SOUL.md / IDENTITY.md / USER.md / AGENTS.md / MEMORY.md' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const versions = await store.listMemoryFileVersions(userId ?? null, p.name, p.limit ?? 20)
+        // 列表只带元数据；正文经 memory_versions_read 按需取，防超大 payload
+        return ack?.({
+          ok: true,
+          versions: versions.map((v) => ({
+            id: v.id,
+            name: v.name,
+            size: v.size,
+            source: v.source,
+            createdAt: v.createdAt,
+          })),
+        })
+      } catch (e) {
+        return ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'memory_versions_read',
+    async (
+      p: { name?: string; versionId?: string; sessionId?: string },
+      ack?: (r: { ok: boolean; content?: string; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name) || !p?.versionId) {
+        return ack?.({ ok: false, error: '参数不合法' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const versions = await store.listMemoryFileVersions(userId ?? null, p.name, 100)
+        const found = versions.find((v) => v.id === p.versionId)
+        if (!found) return ack?.({ ok: false, error: '版本不存在（可能已超保留上限 20 版）' })
+        return ack?.({ ok: true, content: found.content })
+      } catch (e) {
+        return ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'memory_versions_rollback',
+    async (
+      p: { name?: string; versionId?: string; sessionId?: string },
+      ack?: (r: { ok: boolean; file?: MemoryFileEntry; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name) || !p?.versionId) {
+        return ack?.({ ok: false, error: '参数不合法' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const versions = await store.listMemoryFileVersions(userId ?? null, p.name, 100)
+        const found = versions.find((v) => v.id === p.versionId)
+        if (!found) return ack?.({ ok: false, error: '版本不存在（可能已超保留上限 20 版）' })
+        const handle = await ensureMemoryHandle(userId, p.sessionId)
+        await seedMemoryInHandleIfNeeded(handle)
+        await handle.writeFile(p.name, Buffer.from(found.content, 'utf8'))
+        // 回滚本身也是一次写入：记为新版本（source=rollback），可再回滚
+        await recordMemoryVersion(userId, p.name, found.content, 'rollback')
+        emitMemoryUpdated(userId, p.name)
+        return ack?.({
+          ok: true,
+          file: {
+            name: p.name,
+            exists: true,
+            content: found.content,
+            size: Buffer.byteLength(found.content, 'utf8'),
+            updatedAt: Date.now(),
+            template: MEMORY_TEMPLATES[p.name],
+          },
+        })
+      } catch (e) {
+        return ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
       }
     },
   )
@@ -3122,7 +3401,7 @@ async function waitAndSend(
 
 http.listen(PORT, () => {
   console.log(
-    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}  spaces=${SPACES_ENABLED ? 'on' : 'off'}  scheduler=${SCHEDULER_ENABLED ? 'on' : 'off'}`,
+    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}  spaces=${SPACES_ENABLED ? 'on' : 'off'}  scheduler=${SCHEDULER_ENABLED ? 'on' : 'off'}  pipeline=${PROMPT_PIPELINE_ENABLED ? 'on' : 'off'}`,
   )
   commercial.logStartup()
   console.log(

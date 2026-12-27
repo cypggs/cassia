@@ -9,6 +9,7 @@ import type {
   ApprovalOutcome,
   ApprovalRiskLevel,
   ApprovalStatus,
+  MemoryFileName,
   NowThenVerdict,
   SandboxStatus,
   ScheduledRunStatus,
@@ -25,6 +26,7 @@ import type {
   SpaceRunStatus,
   SpaceSummary,
 } from '@cassia/shared'
+import type { MemoryFileVersionRecord } from './store.js'
 import {
   buildSearchSnippet,
   currentSandboxId,
@@ -301,6 +303,19 @@ export class SqliteStore implements Store {
       );
       CREATE INDEX IF NOT EXISTS idx_user_secrets_user
         ON user_secrets(user_id, updated_at DESC);
+
+      -- CAS-282 Stage 6：L1 记忆/人格文件版本历史（回滚用；每文件留最近 20 版）
+      CREATE TABLE IF NOT EXISTS memory_file_versions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memver_user_name
+        ON memory_file_versions(user_id, name, created_at DESC);
     `)
     this.migrateSchema()
     this.migrateLegacySandboxesSync()
@@ -788,6 +803,54 @@ export class SqliteStore implements Store {
       .prepare('DELETE FROM user_secrets WHERE user_id = ? AND name = ?')
       .run(userSandboxKey(userId), name)
     return r.changes > 0
+  }
+
+  // ── L1 文件版本历史（CAS-282 Stage 6） ───────────────────────────────
+  async listMemoryFileVersions(userId: string | null, name: MemoryFileName, limit = 20): Promise<MemoryFileVersionRecord[]> {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM memory_file_versions WHERE user_id = ? AND name = ? ORDER BY created_at DESC LIMIT ?',
+      )
+      .all(userSandboxKey(userId), name, Math.max(1, Math.min(100, limit))) as unknown as Array<{
+      id: string; user_id: string; name: string; content: string; size: number; source: string; created_at: number
+    }>
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_id,
+      name: r.name as MemoryFileVersionRecord['name'],
+      content: r.content,
+      size: r.size,
+      source: r.source as MemoryFileVersionRecord['source'],
+      createdAt: r.created_at,
+    }))
+  }
+
+  async createMemoryFileVersion(rec: {
+    id: string
+    userId: string | null
+    name: MemoryFileName
+    content: string
+    source: 'user' | 'agent' | 'rollback'
+    now?: number
+  }): Promise<MemoryFileVersionRecord> {
+    const now = rec.now ?? Date.now()
+    const key = userSandboxKey(rec.userId)
+    const size = Buffer.byteLength(rec.content, 'utf8')
+    this.db
+      .prepare(
+        `INSERT INTO memory_file_versions (id, user_id, name, content, size, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(rec.id, key, rec.name, rec.content, size, rec.source, now)
+    // 每文件最多留 20 版，超出裁剪最旧
+    this.db
+      .prepare(
+        `DELETE FROM memory_file_versions WHERE user_id = ? AND name = ? AND id NOT IN (
+           SELECT id FROM memory_file_versions WHERE user_id = ? AND name = ? ORDER BY created_at DESC LIMIT 20
+         )`,
+      )
+      .run(key, rec.name, key, rec.name)
+    return { id: rec.id, userId: key, name: rec.name, content: rec.content, size, source: rec.source, createdAt: now }
   }
 
   async close(): Promise<void> {

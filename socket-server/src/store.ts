@@ -4,6 +4,7 @@ import type {
   ApprovalDecisionResult,
   ApprovalOutcome,
   ApprovalStatus,
+  MemoryFileName,
   NowThenVerdict,
   SandboxStatus,
   ScheduledRunStatus,
@@ -108,6 +109,16 @@ export function isSchedulerEnabled(env: NodeJS.ProcessEnv = process.env): boolea
  */
 export function isBrowserGuard(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env.BROWSER_GUARD?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/**
+ * Stage 6 宪法分层 + Prompt 组装流水线开关（CAS-282）。
+ * 默认开启；设 PROMPT_PIPELINE=0 / false / off 立即回退 Stage 3-5 的旧组装路径。
+ */
+export function isPromptPipeline(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.PROMPT_PIPELINE?.trim().toLowerCase()
   if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
   return true
 }
@@ -304,6 +315,22 @@ export interface UserSecretRecord {
   updatedAt: number
 }
 
+/**
+ * L1 记忆/人格文件版本快照（CAS-282 Stage 6）。
+ * 每次写入（用户编辑 / agent 写回 / 回滚）生成一条版本，可按版本回滚；
+ * 每文件保留最近 20 版（超出自动裁剪）。内容即沙箱文件内容，不含密钥。
+ */
+export interface MemoryFileVersionRecord {
+  id: string
+  userId: string
+  name: MemoryFileName
+  content: string
+  size: number
+  /** user = 用户经 UI 编辑；agent = agent 工具写回；rollback = 版本回滚 */
+  source: 'user' | 'agent' | 'rollback'
+  createdAt: number
+}
+
 export interface UpsertUserSandboxInput {
   userId?: string | null
   /** undefined = 保持现有 sandbox_id；null = 清空；string = 写入（带 provider 前缀） */
@@ -429,6 +456,17 @@ export interface CoreStore {
   putSecret(rec: { id: string; userId: string; name: string; ciphertext: string; now?: number }): Promise<UserSecretRecord>
   getSecret(userId: string | null, name: string): Promise<UserSecretRecord | undefined>
   deleteSecret(userId: string | null, name: string): Promise<boolean>
+
+  // ── L1 文件版本历史（CAS-282 Stage 6；回滚 = 写回某版本内容并生成新版本） ──
+  listMemoryFileVersions(userId: string | null, name: MemoryFileName, limit?: number): Promise<MemoryFileVersionRecord[]>
+  createMemoryFileVersion(rec: {
+    id: string
+    userId: string | null
+    name: MemoryFileName
+    content: string
+    source: 'user' | 'agent' | 'rollback'
+    now?: number
+  }): Promise<MemoryFileVersionRecord>
 
   close(): Promise<void>
 }

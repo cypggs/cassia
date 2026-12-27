@@ -6,7 +6,10 @@ import {
   MEMORY_MARKER_END,
   MEMORY_MARKER_START,
   MEMORY_SEED_MARKER,
+  MEMORY_SEED_MARKER_V2,
   MEMORY_TEMPLATES,
+  memoryFilesToSeed,
+  type MemoryFileName,
   type SessionKind,
 } from '@cassia/shared'
 
@@ -84,16 +87,20 @@ export const MAIN_MEMORY_FILES = MEMORY_FILES
  *   - 绝不覆盖已有文件（使用 wx 独占创建）；
  *   - 写下 `.cassia-memory-seeded` 标记，用户主动删除某文件后不会被悄悄复活。
  */
-export function seedMemoryTemplatesIfNeeded(cwd: string): boolean {
+export function seedMemoryTemplatesIfNeeded(cwd: string, legacyMode = false): boolean {
   if (!cwd) return false
   try {
     mkdirSync(cwd, { recursive: true })
     const realBase = realpathSync(resolve(cwd))
-    const marker = join(realBase, MEMORY_SEED_MARKER)
-    if (existsSync(marker)) return false
+    const plan = memoryFilesToSeed(
+      existsSync(join(realBase, MEMORY_SEED_MARKER)),
+      existsSync(join(realBase, MEMORY_SEED_MARKER_V2)),
+      legacyMode,
+    )
+    if (!plan.files.length) return false
 
     let seededAny = false
-    for (const name of MEMORY_FILES) {
+    for (const name of plan.files) {
       const target = join(realBase, name)
       if (existsSync(target)) continue
       try {
@@ -103,16 +110,31 @@ export function seedMemoryTemplatesIfNeeded(cwd: string): boolean {
         // 并发创建或文件已存在时静默跳过
       }
     }
-    try {
-      writeFileSync(marker, `seeded_at=${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
-    } catch { /* 并发标记已存在 */ }
+    const stamp = `seeded_at=${new Date().toISOString()}\n`
+    if (plan.writeV1) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* 并发标记已存在 */ }
+    }
+    if (plan.writeV2) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER_V2), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* 并发标记已存在 */ }
+    }
     return seededAny
   } catch {
     return false
   }
 }
 
-export function loadMemoryFilesSection(cwd: string, mode: 'main' | 'side_ondemand' = 'main'): string {
+/** 旧路径（PROMPT_PIPELINE=0）注入的原三文件，与 Stage 3-5 完全一致 */
+const LEGACY_MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
+
+export function loadMemoryFilesSection(
+  cwd: string,
+  mode: 'main' | 'side_ondemand' = 'main',
+  files: readonly MemoryFileName[] = MEMORY_FILES,
+): string {
   if (!cwd || !existsSync(cwd)) return ''
   let realBase: string
   try {
@@ -122,7 +144,7 @@ export function loadMemoryFilesSection(cwd: string, mode: 'main' | 'side_ondeman
   }
 
   const sections: string[] = []
-  for (const name of MEMORY_FILES) {
+  for (const name of files) {
     const candidate = join(realBase, name)
     try {
       if (!existsSync(candidate)) continue
@@ -208,7 +230,8 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   if (opts.hasDisplay) parts.push(BROWSER_PROMPT)
   // 动态记忆区块始终放在末尾，确保静态前缀最大化且与 replaceMemoryBlock 位置严格一致
   if (opts.sessionKind === 'main' && opts.cwd && opts.memoryFilesEnabled !== false) {
-    const mem = loadMainMemoryFiles(opts.cwd)
+    // 旧组装路径：保持 Stage 3-5 的三文件注入（五文件 + 治理是新流水线行为）
+    const mem = loadMemoryFilesSection(opts.cwd, 'main', LEGACY_MEMORY_FILES)
     if (mem) parts.push(mem)
   }
   return parts.join('\n\n')

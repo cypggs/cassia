@@ -724,6 +724,11 @@ function Workspace({
         approvalGateEnabled={os.features.approvalGate}
         logs={os.logs}
         loadLogs={os.loadLogs}
+        promptPipelineEnabled={os.features.promptPipeline}
+        loadPromptAssembly={os.loadPromptAssembly}
+        listMemoryVersions={os.listMemoryVersions}
+        readMemoryVersion={os.readMemoryVersion}
+        rollbackMemoryVersion={os.rollbackMemoryVersion}
         usageSummary={os.usageSummary}
         loadUsageSummary={os.loadUsageSummary}
         vaultSecrets={os.vaultSecrets}

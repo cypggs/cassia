@@ -17,6 +17,7 @@ import type {
   ScheduledTaskRunRecord,
   ScheduledTaskStatus,
   SearchHit,
+  MemoryFileName,
   SessionKind,
   SessionSummary,
   SpaceRecord,
@@ -40,6 +41,7 @@ import {
   type CreateSpaceInput,
   type ListApprovalsOptions,
   type ListSessionsOptions,
+  type MemoryFileVersionRecord,
   type ResolveApprovalInput,
   type SearchMessagesOptions,
   type Store,
@@ -375,6 +377,54 @@ export class PgStore implements Store {
       [userSandboxKey(userId), name],
     )
     return (rowCount ?? 0) > 0
+  }
+
+  // ── L1 文件版本历史（CAS-282 Stage 6） ──────────────────────────────
+  async listMemoryFileVersions(userId: string | null, name: MemoryFileName, limit = 20): Promise<MemoryFileVersionRecord[]> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM memory_file_versions WHERE user_key = $1 AND name = $2 ORDER BY created_at DESC LIMIT $3',
+      [userSandboxKey(userId), name, Math.max(1, Math.min(100, limit))],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_key,
+      name: r.name,
+      content: r.content,
+      size: num(r.size),
+      source: r.source,
+      createdAt: num(r.created_at),
+    }))
+  }
+
+  async createMemoryFileVersion(rec: {
+    id: string
+    userId: string | null
+    name: MemoryFileName
+    content: string
+    source: 'user' | 'agent' | 'rollback'
+    now?: number
+  }): Promise<MemoryFileVersionRecord> {
+    const now = rec.now ?? Date.now()
+    await this.pool.query(
+      `INSERT INTO memory_file_versions (id, user_key, user_id, name, content, size, source, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [rec.id, userSandboxKey(rec.userId), rec.userId?.trim() || null, rec.name, rec.content, Buffer.byteLength(rec.content, 'utf8'), rec.source, now],
+    )
+    await this.pool.query(
+      `DELETE FROM memory_file_versions WHERE user_key = $1 AND name = $2 AND id NOT IN (
+         SELECT id FROM memory_file_versions WHERE user_key = $1 AND name = $2 ORDER BY created_at DESC LIMIT 20
+       )`,
+      [userSandboxKey(rec.userId), rec.name],
+    )
+    return {
+      id: rec.id,
+      userId: userSandboxKey(rec.userId),
+      name: rec.name,
+      content: rec.content,
+      size: Buffer.byteLength(rec.content, 'utf8'),
+      source: rec.source,
+      createdAt: now,
+    }
   }
 
   async close(): Promise<void> {

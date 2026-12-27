@@ -1,0 +1,8 @@
+{
+  "id": "cassia-constitution",
+  "version": "1.0.0",
+  "file": "constitution.md",
+  "updatedAt": "2026-12-27",
+  "layer": "L0",
+  "note": "L0 平台宪法：运行时注入，用户与 Agent 均不可改；修改只发生在仓库内（semver + changelog）。"
+}

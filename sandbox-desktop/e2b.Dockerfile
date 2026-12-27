@@ -74,6 +74,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 # **不要**把全局的 pi 软链进本地 node_modules：arborist 会跟随软链
 # 「修剪」目标目录，任何后续 npm install 都会把全局 pi 清空（实测踩过）。
 
+# Stage 6（CAS-282）：L0 平台宪法兜底副本 —— 控制面会同步新版到 ~/.cassia/，
+# 镜像内这份只在同步缺失时兜底；版本元数据同拷供运行时解析。
+COPY prompts/constitution.md prompts/constitution.meta.json /opt/cassia/prompts/
+
 # ── Layer 5：Playwright
 # PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD —— Agent 是通过 CDP 接管那个**已经在
 # 画面上跑着的** Chromium，不是自己再下一个。少下 400MB，
@@ -112,6 +116,8 @@ RUN test -f /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli
  && test -f /opt/cassia/pi-extension/file-guard.ts \
  && test -f /opt/cassia/pi-extension/approval-guard.ts \
  && test -f /opt/cassia/pi-extension/memory-context.ts \
+ && test -f /opt/cassia/prompts/constitution.md \
+ && grep -q '版本：' /opt/cassia/prompts/constitution.md \
  && test -f /opt/cassia/pi-extension/space-tools.ts \
  && test -f /opt/cassia/pi-extension/schedule-tools.ts \
  && echo 'integrity OK'

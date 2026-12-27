@@ -16,16 +16,25 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import {
+  buildL1Block,
+  CASSIA_L1_END,
+  CASSIA_L1_START,
   MAX_MEMORY_INJECT_CHARS,
   MEMORY_FILES,
   MEMORY_MARKER_END,
   MEMORY_MARKER_START,
   MEMORY_SEED_MARKER,
+  MEMORY_SEED_MARKER_V2,
   MEMORY_TEMPLATES,
+  memoryFilesToSeed,
   shouldInjectSideMemoryOnDemand,
+  type L1InputFile,
+  type MemoryFileName,
 } from '@cassia/shared'
 
 const ENABLED = process.env.CASSIA_MEMORY_FILES !== '0'
+/** Stage 6：组装流水线开启时，热重载刷新的是 L1 区块（冲突隔离 + 预算截断与启动块一致） */
+const PIPELINE = process.env.CASSIA_PROMPT_PIPELINE === '1'
 const SESSION_KIND = process.env.CASSIA_SESSION_KIND ?? ''
 const SHARED_SANDBOX = process.env.CASSIA_SHARED_SANDBOX === '1'
 const MEMORY_UPDATE_CUSTOM_TYPE = 'cassia-memory-update'
@@ -35,20 +44,35 @@ function seedIfNeeded(cwd: string): void {
   try {
     mkdirSync(cwd, { recursive: true })
     const realBase = realpathSync(resolve(cwd))
-    const marker = join(realBase, MEMORY_SEED_MARKER)
-    if (existsSync(marker)) return
-    for (const name of MEMORY_FILES) {
+    // 旧路径（PIPELINE=0）播种行为与 Stage 3-5 完全一致；新路径才补种五文件
+    const plan = memoryFilesToSeed(
+      existsSync(join(realBase, MEMORY_SEED_MARKER)),
+      existsSync(join(realBase, MEMORY_SEED_MARKER_V2)),
+      !PIPELINE,
+    )
+    if (!plan.files.length) return
+    for (const name of plan.files) {
       const target = join(realBase, name)
       if (existsSync(target)) continue
       try {
         writeFileSync(target, MEMORY_TEMPLATES[name], { encoding: 'utf8', mode: 0o644, flag: 'wx' })
       } catch { /* ignore */ }
     }
-    try {
-      writeFileSync(marker, `seeded_at=${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
-    } catch { /* ignore */ }
+    const stamp = `seeded_at=${new Date().toISOString()}\n`
+    if (plan.writeV1) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* ignore */ }
+    }
+    if (plan.writeV2) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER_V2), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* ignore */ }
+    }
   } catch { /* ignore */ }
 }
+
+const LEGACY_MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
 
 function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
   if (!cwd || !existsSync(cwd)) return ''
@@ -59,7 +83,7 @@ function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
     return ''
   }
   const sections: string[] = []
-  for (const name of MEMORY_FILES) {
+  for (const name of LEGACY_MEMORY_FILES) {
     const candidate = join(realBase, name)
     try {
       if (!existsSync(candidate)) continue
@@ -83,6 +107,51 @@ function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
       ? '## 用户记忆与人格文件（主聊天自动注入）'
       : '## 用户记忆与人格文件（旁聊按需注入）'
   return `${MEMORY_MARKER_START}\n${heading}\n\n${sections.join('\n\n')}\n${MEMORY_MARKER_END}`
+}
+
+/** 读全部五文件（Stage 6）：符号链接越界防护与旧 readMemoryBlock 一致 */
+function readL1FilesAll(cwd: string): L1InputFile[] {
+  const out: L1InputFile[] = []
+  if (!cwd || !existsSync(cwd)) return out
+  let realBase: string
+  try {
+    realBase = realpathSync(resolve(cwd))
+  } catch {
+    return out
+  }
+  for (const name of MEMORY_FILES as readonly MemoryFileName[]) {
+    try {
+      const candidate = join(realBase, name)
+      if (!existsSync(candidate)) continue
+      const lst = lstatSync(candidate)
+      if (!lst.isFile() && !lst.isSymbolicLink()) continue
+      const realFile = realpathSync(candidate)
+      const rel = relative(realBase, realFile)
+      if (rel.startsWith('..') || rel === '') continue
+      out.push({ name, content: readFileSync(realFile, 'utf8') })
+    } catch { /* 单文件异常不阻断 */ }
+  }
+  return out
+}
+
+function replaceL1Block(systemPrompt: string, nextBlock: string): string {
+  const s = systemPrompt.indexOf(CASSIA_L1_START)
+  const e = systemPrompt.indexOf(CASSIA_L1_END)
+  let base = systemPrompt
+  if (s !== -1 && e !== -1 && e >= s) {
+    const before = systemPrompt.slice(0, s).trimEnd()
+    const after = systemPrompt.slice(e + CASSIA_L1_END.length).trimStart()
+    base = [before, after].filter(Boolean).join('\n\n')
+  }
+  if (!nextBlock.trim()) return base
+  return base ? `${base}\n\n${nextBlock}` : nextBlock
+}
+
+function extractL1Block(systemPrompt: string): string {
+  const s = systemPrompt.indexOf(CASSIA_L1_START)
+  const e = systemPrompt.indexOf(CASSIA_L1_END)
+  if (s === -1 || e === -1 || e < s) return ''
+  return systemPrompt.slice(s, e + CASSIA_L1_END.length)
 }
 
 function extractBlock(systemPrompt: string): string {
@@ -190,6 +259,38 @@ export default function (pi: ExtensionAPI): void {
 
     const cwd = process.cwd()
     seedIfNeeded(cwd)
+
+    // Stage 6 组装流水线：热重载 L1 区块（buildL1Block 与启动块同一函数，隔离/截断逐字节一致）
+    if (PIPELINE) {
+      if (SESSION_KIND === 'main') {
+        const { block } = buildL1Block(readL1FilesAll(cwd), 'main')
+        const updated = replaceL1Block(event.systemPrompt, block)
+        if (lastInjectedBlock === null) {
+          lastInjectedBlock = extractL1Block(event.systemPrompt) || extractBlock(event.systemPrompt)
+        }
+        const changed = block !== lastInjectedBlock
+        lastInjectedBlock = block
+        if (changed) {
+          activeTurnNotice = buildMemoryDeltaNotice(block)
+          announcedAfterRestore = true
+        }
+        if (updated !== event.systemPrompt) return { systemPrompt: updated }
+        return
+      }
+
+      // side 会话：仅当本轮用户消息触及偏好/记忆/人格文件时按需注入
+      const promptText = 'prompt' in event && typeof event.prompt === 'string' ? event.prompt : ''
+      const want = shouldInjectSideMemoryOnDemand(promptText)
+      const { block } = buildL1Block(want ? readL1FilesAll(cwd) : [], 'side_ondemand')
+      const updated = replaceL1Block(event.systemPrompt, block)
+      const changed = !!block && block !== lastInjectedBlock
+      if (block) {
+        lastInjectedBlock = block
+        if (changed) activeTurnNotice = buildMemoryDeltaNotice(block)
+      }
+      if (updated !== event.systemPrompt) return { systemPrompt: updated }
+      return
+    }
 
     if (SESSION_KIND === 'main') {
       const block = readMemoryBlock(cwd, 'main')

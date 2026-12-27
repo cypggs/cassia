@@ -43,6 +43,40 @@ export interface BridgeOptions {
   browserGuard?: boolean
   /** Stage 5：凭据保险箱工具开关 */
   vaultEnabled?: boolean
+  /** Stage 6：宪法分层 + Prompt 组装流水线开关 */
+  promptPipeline?: boolean
+}
+
+/** Stage 6：runtime 上报的组装结果摘要（全文经 prompt_get 按需拉取） */
+export interface BridgePromptAssemblyReport {
+  schema: string
+  promptVersion: string
+  inputHash: string
+  totalChars: number
+  totalTokens: number
+  elapsedMs: number
+  cacheHit: boolean
+  assembledAt: number
+  layers: Array<{
+    id: string
+    title: string
+    source: string
+    version?: string
+    hash: string
+    chars: number
+    tokens: number
+    truncated: boolean
+    conflicts: unknown[]
+  }>
+  conflicts: Array<{ file: string; line: number; text: string; rule: string; ruleLabel: string }>
+  sessionKind: string
+}
+
+export interface BridgePromptSnapshot {
+  ok: boolean
+  report?: BridgePromptAssemblyReport
+  text?: string
+  error?: string
 }
 
 export interface BridgeToolRpcRequest {
@@ -130,6 +164,7 @@ export class RuntimeBridge extends EventEmitter {
         schedulerEnabled: this.opts.schedulerEnabled,
         browserGuard: this.opts.browserGuard,
         vaultEnabled: this.opts.vaultEnabled,
+        promptPipeline: this.opts.promptPipeline,
       }))
       this.startHeartbeat()
       this.emit('open')
@@ -161,6 +196,8 @@ export class RuntimeBridge extends EventEmitter {
         callId?: string
         tool?: string
         args?: Record<string, unknown>
+        report?: unknown
+        text?: string
       }
       try {
         msg = JSON.parse(raw.toString())
@@ -202,6 +239,15 @@ export class RuntimeBridge extends EventEmitter {
         } satisfies BridgeSteerAck)
       } else if (msg.type === 'memory_file_changed' && msg.file) {
         this.emit('memory_file_changed', msg.file)
+      } else if (msg.type === 'prompt_assembly' && msg.report) {
+        this.emit('prompt_assembly', msg.report as BridgePromptAssemblyReport)
+      } else if (msg.type === 'prompt_snapshot') {
+        this.emit('prompt_snapshot', {
+          ok: msg.ok === true,
+          report: msg.report as BridgePromptAssemblyReport | undefined,
+          text: typeof msg.text === 'string' ? msg.text : undefined,
+          error: typeof msg.error === 'string' ? msg.error : undefined,
+        } satisfies BridgePromptSnapshot)
       } else if (msg.type === 'tool_rpc_request' && msg.callId && msg.tool) {
         this.emit('tool_rpc_request', {
           callId: msg.callId,
@@ -307,6 +353,11 @@ export class RuntimeBridge extends EventEmitter {
   /** 拉取沙箱内该会话的日志全量快照（断线重连/日志面板打开时对账） */
   logsGet(): boolean {
     return this.send({ type: 'logs_get' })
+  }
+
+  /** Stage 6：拉取生效 Prompt 组装全文（查看器数据源，runtime 侧已脱敏） */
+  promptGet(): boolean {
+    return this.send({ type: 'prompt_get' })
   }
 
   getAttachReady(): BridgeAttachReady | null {
