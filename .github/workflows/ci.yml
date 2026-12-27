@@ -29,6 +29,8 @@ jobs:
         run: pnpm typecheck
       - name: unit tests
         run: pnpm test:unit
+      - name: prompt 回归评测（CAS-282 golden suite，改宪法/组装逻辑必跑）
+        run: pnpm test:prompt-eval
 
   smoke:
     needs: unit

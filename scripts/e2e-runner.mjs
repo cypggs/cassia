@@ -41,6 +41,7 @@ const SUITES = [
   { name: 'e2e-steer', file: 'e2e-steer.mjs', timeout: 420_000 },
   { name: 'e2e-approval', file: 'e2e-approval.mjs', timeout: 420_000 },
   { name: 'e2e-memory', file: 'e2e-memory.mjs', timeout: 420_000 },
+  { name: 'e2e-constitution', file: 'e2e-constitution.mjs', timeout: 420_000 },
   { name: 'e2e-spaces', file: 'e2e-spaces.mjs', timeout: 420_000 },
   { name: 'e2e-schedules', file: 'e2e-schedules.mjs', timeout: 420_000 },
   { name: 'e2e-stage4-isolation', file: 'e2e-stage4-isolation.mjs', timeout: 420_000 },

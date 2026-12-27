@@ -35,7 +35,9 @@
     "test:auth": "node --env-file=.env scripts/e2e-auth.mjs",
     "test:auth:pg": "node --env-file=.env scripts/e2e-auth-pg.mjs",
     "test:credits": "node --env-file=.env scripts/e2e-credits.mjs",
-    "test:credits:pg": "node --env-file=.env scripts/e2e-credits-pg.mjs"
+    "test:credits:pg": "node --env-file=.env scripts/e2e-credits-pg.mjs",
+    "test:prompt-eval": "pnpm --dir socket-server exec tsx ../scripts/prompt-eval.mjs",
+    "test:constitution": "node scripts/e2e-constitution.mjs"
   },
   "dependencies": {
     "@cassia/shared": "workspace:*",
