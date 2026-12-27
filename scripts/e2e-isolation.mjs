@@ -38,7 +38,7 @@ async function openSession(tag) {
   return { s, sessionId: sess.id }
 }
 
-async function runTurn(client, tag, prompt, timeoutMs = 120_000) {
+async function runTurn(client, tag, prompt, timeoutMs = 120_000, allowDeleteTokens = []) {
   const { s, sessionId } = client
   const seen = []
   let sandboxId = null
@@ -52,6 +52,19 @@ async function runTurn(client, tag, prompt, timeoutMs = 120_000) {
     if (e.type === 'sandboxUpdate') {
       sandboxId = e.sandboxId
       sharedFlag = e.shared
+    }
+    if (
+      e.type === 'approvalUpdate' &&
+      e.status === 'pending' &&
+      e.spec?.category === 'delete_file' &&
+      allowDeleteTokens.some((tok) => e.spec.target?.includes(tok))
+    ) {
+      s.emit('approval_decision', {
+        sessionId,
+        approvalId: e.approvalId,
+        decision: 'approve',
+        specHash: e.spec.specHash,
+      })
     }
     if (e.type === 'toolUsed' && e.detail?.terminal) {
       const out = e.detail.terminal.output.join('')
@@ -128,6 +141,8 @@ ls -l ~/${sharedFile} ~/.local/bin/${toolName}
       B,
       'B',
       `用 bash 执行：cat ~/${sharedFile} && ~/.local/bin/${toolName} && rm -f ~/${sharedFile} ~/.local/bin/${toolName}。把输出原样告诉我。`,
+      120_000,
+      [sharedFile, toolName],
     )
     check('A 在 home 写入的文件 B 立刻能读到', !wA.failed && rB2.text.includes(sharedContent))
     check('A 安装的工具 B 立刻能执行', rB2.text.includes(toolOut))

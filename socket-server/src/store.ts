@@ -1,4 +1,14 @@
-import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalAuditRecord,
+  ApprovalDecisionResult,
+  ApprovalOutcome,
+  ApprovalStatus,
+  SandboxStatus,
+  SearchHit,
+  SessionKind,
+  SessionSummary,
+} from '@cassia/shared'
 import type { CommercialStore } from './commercial/store.js'
 
 /**
@@ -29,14 +39,61 @@ export function isMainSideChat(env: NodeJS.ProcessEnv = process.env): boolean {
   return true
 }
 
+/**
+ * Stage 3 插话式控制面开关（统一事件队列 + 作业注册表 + 运行状态条）。
+ * 默认开启；设 STEER_CONTROL_PLANE=0 / false / off 立即回退基础 steer/abort。
+ */
+export function isSteerControlPlane(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.STEER_CONTROL_PLANE?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/**
+ * Stage 3 审批卡与熔断开关（危险动作确定性拦截 + specHash 校验 + 审计落库）。
+ * 默认开启；设 APPROVAL_GATE=0 / false / off 立即关闭审批拦截。
+ */
+export function isApprovalGate(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.APPROVAL_GATE?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/**
+ * Stage 3 共享 home 记忆与人格文件开关（SOUL.md / USER.md / MEMORY.md 模板 + 动态注入 + UI 编辑）。
+ * 默认开启；设 MEMORY_FILES=0 / false / off 立即关闭记忆编辑与动态刷新。
+ */
+export function isMemoryFiles(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.MEMORY_FILES?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
 /** 哪些事件算实质对话活跃（决定侧栏按最近活跃排序，沙箱休眠广播不扰乱排序） */
 export function isActivityEvent(event: AgentEvent): boolean {
   return (
     event.type === 'chat' ||
     event.type === 'toolUsed' ||
     event.type === 'explanation' ||
+    event.type === 'approvalUpdate' ||
     (event.type === 'statusUpdate' && event.agentStatus === 'running')
   )
+}
+
+export interface ResolveApprovalInput {
+  expectedSpecHash?: string
+  expectedUserId?: string
+  expectedSessionId?: string
+  status: Exclude<ApprovalStatus, 'pending'>
+  decidedBy: string
+  reason?: string
+  decidedAt?: number
+}
+
+export interface ListApprovalsOptions {
+  userId?: string
+  sessionId?: string
+  limit?: number
 }
 
 export interface ListSessionsOptions {
@@ -180,6 +237,19 @@ export interface CoreStore {
   listUserSandboxes(): Promise<UserSandboxRecord[]>
   /** 将历史 sessions.sandbox_id 幂等迁移至 user_sandboxes + sessions.user_sandbox_id */
   migrateLegacySandboxes(): Promise<{ migratedUsers: number; linkedSessions: number }>
+
+  // ── 危险动作审批与熔断审计（approval_audits，CAS-279） ──
+  createApprovalAudit(rec: ApprovalAuditRecord): Promise<void>
+  resolveApprovalAudit(id: string, update: ResolveApprovalInput): Promise<ApprovalDecisionResult>
+  recordApprovalOutcome(
+    id: string,
+    outcome: ApprovalOutcome,
+    summary?: string,
+    executedAt?: number,
+  ): Promise<ApprovalAuditRecord | undefined>
+  getApprovalAudit(id: string): Promise<ApprovalAuditRecord | undefined>
+  listApprovalAudits(opts?: ListApprovalsOptions): Promise<ApprovalAuditRecord[]>
+  expirePendingApprovals(now?: number): Promise<ApprovalAuditRecord[]>
 
   close(): Promise<void>
 }

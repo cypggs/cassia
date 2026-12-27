@@ -44,7 +44,7 @@ function connectClient() {
 const emit = (s, ev, payload = {}) =>
   new Promise((resolve) => s.emit(ev, payload, resolve))
 
-async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
+async function runTurn(s, sessionId, text, timeoutMs = 120_000, allowDeleteTokens = []) {
   const seen = []
   let sandboxId = null
   let failed = null
@@ -55,6 +55,19 @@ async function runTurn(s, sessionId, text, timeoutMs = 120_000) {
   const onEvent = ({ sessionId: sid, event: e }) => {
     if (sid !== sessionId) return
     if (e.type === 'sandboxUpdate') sandboxId = e.sandboxId
+    if (
+      e.type === 'approvalUpdate' &&
+      e.status === 'pending' &&
+      e.spec?.category === 'delete_file' &&
+      allowDeleteTokens.some((tok) => e.spec.target?.includes(tok))
+    ) {
+      s.emit('approval_decision', {
+        sessionId,
+        approvalId: e.approvalId,
+        decision: 'approve',
+        specHash: e.spec.specHash,
+      })
+    }
     if (e.type === 'toolUsed' && e.detail?.terminal) {
       const out = e.detail.terminal.output.join('')
       if (out.trim()) seen.push(out)
@@ -195,6 +208,8 @@ try {
       s,
       sideA.id,
       `用 bash 执行：cat ~/${sharedFile} && rm -f ~/${sharedFile}。把文件内容原样回复给我。`,
+      120_000,
+      [sharedFile],
     ),
     runTurn(
       s,

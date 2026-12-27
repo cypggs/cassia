@@ -2,13 +2,27 @@ import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { Server } from 'socket.io'
-import { nid } from '@cassia/shared'
+import {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  isMemoryFileName,
+  MAX_MEMORY_FILE_BYTES,
+  MEMORY_FILES,
+  MEMORY_SEED_MARKER,
+  MEMORY_TEMPLATES,
+  nid,
+} from '@cassia/shared'
 import type {
   AgentEvent,
+  ApprovalAuditRecord,
+  ApprovalDecisionResult,
+  ApprovalUpdateEvent,
   ChatEvent,
   ChatOrigin,
+  JobSnapshot,
   JoinSessionAck,
   JoinSessionPayload,
+  MemoryFileEntry,
+  MemoryFileName,
   SearchHit,
   SendToMainResult,
   ServerFeatures,
@@ -17,20 +31,30 @@ import type {
   UsageReportEvent,
 } from '@cassia/shared'
 import { AgsScreen, isAgs, preserveAgsSandbox, serveAgsScreens } from './ags.js'
-import { RuntimeBridge } from './bridge.js'
+import {
+  RuntimeBridge,
+  type BridgeApprovalRequest,
+  type BridgeApprovalResult,
+  type BridgeCircuitBroken,
+  type BridgeSteerAck,
+} from './bridge.js'
 import {
   collectUnseenMainHandoffs,
   generateSideTitle,
   summarizeSideChatForMain,
   withMainHandoffContext,
 } from './chat-assist.js'
+import { JobRegistry, SessionAbortTracker, SessionEventQueue } from './control-plane.js'
 import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
 import {
   createStore,
   DEFAULT_SIDE_TITLE,
+  isApprovalGate,
   isMainSideChat,
+  isMemoryFiles,
   isSharedSandbox,
+  isSteerControlPlane,
   userSandboxKey,
 } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
@@ -52,6 +76,13 @@ const MODEL = resolveModel()
 const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 const SHARED_SANDBOX = isSharedSandbox()
 const MAIN_SIDE_CHAT = isMainSideChat()
+const STEER_CONTROL_PLANE = isSteerControlPlane()
+const APPROVAL_GATE = isApprovalGate()
+const MEMORY_FILES_ENABLED = isMemoryFiles()
+const APPROVAL_TIMEOUT_MS = Math.max(
+  3_000,
+  Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
+)
 const AUTO_TITLE = !['0', 'false', 'off', 'no'].includes((process.env.AUTO_TITLE ?? '1').toLowerCase())
 /** 空闲多久回收沙箱。沙箱是按时间计费的，忘了关就是一直在烧。 */
 const IDLE_MS = Number(process.env.SANDBOX_IDLE_MS ?? 15 * 60 * 1000)
@@ -67,6 +98,20 @@ const RUNTIME_AUTH_TOKEN =
   process.env.RUNTIME_AUTH_TOKEN || crypto.randomUUID()
 
 const store = await createStore()
+// 重启时把遗留的挂起审批单按 fail-closed 标记为超时拒绝
+await store.expirePendingApprovals().catch((e) =>
+  console.warn('[approval] 启动清理过期审批失败:', e instanceof Error ? e.message : e),
+)
+
+// ── Stage 3 控制面：作业注册表 + 统一事件队列 + 抢占式取消 + 审批定时器 ────
+const jobRegistry = new JobRegistry()
+const eventQueue = new SessionEventQueue()
+const abortTracker = new SessionAbortTracker()
+const pendingApprovalTimers = new Map<string, NodeJS.Timeout>()
+const pendingApprovalsBySession = new Map<string, Set<string>>()
+const queuedPreStartSteers = new Map<string, Array<{ text: string; attachments?: Attachment[] }>>()
+const pendingSteerAcks = new Map<string, (ack: BridgeSteerAck) => void>()
+const abortFallbackTimers = new Map<string, NodeJS.Timeout>()
 
 // ── 旧模式状态表（SHARED_SANDBOX=0 回滚路径） ────────────────────────────
 interface LegacyLive {
@@ -175,6 +220,9 @@ const http = createServer((req, res) => {
         sessions: list.length,
         sharedSandbox: SHARED_SANDBOX,
         mainSideChat: MAIN_SIDE_CHAT,
+        steerControlPlane: STEER_CONTROL_PLANE,
+        approvalGate: APPROVAL_GATE,
+        memoryFiles: MEMORY_FILES_ENABLED,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
       }))
     })
@@ -439,6 +487,316 @@ function emitSessionUpdated(userId: string | undefined, session: SessionSummary)
   else io.emit('session_updated', { session })
 }
 
+function emitJobSnapshot(sessionId: string, job: JobSnapshot | null): void {
+  if (!STEER_CONTROL_PLANE || !job) return
+  io.to(sessionId).emit('event', {
+    sessionId,
+    event: {
+      id: nid(),
+      type: 'jobUpdate',
+      timestamp: Date.now(),
+      noPersistent: true,
+      job,
+    },
+  })
+}
+
+function emitApprovalAuditUpdated(userId: string | undefined, record: ApprovalAuditRecord): void {
+  if (userId) io.to(`user:${userId}`).emit('approval_audit_updated', { record })
+  else io.emit('approval_audit_updated', { record })
+}
+
+function emitMemoryUpdated(userId: string | undefined, file?: MemoryFileName): void {
+  if (userId) io.to(`user:${userId}`).emit('memory_updated', { file })
+  else io.emit('memory_updated', { file })
+}
+
+function approvalUpdateEventFromRecord(rec: ApprovalAuditRecord): ApprovalUpdateEvent {
+  return {
+    id: nid(),
+    type: 'approvalUpdate',
+    timestamp: Date.now(),
+    approvalId: rec.id,
+    jobId: rec.jobId,
+    toolCallId: rec.toolCallId,
+    spec: {
+      category: rec.category,
+      riskLevel: rec.riskLevel,
+      toolName: rec.toolName,
+      action: rec.action,
+      title: rec.title,
+      target: rec.target,
+      paramsSummary: rec.paramsSummary,
+      matchedRule: rec.action,
+      specHash: rec.specHash,
+    },
+    status: rec.status,
+    expiresAt: rec.expiresAt,
+    decidedBy: rec.decidedBy,
+    decisionReason: rec.decisionReason,
+    decidedAt: rec.decidedAt,
+    outcome: rec.outcome,
+    outcomeSummary: rec.outcomeSummary,
+    executedAt: rec.executedAt,
+  }
+}
+
+function clearApprovalTimer(approvalId: string, sessionId?: string): void {
+  const timer = pendingApprovalTimers.get(approvalId)
+  if (timer) {
+    clearTimeout(timer)
+    pendingApprovalTimers.delete(approvalId)
+  }
+  if (sessionId) {
+    const set = pendingApprovalsBySession.get(sessionId)
+    set?.delete(approvalId)
+    if (set && set.size === 0) pendingApprovalsBySession.delete(sessionId)
+  } else {
+    for (const [sid, set] of pendingApprovalsBySession) {
+      if (set.delete(approvalId) && set.size === 0) pendingApprovalsBySession.delete(sid)
+    }
+  }
+}
+
+async function handleApprovalTimeout(
+  sessionId: string,
+  userId: string | undefined,
+  approvalId: string,
+  specHash: string,
+): Promise<void> {
+  clearApprovalTimer(approvalId, sessionId)
+  const res = await store.resolveApprovalAudit(approvalId, {
+    expectedSessionId: sessionId,
+    status: 'timed_out',
+    decidedBy: 'system:timeout',
+    reason: '审批超时默认拒绝',
+  })
+  if (!res.ok || !res.record) return
+  emit(sessionId, approvalUpdateEventFromRecord(res.record))
+  emitApprovalAuditUpdated(userId, res.record)
+  emitJobSnapshot(sessionId, jobRegistry.clearApprovalWait(sessionId, approvalId, '审批超时已拒绝'))
+  getActiveBridge(sessionId)?.approvalDecision({
+    approvalId,
+    decision: 'deny',
+    specHash,
+    reason: 'timeout',
+  })
+}
+
+async function cancelSessionPendingApprovals(
+  sessionId: string,
+  userId: string | undefined,
+  reason: 'aborted' | 'session_deleted' | 'dormant',
+): Promise<void> {
+  const ids = [...(pendingApprovalsBySession.get(sessionId) ?? [])]
+  if (!ids.length) return
+  const reasonText =
+    reason === 'aborted'
+      ? '任务已被用户停止'
+      : reason === 'session_deleted'
+        ? '会话已删除'
+        : '沙箱已休眠'
+  for (const approvalId of ids) {
+    clearApprovalTimer(approvalId, sessionId)
+    const res = await store.resolveApprovalAudit(approvalId, {
+      expectedSessionId: sessionId,
+      status: 'aborted',
+      decidedBy: `system:${reason}`,
+      reason: reasonText,
+    })
+    if (res.ok && res.record) {
+      emit(sessionId, approvalUpdateEventFromRecord(res.record))
+      emitApprovalAuditUpdated(userId, res.record)
+      getActiveBridge(sessionId)?.approvalDecision({
+        approvalId,
+        decision: 'deny',
+        specHash: res.record.specHash,
+        reason: 'aborted',
+      })
+    }
+  }
+}
+
+function attachStage3BridgeHandlers(
+  sessionId: string,
+  bridge: RuntimeBridge,
+  ownerUserId: string | undefined,
+): void {
+  bridge.on('steer_ack', (ack: BridgeSteerAck) => {
+    const fn = pendingSteerAcks.get(ack.steerId)
+    if (fn) {
+      pendingSteerAcks.delete(ack.steerId)
+      fn(ack)
+    }
+  })
+
+  bridge.on('approval_request', (req: BridgeApprovalRequest) => {
+    void (async () => {
+      const now = Date.now()
+      const timeoutMs = Math.max(3_000, Math.min(req.timeoutMs || APPROVAL_TIMEOUT_MS, APPROVAL_TIMEOUT_MS))
+      const expiresAt = now + timeoutMs
+      const activeJob = jobRegistry.getActive(sessionId)
+      const record: ApprovalAuditRecord = {
+        id: req.approvalId,
+        userId: ownerUserId,
+        sessionId,
+        jobId: activeJob?.jobId,
+        toolCallId: req.toolCallId,
+        category: req.spec.category,
+        riskLevel: req.spec.riskLevel,
+        toolName: req.spec.toolName,
+        action: req.spec.action,
+        title: req.spec.title,
+        target: req.spec.target,
+        paramsSummary: req.spec.paramsSummary,
+        specHash: req.spec.specHash,
+        status: 'pending',
+        createdAt: now,
+        expiresAt,
+      }
+      await store.createApprovalAudit(record)
+      let set = pendingApprovalsBySession.get(sessionId)
+      if (!set) {
+        set = new Set()
+        pendingApprovalsBySession.set(sessionId, set)
+      }
+      set.add(req.approvalId)
+
+      const timer = setTimeout(() => {
+        void handleApprovalTimeout(sessionId, ownerUserId, req.approvalId, req.spec.specHash)
+      }, timeoutMs)
+      timer.unref()
+      pendingApprovalTimers.set(req.approvalId, timer)
+
+      const ev: ApprovalUpdateEvent = {
+        ...approvalUpdateEventFromRecord(record),
+        spec: req.spec,
+      }
+      emit(sessionId, ev)
+      emitApprovalAuditUpdated(ownerUserId, record)
+      emitJobSnapshot(sessionId, jobRegistry.markAwaitingApproval(sessionId, req.approvalId, req.spec.title))
+    })().catch((e) => console.error(`[${sessionId}] 处理 approval_request 失败:`, e))
+  })
+
+  bridge.on('approval_circuit_broken', (cb: BridgeCircuitBroken) => {
+    void (async () => {
+      const now = Date.now()
+      const activeJob = jobRegistry.getActive(sessionId)
+      const record: ApprovalAuditRecord = {
+        id: cb.approvalId,
+        userId: ownerUserId,
+        sessionId,
+        jobId: activeJob?.jobId,
+        toolCallId: cb.toolCallId,
+        category: cb.spec.category,
+        riskLevel: 'critical',
+        toolName: cb.spec.toolName,
+        action: cb.spec.action,
+        title: cb.spec.title,
+        target: cb.spec.target,
+        paramsSummary: cb.spec.paramsSummary,
+        specHash: cb.spec.specHash,
+        status: 'circuit_broken',
+        decidedBy: 'system:circuit_breaker',
+        decisionReason: cb.reason,
+        outcome: 'blocked',
+        outcomeSummary: cb.reason,
+        createdAt: now,
+        expiresAt: now,
+        decidedAt: now,
+        executedAt: now,
+      }
+      await store.createApprovalAudit(record)
+      emit(sessionId, { ...approvalUpdateEventFromRecord(record), spec: cb.spec })
+      emitApprovalAuditUpdated(ownerUserId, record)
+    })().catch((e) => console.error(`[${sessionId}] 记录 circuit_breaker 审计失败:`, e))
+  })
+
+  bridge.on('approval_result', (res: BridgeApprovalResult) => {
+    void (async () => {
+      const updated = await store.recordApprovalOutcome(res.approvalId, res.outcome, res.summary, Date.now())
+      if (!updated) return
+      emit(sessionId, approvalUpdateEventFromRecord(updated))
+      emitApprovalAuditUpdated(ownerUserId, updated)
+    })().catch((e) => console.error(`[${sessionId}] 更新 approval_result 失败:`, e))
+  })
+
+  bridge.on('memory_file_changed', (file: MemoryFileName) => {
+    if (MEMORY_FILES_ENABLED) emitMemoryUpdated(ownerUserId, file)
+  })
+}
+
+function flushPreStartSteers(sessionId: string): void {
+  const queued = queuedPreStartSteers.get(sessionId)
+  if (!queued?.length) return
+  queuedPreStartSteers.delete(sessionId)
+  const bridge = getActiveBridge(sessionId)
+  if (!bridge) return
+  for (const item of queued) {
+    const steerId = nid()
+    if (bridge.steer(item.text, steerId)) {
+      emitJobSnapshot(sessionId, jobRegistry.markSteerInjected(sessionId))
+    }
+  }
+}
+
+function handleBridgeAgentEventLifecycle(sessionId: string, e: AgentEvent): void {
+  if (e.type === 'statusUpdate') {
+    if (e.agentStatus === 'running') {
+      flushPreStartSteers(sessionId)
+    } else {
+      const fb = abortFallbackTimers.get(sessionId)
+      if (fb) {
+        clearTimeout(fb)
+        abortFallbackTimers.delete(sessionId)
+      }
+    }
+  }
+  if (STEER_CONTROL_PLANE) {
+    emitJobSnapshot(sessionId, jobRegistry.onAgentEvent(sessionId, e))
+  }
+}
+
+async function ensureMemoryHandle(userId: string | undefined, sessionId?: string): Promise<RuntimeHandle> {
+  if (SHARED_SANDBOX) {
+    const main = MAIN_SIDE_CHAT ? await store.ensureMainSession(userId) : undefined
+    const triggerId = sessionId ?? main?.id ?? 'memory-init'
+    const { userLive } = await ensureUserSandbox(userSandboxKey(userId), userId ?? null, triggerId)
+    return userLive.handle
+  }
+  if (!sessionId) throw new Error('非共享沙箱模式下请先打开一个会话')
+  const { handle } = await ensureRuntime(sessionId)
+  return handle
+}
+
+async function seedMemoryInHandleIfNeeded(handle: RuntimeHandle): Promise<void> {
+  if (await handle.fileExists(MEMORY_SEED_MARKER)) return
+  for (const name of MEMORY_FILES) {
+    if (await handle.fileExists(name)) continue
+    await handle.writeFile(name, Buffer.from(MEMORY_TEMPLATES[name], 'utf8'))
+  }
+  await handle.writeFile(MEMORY_SEED_MARKER, Buffer.from(`seeded_at=${new Date().toISOString()}\n`, 'utf8'))
+}
+
+async function readAllMemoryFiles(handle: RuntimeHandle): Promise<MemoryFileEntry[]> {
+  await seedMemoryInHandleIfNeeded(handle)
+  const entries = await Promise.all(
+    MEMORY_FILES.map(async (name): Promise<MemoryFileEntry> => {
+      const text = await handle.readTextFile(name)
+      const exists = text !== null
+      const content = text ?? ''
+      return {
+        name,
+        exists,
+        content,
+        size: Buffer.byteLength(content, 'utf8'),
+        template: MEMORY_TEMPLATES[name],
+      }
+    }),
+  )
+  return entries
+}
+
 /**
  * 主聊天统一投递入口（CAS-278）：
  *   - Stage 2：旁聊结论「发回主聊天」走这里
@@ -512,7 +870,12 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     sharedSandbox: true,
     userId: u.userKey,
     sessionKind,
+    approvalGate: APPROVAL_GATE,
+    memoryFiles: MEMORY_FILES_ENABLED,
+    steerControlPlane: STEER_CONTROL_PLANE,
+    approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   })
+  attachStage3BridgeHandlers(sessionId, bridge, u.userId)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -529,6 +892,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     }
     if (e.type === 'usageReport') commercial.onUsageReport(sessionId, e, u.handle.sandboxId)
     emit(sessionId, e)
+    handleBridgeAgentEventLifecycle(sessionId, e)
   })
   bridge.on('warn', (m: string) => console.warn(`[${sessionId}] ${m}`))
   bridge.on('console', (data: string) => {
@@ -839,6 +1203,9 @@ async function markUserDormant(u: UserSandboxLive): Promise<void> {
   await flushUserRuntime(u, 'paused')
 
   const affected = new Set([...u.sessions, ...joinedSessionsForUser(u.userKey)])
+  for (const sid of affected) {
+    await cancelSessionPendingApprovals(sid, u.userId, 'dormant')
+  }
   for (const sid of u.sessions) {
     const sr = sessionRuntimes.get(sid)
     if (sr && sr.sandbox === u) {
@@ -873,7 +1240,12 @@ async function markUserDormant(u: UserSandboxLive): Promise<void> {
 
 // ── 旧模式路径（SHARED_SANDBOX=0 一 session 一沙箱） ──────────────────────
 
-function openLegacyBridge(sessionId: string, handle: RuntimeHandle, sessionKind?: SessionKind): RuntimeBridge {
+function openLegacyBridge(
+  sessionId: string,
+  handle: RuntimeHandle,
+  sessionKind?: SessionKind,
+  ownerUserId?: string,
+): RuntimeBridge {
   const bridge = new RuntimeBridge(handle.wsUrl, sessionId, {
     model: MODEL,
     env: pickApiKeys(),
@@ -881,7 +1253,12 @@ function openLegacyBridge(sessionId: string, handle: RuntimeHandle, sessionKind?
     headers: handle.headers,
     sharedSandbox: false,
     sessionKind,
+    approvalGate: APPROVAL_GATE,
+    memoryFiles: MEMORY_FILES_ENABLED,
+    steerControlPlane: STEER_CONTROL_PLANE,
+    approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   })
+  attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
   bridge.on('event', (e: AgentEvent) => {
     touchSession(sessionId)
     if (e.type === 'statusUpdate') {
@@ -894,6 +1271,7 @@ function openLegacyBridge(sessionId: string, handle: RuntimeHandle, sessionKind?
     }
     if (e.type === 'usageReport') commercial.onUsageReport(sessionId, e, handle.sandboxId)
     emit(sessionId, e)
+    handleBridgeAgentEventLifecycle(sessionId, e)
   })
   bridge.on('warn', (m: string) => console.warn(`[${sessionId}] ${m}`))
   bridge.on('console', (data: string) => {
@@ -931,13 +1309,14 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
   const inflight = legacyProvisioning.get(sessionId)
   if (inflight) return inflight
 
+  const ownerUserId = (await store.sessionOwner(sessionId)) ?? undefined
   const sessionKind = MAIN_SIDE_CHAT ? (await store.getSession(sessionId))?.kind : undefined
   const task = (async () => {
     if (existing?.dormant) {
       emit(sessionId, systemEvent('正在唤醒计算环境…'))
       try {
         await existing.handle.resume()
-        existing.bridge = openLegacyBridge(sessionId, existing.handle, sessionKind)
+        existing.bridge = openLegacyBridge(sessionId, existing.handle, sessionKind, ownerUserId)
         existing.dormant = false
         existing.lastActive = Date.now()
         existing.createdAt = Date.now()
@@ -957,7 +1336,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
       if (remembered) {
         try {
           const handle = await reconnect(remembered, sessionId, MODEL, { sharedSandbox: false })
-          const bridge = openLegacyBridge(sessionId, handle, sessionKind)
+          const bridge = openLegacyBridge(sessionId, handle, sessionKind, ownerUserId)
           const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
           legacyLive.set(sessionId, l)
           announceLegacyRunning(sessionId, l)
@@ -971,7 +1350,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
 
     emit(sessionId, systemEvent('正在准备计算环境…'))
     const handle = await provision({ model: MODEL, sessionId, sharedSandbox: false })
-    const bridge = openLegacyBridge(sessionId, handle, sessionKind)
+    const bridge = openLegacyBridge(sessionId, handle, sessionKind, ownerUserId)
     const l: LegacyLive = { handle, bridge, createdAt: Date.now(), lastActive: Date.now(), agentRunning: false, dormant: false, consoleActive: false, clients: 0 }
     legacyLive.set(sessionId, l)
     announceLegacyRunning(sessionId, l)
@@ -989,6 +1368,7 @@ async function ensureLegacyRuntime(sessionId: string): Promise<ActiveRuntime> {
 function markLegacyDormant(sessionId: string, l: LegacyLive): void {
   if (l.dormant) return
   l.dormant = true
+  void cancelSessionPendingApprovals(sessionId, undefined, 'dormant')
   l.consoleActive = false
   l.bridge?.close()
   l.bridge = null
@@ -1208,6 +1588,9 @@ io.on('connection', (socket) => {
   const features: ServerFeatures = {
     sharedSandbox: SHARED_SANDBOX,
     mainSideChat: MAIN_SIDE_CHAT,
+    steerControlPlane: STEER_CONTROL_PLANE,
+    approvalGate: APPROVAL_GATE,
+    memoryFiles: MEMORY_FILES_ENABLED,
   }
   socket.emit('server_features', features)
 
@@ -1373,6 +1756,17 @@ io.on('connection', (socket) => {
     if (!target) return ack?.(false)
     if (target.kind === 'main' || target.protected) return ack?.(false)
 
+    await cancelSessionPendingApprovals(p.sessionId, userId, 'session_deleted')
+    abortTracker.deleteSession(p.sessionId)
+    eventQueue.clearSession(p.sessionId)
+    jobRegistry.deleteSession(p.sessionId)
+    queuedPreStartSteers.delete(p.sessionId)
+    const fb = abortFallbackTimers.get(p.sessionId)
+    if (fb) {
+      clearTimeout(fb)
+      abortFallbackTimers.delete(p.sessionId)
+    }
+
     if (SHARED_SANDBOX) {
       const sr = sessionRuntimes.get(p.sessionId)
       if (sr) {
@@ -1465,7 +1859,12 @@ io.on('connection', (socket) => {
         }
       }
 
-      ack?.({ sessionId: p.sessionId, session, events })
+      ack?.({
+        sessionId: p.sessionId,
+        session,
+        events,
+        activeJob: STEER_CONTROL_PLANE ? jobRegistry.getActive(p.sessionId) : null,
+      })
     } catch (e) {
       console.error(`[join] ${p.sessionId} 加载失败:`, e)
       ack?.(null)
@@ -1509,34 +1908,491 @@ io.on('connection', (socket) => {
   socket.on('send_message', async (p: { sessionId: string; text: string; attachments?: Attachment[] }) => {
     if (!(await commercial.owns(userId, p.sessionId))) return
     if (!(await commercial.hasCredits(userId, p.sessionId))) return
-    await deliverMessage(p.sessionId, p.text, true, p.attachments)
-  })
-
-  socket.on('steer', async (p: { sessionId: string; text: string; attachments?: Attachment[] }) => {
-    if (!(await commercial.owns(userId, p.sessionId))) return
-    if (!(await commercial.hasCredits(userId, p.sessionId))) return
-    const bridge = getActiveBridge(p.sessionId)
-    const text = withAttachmentNote(p.text, p.attachments)
-    if (bridge?.steer(text)) {
-      touchSession(p.sessionId)
-      emit(p.sessionId, {
-        id: nid(),
-        type: 'chat',
-        timestamp: Date.now(),
-        sender: 'user',
-        messageType: 'text',
-        content: p.text,
-        attachments: p.attachments,
-      })
+    const enqueuedEpoch = abortTracker.epoch(p.sessionId)
+    if (!STEER_CONTROL_PLANE) {
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
       return
     }
-    await deliverMessage(p.sessionId, p.text, true, p.attachments)
+    await eventQueue.enqueue(p.sessionId, 'prompt', async () => {
+      if (abortTracker.isAborted(p.sessionId, enqueuedEpoch)) return
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
+    })
   })
 
-  socket.on('abort', async (p: { sessionId: string }) => {
-    if (!(await commercial.owns(userId, p.sessionId))) return
+  socket.on(
+    'steer',
+    async (
+      p: { sessionId: string; text: string; attachments?: Attachment[] },
+      ack?: (r: {
+        ok: boolean
+        mode?: 'steered' | 'queued_prestart' | 'promoted' | 'timeout' | 'aborted' | 'failed'
+        jobId?: string
+      }) => void,
+    ) => {
+      if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
+      if (!(await commercial.hasCredits(userId, p.sessionId))) return ack?.({ ok: false })
+      const text = withAttachmentNote(p.text, p.attachments)
+      const startEpoch = abortTracker.epoch(p.sessionId)
+
+      if (!STEER_CONTROL_PLANE) {
+        const bridge = getActiveBridge(p.sessionId)
+        if (bridge?.steer(text)) {
+          touchSession(p.sessionId)
+          emit(p.sessionId, {
+            id: nid(),
+            type: 'chat',
+            timestamp: Date.now(),
+            sender: 'user',
+            messageType: 'text',
+            content: p.text,
+            attachments: p.attachments,
+          })
+          return ack?.({ ok: true, mode: 'steered' })
+        }
+        await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, startEpoch)
+        return ack?.({ ok: true, mode: 'promoted' })
+      }
+
+      type SteerDispatch =
+        | {
+            kind: 'await_ack'
+            steerId: string
+            jobId: string
+            epoch: number
+            ackPromise: Promise<BridgeSteerAck | null>
+          }
+        | { kind: 'done'; result: { ok: boolean; mode?: 'queued_prestart' | 'aborted'; jobId?: string } }
+        | { kind: 'fallback_prompt'; echoed: boolean; jobId?: string; epoch: number }
+
+      // 队列内仅执行非阻塞派发并立即释放队列，确保 abort / approval_decision 零阻塞
+      const dispatched = await eventQueue.enqueue<SteerDispatch>(p.sessionId, 'steer', async () => {
+        if (abortTracker.isAborted(p.sessionId, startEpoch)) {
+          return { kind: 'done', result: { ok: false, mode: 'aborted' } }
+        }
+        const activeJob = jobRegistry.getActive(p.sessionId)
+        const bridge = getActiveBridge(p.sessionId)
+
+        // 1. 作业已进入运行中（pi 正在流式执行）→ 高优先级注入 pi steer，ACK 等待放到队列外
+        if (activeJob && activeJob.status !== 'stopping' && bridge && isAgentRunning(p.sessionId)) {
+          touchSession(p.sessionId)
+          emit(p.sessionId, {
+            id: nid(),
+            type: 'chat',
+            timestamp: Date.now(),
+            sender: 'user',
+            messageType: 'text',
+            content: p.text,
+            attachments: p.attachments,
+            steer: true,
+            jobId: activeJob.jobId,
+          })
+          emitJobSnapshot(p.sessionId, jobRegistry.markSteerQueued(p.sessionId))
+
+          const steerId = nid()
+          let timer: NodeJS.Timeout | undefined
+          const ackPromise = new Promise<BridgeSteerAck | null>((resolve) => {
+            timer = setTimeout(() => {
+              pendingSteerAcks.delete(steerId)
+              resolve(null)
+            }, 4_000)
+            timer.unref()
+            pendingSteerAcks.set(steerId, (a) => {
+              if (timer) clearTimeout(timer)
+              resolve(a)
+            })
+          })
+
+          if (bridge.steer(text, steerId)) {
+            return {
+              kind: 'await_ack',
+              steerId,
+              jobId: activeJob.jobId,
+              epoch: startEpoch,
+              ackPromise,
+            }
+          }
+          if (timer) clearTimeout(timer)
+          pendingSteerAcks.delete(steerId)
+          emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+          // WS 未连通导致未发出去：队列外退化为新 prompt 补投（绝不丢插话）
+          return { kind: 'fallback_prompt', echoed: true, jobId: activeJob.jobId, epoch: startEpoch }
+        }
+
+        // 2. 作业在启动/唤醒沙箱窗口中（pi 尚未 agent_start）→ 入高优队列，agent_start 瞬间自动注入
+        if (activeJob && activeJob.status !== 'stopping') {
+          touchSession(p.sessionId)
+          emit(p.sessionId, {
+            id: nid(),
+            type: 'chat',
+            timestamp: Date.now(),
+            sender: 'user',
+            messageType: 'text',
+            content: p.text,
+            attachments: p.attachments,
+            steer: true,
+            jobId: activeJob.jobId,
+          })
+          let list = queuedPreStartSteers.get(p.sessionId)
+          if (!list) {
+            list = []
+            queuedPreStartSteers.set(p.sessionId, list)
+          }
+          list.push({ text, attachments: p.attachments })
+          emitJobSnapshot(p.sessionId, jobRegistry.markSteerQueued(p.sessionId))
+          return { kind: 'done', result: { ok: true, mode: 'queued_prestart', jobId: activeJob.jobId } }
+        }
+
+        // 3. 当前无活跃作业（竞态：刚结束）→ 自动作为普通消息发出，绝不静默丢弃
+        return { kind: 'fallback_prompt', echoed: false, epoch: startEpoch }
+      })
+
+      if (!dispatched) return ack?.({ ok: false, mode: 'aborted' })
+      if (dispatched.kind === 'done') return ack?.(dispatched.result)
+
+      if (dispatched.kind === 'fallback_prompt') {
+        if (abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+          return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+        }
+        await deliverMessage(p.sessionId, p.text, !dispatched.echoed, p.attachments, undefined, dispatched.epoch)
+        if (abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+          return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+        }
+        return ack?.({ ok: true, mode: 'promoted', jobId: jobRegistry.getActive(p.sessionId)?.jobId })
+      }
+
+      // 队列外等待 runtime steer_ack，并与 abort 竞速：超时或失败如实回报 ok:false，绝不伪报成功
+      const outcome = await Promise.race([
+        dispatched.ackPromise.then((steerAck) => ({ type: 'ack' as const, steerAck })),
+        abortTracker
+          .waitAbort(p.sessionId, dispatched.epoch, dispatched.jobId)
+          .then(() => ({ type: 'aborted' as const })),
+      ])
+
+      if (outcome.type === 'aborted' || abortTracker.isAborted(p.sessionId, dispatched.epoch, dispatched.jobId)) {
+        pendingSteerAcks.delete(dispatched.steerId)
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'aborted', jobId: dispatched.jobId })
+      }
+
+      if (outcome.steerAck === null) {
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'timeout', jobId: dispatched.jobId })
+      }
+
+      if (!outcome.steerAck.ok) {
+        emitJobSnapshot(p.sessionId, jobRegistry.markSteerFailed(p.sessionId))
+        return ack?.({ ok: false, mode: 'failed', jobId: dispatched.jobId })
+      }
+
+      emitJobSnapshot(p.sessionId, jobRegistry.markSteerInjected(p.sessionId))
+      return ack?.({
+        ok: true,
+        mode: outcome.steerAck.disposition === 'promoted_to_prompt' ? 'promoted' : 'steered',
+        jobId: dispatched.jobId,
+      })
+    },
+  )
+
+  socket.on('abort', async (p: { sessionId: string }, ack?: (r: { ok: boolean }) => void) => {
+    if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
+
+    // 抢占式取消：在入串行队列之前同步标记取消并唤醒准备阶段（ensureRuntime / waitAndSend / steerAck）
+    const activeJobBeforeQueue = jobRegistry.getActive(p.sessionId)
+    abortTracker.trigger(p.sessionId, activeJobBeforeQueue?.jobId)
+    queuedPreStartSteers.delete(p.sessionId)
+    eventQueue.cancelPending(p.sessionId)
+    if (STEER_CONTROL_PLANE && activeJobBeforeQueue) {
+      emitJobSnapshot(p.sessionId, jobRegistry.markStopping(p.sessionId))
+    }
     getActiveBridge(p.sessionId)?.abort()
+
+    await eventQueue.enqueue(p.sessionId, 'abort', async () => {
+      queuedPreStartSteers.delete(p.sessionId)
+      const activeJob = jobRegistry.getActive(p.sessionId)
+      if (activeJob) abortTracker.trigger(p.sessionId, activeJob.jobId)
+      await cancelSessionPendingApprovals(p.sessionId, userId, 'aborted')
+
+      if (STEER_CONTROL_PLANE && activeJob && activeJob.status !== 'stopping') {
+        emitJobSnapshot(p.sessionId, jobRegistry.markStopping(p.sessionId))
+      }
+
+      const bridge = getActiveBridge(p.sessionId)
+      const wasRunning = isAgentRunning(p.sessionId)
+      bridge?.abort()
+
+      const prevTimer = abortFallbackTimers.get(p.sessionId)
+      if (prevTimer) clearTimeout(prevTimer)
+
+      // 若仍在准备阶段或 pi 未及时回报 settled，兜底确保停止按钮 3.5s 内必收敛为 stopped/aborted
+      const settleAborted = () => {
+        abortFallbackTimers.delete(p.sessionId)
+        if (SHARED_SANDBOX) {
+          const sr = sessionRuntimes.get(p.sessionId)
+          if (sr) {
+            sr.agentRunning = false
+            sr.sandbox.runningSessions.delete(p.sessionId)
+          }
+        } else {
+          const l = legacyLive.get(p.sessionId)
+          if (l) l.agentRunning = false
+        }
+        const stoppedJob = jobRegistry.finishJob(p.sessionId, 'aborted', '任务已停止')
+        if (stoppedJob || wasRunning) {
+          emit(p.sessionId, {
+            id: nid(),
+            type: 'statusUpdate',
+            timestamp: Date.now(),
+            agentStatus: 'stopped',
+            brief: '任务已停止',
+          })
+          emitJobSnapshot(p.sessionId, stoppedJob)
+        }
+      }
+
+      if (!wasRunning) {
+        settleAborted()
+      } else {
+        const fb = setTimeout(settleAborted, 3_500)
+        fb.unref()
+        abortFallbackTimers.set(p.sessionId, fb)
+      }
+    })
+    ack?.({ ok: true })
   })
+
+  // ── Stage 3：审批决议与审计查询 ──────────────────────────────────────
+  socket.on(
+    'approval_decision',
+    async (
+      p: {
+        sessionId: string
+        approvalId: string
+        decision: 'approve' | 'deny'
+        specHash: string
+        reason?: string
+      },
+      ack?: (r: ApprovalDecisionResult) => void,
+    ) => {
+      if (!APPROVAL_GATE) {
+        return ack?.({ ok: false, code: 'disabled', error: '审批门未开启' })
+      }
+      if (!p?.sessionId || !p?.approvalId || !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, code: 'unauthorized', error: '无权操作该会话审批' })
+      }
+      const decision: 'approve' | 'deny' = p.decision === 'approve' ? 'approve' : 'deny'
+      const result = await eventQueue.enqueue(p.sessionId, 'approval_decision', async () => {
+        const res = await store.resolveApprovalAudit(p.approvalId, {
+          expectedSpecHash: p.specHash,
+          expectedUserId: userId,
+          expectedSessionId: p.sessionId,
+          status: decision === 'approve' ? 'approved' : 'denied',
+          decidedBy: userId ?? 'open-user',
+          reason: typeof p.reason === 'string' ? p.reason.slice(0, 200) : undefined,
+        })
+        if (!res.ok || !res.record) {
+          // 若因超时被拒绝，同步通知 runtime 解锁挂起工具
+          if (res.code === 'expired' && res.record) {
+            clearApprovalTimer(p.approvalId, p.sessionId)
+            emit(p.sessionId, approvalUpdateEventFromRecord(res.record))
+            emitApprovalAuditUpdated(userId, res.record)
+            emitJobSnapshot(p.sessionId, jobRegistry.clearApprovalWait(p.sessionId, p.approvalId, '审批超时已拒绝'))
+            getActiveBridge(p.sessionId)?.approvalDecision({
+              approvalId: p.approvalId,
+              decision: 'deny',
+              specHash: res.record.specHash,
+              reason: 'timeout',
+            })
+          }
+          return res
+        }
+
+        clearApprovalTimer(p.approvalId, p.sessionId)
+        emit(p.sessionId, approvalUpdateEventFromRecord(res.record))
+        emitApprovalAuditUpdated(userId, res.record)
+        emitJobSnapshot(
+          p.sessionId,
+          jobRegistry.clearApprovalWait(
+            p.sessionId,
+            p.approvalId,
+            decision === 'approve' ? '已批准，执行中' : '已拒绝危险动作',
+          ),
+        )
+        getActiveBridge(p.sessionId)?.approvalDecision({
+          approvalId: p.approvalId,
+          decision,
+          specHash: res.record.specHash,
+          reason: res.record.decisionReason,
+        })
+        return res
+      })
+      ack?.(result ?? { ok: false, code: 'not_found', error: '审批处理失败' })
+    },
+  )
+
+  socket.on(
+    'list_approvals',
+    async (
+      p?: { sessionId?: string; limit?: number } | ((r: ApprovalAuditRecord[]) => void),
+      ack?: (r: ApprovalAuditRecord[]) => void,
+    ) => {
+      const cb = typeof p === 'function' ? p : ack
+      const opts = typeof p === 'function' ? undefined : p
+      if (opts?.sessionId && !(await commercial.owns(userId, opts.sessionId))) {
+        return cb?.([])
+      }
+      try {
+        cb?.(
+          await store.listApprovalAudits({
+            userId,
+            sessionId: opts?.sessionId,
+            limit: opts?.limit,
+          }),
+        )
+      } catch (e) {
+        console.error('[approval] list_approvals 失败:', e)
+        cb?.([])
+      }
+    },
+  )
+
+  socket.on(
+    'list_jobs',
+    async (
+      p?: { sessionId?: string; limit?: number } | ((r: JobSnapshot[]) => void),
+      ack?: (r: JobSnapshot[]) => void,
+    ) => {
+      const cb = typeof p === 'function' ? p : ack
+      const opts = typeof p === 'function' ? undefined : p
+      if (opts?.sessionId && !(await commercial.owns(userId, opts.sessionId))) {
+        return cb?.([])
+      }
+      cb?.(jobRegistry.listJobs({ userId, sessionId: opts?.sessionId, limit: opts?.limit }))
+    },
+  )
+
+  // ── Stage 3：共享 home 记忆与人格文件 CRUD（SOUL.md / USER.md / MEMORY.md）──
+  socket.on(
+    'memory_list',
+    async (
+      p?: { sessionId?: string } | ((r: { ok: boolean; files?: MemoryFileEntry[]; error?: string }) => void),
+      ack?: (r: { ok: boolean; files?: MemoryFileEntry[]; error?: string }) => void,
+    ) => {
+      const cb = typeof p === 'function' ? p : ack
+      const opts = typeof p === 'function' ? undefined : p
+      if (!MEMORY_FILES_ENABLED) return cb?.({ ok: false, error: '记忆文件功能未开启' })
+      if (opts?.sessionId && !(await commercial.owns(userId, opts.sessionId))) {
+        return cb?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const handle = await ensureMemoryHandle(userId, opts?.sessionId)
+        const files = await readAllMemoryFiles(handle)
+        cb?.({ ok: true, files })
+      } catch (e) {
+        cb?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'memory_write',
+    async (
+      p: { name: string; content: string; sessionId?: string },
+      ack?: (r: { ok: boolean; file?: MemoryFileEntry; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name)) {
+        return ack?.({ ok: false, error: '仅允许编辑 SOUL.md / USER.md / MEMORY.md' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      const content = String(p.content ?? '')
+      const bytes = Buffer.byteLength(content, 'utf8')
+      if (bytes > MAX_MEMORY_FILE_BYTES) {
+        return ack?.({ ok: false, error: `文件过大（上限 ${Math.round(MAX_MEMORY_FILE_BYTES / 1024)}KB）` })
+      }
+      try {
+        const handle = await ensureMemoryHandle(userId, p.sessionId)
+        await seedMemoryInHandleIfNeeded(handle)
+        await handle.writeFile(p.name, Buffer.from(content, 'utf8'))
+        emitMemoryUpdated(userId, p.name)
+        ack?.({
+          ok: true,
+          file: {
+            name: p.name,
+            exists: true,
+            content,
+            size: bytes,
+            updatedAt: Date.now(),
+            template: MEMORY_TEMPLATES[p.name],
+          },
+        })
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'memory_delete',
+    async (
+      p: { name: string; sessionId?: string },
+      ack?: (r: { ok: boolean; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name)) {
+        return ack?.({ ok: false, error: '仅允许删除 SOUL.md / USER.md / MEMORY.md' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const handle = await ensureMemoryHandle(userId, p.sessionId)
+        await seedMemoryInHandleIfNeeded(handle)
+        await handle.deleteFile(p.name)
+        emitMemoryUpdated(userId, p.name)
+        ack?.({ ok: true })
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'memory_reset',
+    async (
+      p: { name: string; sessionId?: string },
+      ack?: (r: { ok: boolean; file?: MemoryFileEntry; error?: string }) => void,
+    ) => {
+      if (!MEMORY_FILES_ENABLED) return ack?.({ ok: false, error: '记忆文件功能未开启' })
+      if (!p?.name || !isMemoryFileName(p.name)) {
+        return ack?.({ ok: false, error: '仅允许重置 SOUL.md / USER.md / MEMORY.md' })
+      }
+      if (p.sessionId && !(await commercial.owns(userId, p.sessionId))) {
+        return ack?.({ ok: false, error: '无权访问该会话' })
+      }
+      try {
+        const handle = await ensureMemoryHandle(userId, p.sessionId)
+        await seedMemoryInHandleIfNeeded(handle)
+        const content = MEMORY_TEMPLATES[p.name]
+        await handle.writeFile(p.name, Buffer.from(content, 'utf8'))
+        emitMemoryUpdated(userId, p.name)
+        ack?.({
+          ok: true,
+          file: {
+            name: p.name,
+            exists: true,
+            content,
+            size: Buffer.byteLength(content, 'utf8'),
+            updatedAt: Date.now(),
+            template: content,
+          },
+        })
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
 
   socket.on('console_start', async (p: { sessionId: string; cols?: number; rows?: number }, ack?: (r: { ok: boolean }) => void) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
@@ -1613,9 +2469,13 @@ async function deliverMessage(
   echoChat = true,
   attachments?: Attachment[],
   precomputedHandoffs?: ChatEvent[],
+  sinceEpoch?: number,
 ): Promise<void> {
+  const cancelEpoch = sinceEpoch ?? abortTracker.epoch(sessionId)
+  if (abortTracker.isAborted(sessionId, cancelEpoch)) return
+
   const session = await store.getSession(sessionId)
-  if (!session) return
+  if (!session || abortTracker.isAborted(sessionId, cancelEpoch)) return
   const owner = (await store.sessionOwner(sessionId)) ?? undefined
   touchSession(sessionId)
 
@@ -1633,8 +2493,15 @@ async function deliverMessage(
     (echoChat && MAIN_SIDE_CHAT && session.kind === 'main'
       ? collectUnseenMainHandoffs(await store.eventsSince(sessionId))
       : [])
+  if (abortTracker.isAborted(sessionId, cancelEpoch)) return
 
+  let jobId: string | undefined
   if (echoChat) {
+    if (STEER_CONTROL_PLANE) {
+      const job = jobRegistry.startJob(sessionId, text, owner)
+      jobId = job.jobId
+      emitJobSnapshot(sessionId, job)
+    }
     emit(sessionId, {
       id: nid(),
       type: 'chat',
@@ -1643,6 +2510,7 @@ async function deliverMessage(
       messageType: 'text',
       content: text,
       attachments,
+      ...(jobId ? { jobId } : {}),
     })
     if (wasArchived) {
       const refreshed = await store.getSession(sessionId)
@@ -1650,28 +2518,93 @@ async function deliverMessage(
     }
   }
 
+  const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   const promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
 
   try {
-    const { bridge } = await ensureRuntime(sessionId)
-    const sent = await waitAndSend(() => bridge?.prompt(promptText) ?? false)
+    // 准备阶段与抢占式 abort 竞速：点击停止立即解除队列占用，绝不等 ensureRuntime 返回后再发 prompt
+    const rt = await abortTracker.race(sessionId, cancelEpoch, jobId, ensureRuntime(sessionId))
+    if (rt.aborted || isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
+    const { bridge } = rt.value
+    const sent = await waitAndSend(
+      () => {
+        if (isCancelled()) return false
+        return bridge?.prompt(promptText) ?? false
+      },
+      30,
+      isCancelled,
+    )
+    if (isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
     if (sent && shouldAutoTitle) {
       // 异步生成旁聊短标题，不阻塞当前对话轮次
       void triggerAsyncSideTitle(sessionId, owner, text, initialFallbackTitle)
     }
     if (echoChat) {
-      const verdict = await Promise.race([
-        waitAgentStart(sessionId, 75_000).then(() => 'started' as const),
-        waitDormant(sessionId, 75_000).then(() => 'dormant' as const),
-      ])
-      if (verdict === 'dormant') {
-        console.warn(`[${sessionId}] prompt 疑似进死窗，补投一次`)
-        await deliverMessage(sessionId, text, false, attachments, handoffs)
-        return
-      }
-      if (verdict !== 'started') throw new Error('agent 未响应（prompt 已发出但 75s 无动静）')
+      // 不阻塞统一事件队列：后台看守 agent_start / 死窗补投 / abort 取消，
+      // 确保 steer / approval_decision / abort 毫秒级响应。
+      void watchPromptDelivery(sessionId, jobId, cancelEpoch, text, attachments, handoffs)
     }
   } catch (e) {
+    if (isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
+    if (STEER_CONTROL_PLANE) {
+      emitJobSnapshot(sessionId, jobRegistry.finishJob(sessionId, 'failed', '计算环境启动失败'))
+    }
+    emit(sessionId, {
+      id: nid(),
+      type: 'statusUpdate',
+      timestamp: Date.now(),
+      agentStatus: 'failed',
+      brief: '计算环境启动失败',
+      description: e instanceof Error ? e.message : String(e),
+    })
+  }
+}
+
+async function watchPromptDelivery(
+  sessionId: string,
+  jobId: string | undefined,
+  cancelEpoch: number,
+  text: string,
+  attachments: Attachment[] | undefined,
+  handoffs: ChatEvent[],
+): Promise<void> {
+  try {
+    const verdict = await Promise.race([
+      waitAgentStart(sessionId, 75_000).then((ok) => (ok ? ('started' as const) : ('timeout' as const))),
+      waitDormant(sessionId, 75_000).then((ok) => (ok ? ('dormant' as const) : ('timeout' as const))),
+      abortTracker
+        .waitAbort(sessionId, cancelEpoch, jobId, 75_000)
+        .then((ok) => (ok ? ('aborted' as const) : ('timeout' as const))),
+    ])
+    if (verdict === 'aborted' || abortTracker.isAborted(sessionId, cancelEpoch, jobId)) {
+      abortTracker.clearJob(jobId)
+      return
+    }
+    if (verdict === 'dormant') {
+      console.warn(`[${sessionId}] prompt 疑似进死窗，补投一次`)
+      await deliverMessage(sessionId, text, false, attachments, handoffs, cancelEpoch)
+      return
+    }
+    if (verdict !== 'started') {
+      throw new Error('agent 未响应（prompt 已发出但 75s 无动静）')
+    }
+  } catch (e) {
+    if (abortTracker.isAborted(sessionId, cancelEpoch, jobId)) {
+      abortTracker.clearJob(jobId)
+      return
+    }
+    if (STEER_CONTROL_PLANE) {
+      emitJobSnapshot(sessionId, jobRegistry.finishJob(sessionId, 'failed', 'Agent 未响应'))
+    }
     emit(sessionId, {
       id: nid(),
       type: 'statusUpdate',
@@ -1715,9 +2648,15 @@ function waitDormant(sessionId: string, ms: number): Promise<boolean> {
   })
 }
 
-async function waitAndSend(send: () => boolean, tries = 30): Promise<boolean> {
+async function waitAndSend(
+  send: () => boolean,
+  tries = 30,
+  isCancelled?: () => boolean,
+): Promise<boolean> {
   for (let i = 0; i < tries; i++) {
+    if (isCancelled?.()) return false
     if (send()) return true
+    if (isCancelled?.()) return false
     await new Promise((r) => setTimeout(r, 500))
   }
   return false
@@ -1725,7 +2664,7 @@ async function waitAndSend(send: () => boolean, tries = 30): Promise<boolean> {
 
 http.listen(PORT, () => {
   console.log(
-    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}`,
+    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}`,
   )
   commercial.logStartup()
   console.log(
@@ -1742,6 +2681,10 @@ http.listen(PORT, () => {
     anthropicBaseUrl: ANTHROPIC_BASE_URL_LOG,
     sharedSandbox: SHARED_SANDBOX ? 'on' : 'off',
     mainSideChat: MAIN_SIDE_CHAT ? 'on' : 'off',
+    steerControlPlane: STEER_CONTROL_PLANE ? 'on' : 'off',
+    approvalGate: APPROVAL_GATE ? 'on' : 'off',
+    approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+    memoryFiles: MEMORY_FILES_ENABLED ? 'on' : 'off',
     autoTitle: AUTO_TITLE ? 'on' : 'off',
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',

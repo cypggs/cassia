@@ -1,7 +1,19 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { nid } from '@cassia/shared'
-import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalAuditRecord,
+  ApprovalCategory,
+  ApprovalDecisionResult,
+  ApprovalOutcome,
+  ApprovalRiskLevel,
+  ApprovalStatus,
+  SandboxStatus,
+  SearchHit,
+  SessionKind,
+  SessionSummary,
+} from '@cassia/shared'
 import {
   buildSearchSnippet,
   currentSandboxId,
@@ -14,7 +26,9 @@ import {
   parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type ListApprovalsOptions,
   type ListSessionsOptions,
+  type ResolveApprovalInput,
   type SearchMessagesOptions,
   type Store,
   type UpsertUserSandboxInput,
@@ -142,6 +156,36 @@ export class SqliteStore implements Store {
         created_at INTEGER NOT NULL,
         completed_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS approval_audits (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        job_id TEXT,
+        tool_call_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        risk_level TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        title TEXT NOT NULL,
+        target TEXT NOT NULL,
+        params_summary TEXT NOT NULL,
+        spec_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_by TEXT,
+        decision_reason TEXT,
+        outcome TEXT,
+        outcome_summary TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        decided_at INTEGER,
+        executed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_audits_session
+        ON approval_audits(session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_approval_audits_user
+        ON approval_audits(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_approval_audits_pending
+        ON approval_audits(status, expires_at);
     `)
     this.migrateSchema()
     this.migrateLegacySandboxesSync()
@@ -1028,6 +1072,247 @@ export class SqliteStore implements Store {
       this.db.exec('ROLLBACK')
       throw e
     }
+  }
+
+  // ── 危险动作审批与熔断审计（approval_audits，CAS-279） ──
+
+  async createApprovalAudit(rec: ApprovalAuditRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO approval_audits (
+           id, user_id, session_id, job_id, tool_call_id,
+           category, risk_level, tool_name, action, title, target, params_summary, spec_hash,
+           status, decided_by, decision_reason, outcome, outcome_summary,
+           created_at, expires_at, decided_at, executed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.id,
+        rec.userId ?? null,
+        rec.sessionId,
+        rec.jobId ?? null,
+        rec.toolCallId,
+        rec.category,
+        rec.riskLevel,
+        rec.toolName,
+        rec.action,
+        rec.title,
+        rec.target,
+        rec.paramsSummary,
+        rec.specHash,
+        rec.status,
+        rec.decidedBy ?? null,
+        rec.decisionReason ?? null,
+        rec.outcome ?? null,
+        rec.outcomeSummary ?? null,
+        rec.createdAt,
+        rec.expiresAt,
+        rec.decidedAt ?? null,
+        rec.executedAt ?? null,
+      )
+  }
+
+  async resolveApprovalAudit(id: string, update: ResolveApprovalInput): Promise<ApprovalDecisionResult> {
+    const now = update.decidedAt ?? Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM approval_audits WHERE id = ?')
+        .get(id) as unknown as ApprovalAuditRow | undefined
+      if (!row) {
+        this.db.exec('COMMIT')
+        return { ok: false, code: 'not_found', error: '审批单不存在' }
+      }
+      if (update.expectedUserId && row.user_id !== update.expectedUserId) {
+        this.db.exec('COMMIT')
+        return { ok: false, code: 'unauthorized', error: '无权操作该审批单' }
+      }
+      if (update.expectedSessionId && row.session_id !== update.expectedSessionId) {
+        this.db.exec('COMMIT')
+        return { ok: false, code: 'not_found', error: '审批单不属于当前会话' }
+      }
+      if (row.status !== 'pending') {
+        this.db.exec('COMMIT')
+        return {
+          ok: false,
+          code: 'already_resolved',
+          error: `审批单已处理（${row.status}），不可重复使用`,
+          record: toApprovalAudit(row),
+        }
+      }
+      if (update.status === 'approved' && now > row.expires_at) {
+        this.db
+          .prepare(
+            `UPDATE approval_audits
+             SET status = 'timed_out', decided_by = 'system:timeout',
+                 decision_reason = '审批超时默认拒绝', outcome = 'blocked', decided_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, id)
+        const expired = this.db
+          .prepare('SELECT * FROM approval_audits WHERE id = ?')
+          .get(id) as unknown as ApprovalAuditRow
+        this.db.exec('COMMIT')
+        return {
+          ok: false,
+          code: 'expired',
+          error: '审批单已超时自动拒绝',
+          record: toApprovalAudit(expired),
+        }
+      }
+      if (update.expectedSpecHash && row.spec_hash !== update.expectedSpecHash) {
+        this.db.exec('COMMIT')
+        return {
+          ok: false,
+          code: 'spec_mismatch',
+          error: '审批规格不匹配（参数已变化），原批准不可复用',
+          record: toApprovalAudit(row),
+        }
+      }
+
+      const nextOutcome = update.status === 'approved' ? null : 'blocked'
+      this.db
+        .prepare(
+          `UPDATE approval_audits
+           SET status = ?, decided_by = ?, decision_reason = ?, outcome = ?, decided_at = ?
+           WHERE id = ?`,
+        )
+        .run(update.status, update.decidedBy, update.reason ?? null, nextOutcome, now, id)
+      const updated = this.db
+        .prepare('SELECT * FROM approval_audits WHERE id = ?')
+        .get(id) as unknown as ApprovalAuditRow
+      this.db.exec('COMMIT')
+      return { ok: true, record: toApprovalAudit(updated) }
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  async recordApprovalOutcome(
+    id: string,
+    outcome: ApprovalOutcome,
+    summary?: string,
+    executedAt = Date.now(),
+  ): Promise<ApprovalAuditRecord | undefined> {
+    this.db
+      .prepare(
+        `UPDATE approval_audits
+         SET outcome = ?, outcome_summary = ?, executed_at = ?
+         WHERE id = ?`,
+      )
+      .run(outcome, summary ?? null, executedAt, id)
+    return this.getApprovalAudit(id)
+  }
+
+  async getApprovalAudit(id: string): Promise<ApprovalAuditRecord | undefined> {
+    const row = this.db
+      .prepare('SELECT * FROM approval_audits WHERE id = ?')
+      .get(id) as unknown as ApprovalAuditRow | undefined
+    return row ? toApprovalAudit(row) : undefined
+  }
+
+  async listApprovalAudits(opts: ListApprovalsOptions = {}): Promise<ApprovalAuditRecord[]> {
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 50))
+    const where: string[] = []
+    const params: unknown[] = []
+    if (opts.userId) {
+      where.push('user_id = ?')
+      params.push(opts.userId)
+    }
+    if (opts.sessionId) {
+      where.push('session_id = ?')
+      params.push(opts.sessionId)
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    params.push(limit)
+    const rows = this.db
+      .prepare(`SELECT * FROM approval_audits ${whereSql} ORDER BY created_at DESC LIMIT ?`)
+      .all(...(params as never[])) as unknown as ApprovalAuditRow[]
+    return rows.map(toApprovalAudit)
+  }
+
+  async expirePendingApprovals(now = Date.now()): Promise<ApprovalAuditRecord[]> {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const stale = this.db
+        .prepare("SELECT * FROM approval_audits WHERE status = 'pending' AND expires_at <= ?")
+        .all(now) as unknown as ApprovalAuditRow[]
+      if (stale.length) {
+        this.db
+          .prepare(
+            `UPDATE approval_audits
+             SET status = 'timed_out', decided_by = 'system:timeout',
+                 decision_reason = '审批超时默认拒绝', outcome = 'blocked', decided_at = ?
+             WHERE status = 'pending' AND expires_at <= ?`,
+          )
+          .run(now, now)
+      }
+      this.db.exec('COMMIT')
+      return stale.map((r) => ({
+        ...toApprovalAudit(r),
+        status: 'timed_out' as const,
+        decidedBy: 'system:timeout',
+        decisionReason: '审批超时默认拒绝',
+        outcome: 'blocked' as const,
+        decidedAt: now,
+      }))
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+}
+
+interface ApprovalAuditRow {
+  id: string
+  user_id: string | null
+  session_id: string
+  job_id: string | null
+  tool_call_id: string
+  category: ApprovalCategory
+  risk_level: ApprovalRiskLevel
+  tool_name: string
+  action: string
+  title: string
+  target: string
+  params_summary: string
+  spec_hash: string
+  status: ApprovalStatus
+  decided_by: string | null
+  decision_reason: string | null
+  outcome: ApprovalOutcome | null
+  outcome_summary: string | null
+  created_at: number
+  expires_at: number
+  decided_at: number | null
+  executed_at: number | null
+}
+
+function toApprovalAudit(r: ApprovalAuditRow): ApprovalAuditRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    sessionId: r.session_id,
+    jobId: r.job_id ?? undefined,
+    toolCallId: r.tool_call_id,
+    category: r.category,
+    riskLevel: r.risk_level,
+    toolName: r.tool_name,
+    action: r.action,
+    title: r.title,
+    target: r.target,
+    paramsSummary: r.params_summary,
+    specHash: r.spec_hash,
+    status: r.status,
+    decidedBy: r.decided_by ?? undefined,
+    decisionReason: r.decision_reason ?? undefined,
+    outcome: r.outcome ?? undefined,
+    outcomeSummary: r.outcome_summary ?? undefined,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+    decidedAt: r.decided_at ?? undefined,
+    executedAt: r.executed_at ?? undefined,
   }
 }
 

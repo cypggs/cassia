@@ -3,9 +3,18 @@
 import { memo, useEffect, useRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { AgentEvent, ChatOrigin, PlanTask, PlanUpdateEvent, ToolUsedEvent } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalDecisionResult,
+  ApprovalUpdateEvent,
+  ChatOrigin,
+  PlanTask,
+  PlanUpdateEvent,
+  ToolUsedEvent,
+} from '@cassia/shared'
 import { downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n } from '@/lib/i18n'
+import { ApprovalCard } from './ApprovalCard'
 
 /**
  * 中间栏：任务执行过程。
@@ -22,12 +31,19 @@ export function Timeline({
   highlightEventId,
   onClearHighlight,
   onOpenSession,
+  onDecideApproval,
 }: {
   events: AgentEvent[]
   sessionId: string | null
   highlightEventId?: string | null
   onClearHighlight?(): void
   onOpenSession?(sessionId: string): void
+  onDecideApproval?(
+    approvalId: string,
+    decision: 'approve' | 'deny',
+    specHash: string,
+    reason?: string,
+  ): Promise<ApprovalDecisionResult>
 }) {
   const { t } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -76,12 +92,16 @@ export function Timeline({
                 'row',
                 e.sender === 'user' ? 'user' : 'assistant',
                 e.origin ? 'from-origin' : '',
+                e.steer ? 'is-steer' : '',
                 isHit ? 'hit-highlight' : '',
               ]
                 .filter(Boolean)
                 .join(' ')}
             >
               <div className="bubble">
+                {e.steer && (
+                  <div className="bubble-steer-tag">↳ {t('job.steerTag')}</div>
+                )}
                 {e.origin && (
                   <OriginBadge origin={e.origin} onOpenSession={onOpenSession} />
                 )}
@@ -109,6 +129,13 @@ export function Timeline({
                   </span>
                 ) : null}
               </div>
+            </div>
+          )
+        }
+        if (e.type === 'approvalUpdate') {
+          return (
+            <div key={e.approvalId} className="row approval">
+              <ApprovalCard event={e} onDecide={onDecideApproval} />
             </div>
           )
         }
@@ -221,14 +248,26 @@ function ToolRow({ e, t }: { e: ToolUsedEvent; t: ReturnType<typeof useI18n>['t'
 function collapse(events: AgentEvent[]): AgentEvent[] {
   const out: AgentEvent[] = []
   const toolIndex = new Map<string, number>()
+  const approvalIndex = new Map<string, number>()
   const seen = new Set<string>()
 
   for (const e of events) {
-    if (e.type === 'liveStatus') continue
+    if (e.type === 'liveStatus' || e.type === 'jobUpdate') continue
     if (e.type === 'sandboxUpdate') continue
     // 计划走顶部的常驻卡片，不在消息流里留快照尸体
     if (e.type === 'planUpdate') continue
     if (e.type === 'newPlanStep') continue
+    if (e.type === 'approvalUpdate') {
+      const i = approvalIndex.get(e.approvalId)
+      if (i !== undefined) {
+        const prev = out[i] as ApprovalUpdateEvent
+        out[i] = { ...prev, ...e, timestamp: prev.timestamp }
+      } else {
+        approvalIndex.set(e.approvalId, out.length)
+        out.push(e)
+      }
+      continue
+    }
     if (e.type === 'toolUsed') {
       const i = toolIndex.get(e.actionId)
       if (i !== undefined) out[i] = e

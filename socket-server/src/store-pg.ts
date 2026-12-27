@@ -1,6 +1,18 @@
 import pg from 'pg'
 import { nid } from '@cassia/shared'
-import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
+import type {
+  AgentEvent,
+  ApprovalAuditRecord,
+  ApprovalCategory,
+  ApprovalDecisionResult,
+  ApprovalOutcome,
+  ApprovalRiskLevel,
+  ApprovalStatus,
+  SandboxStatus,
+  SearchHit,
+  SessionKind,
+  SessionSummary,
+} from '@cassia/shared'
 import {
   buildSearchSnippet,
   currentSandboxId,
@@ -13,7 +25,9 @@ import {
   parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type ListApprovalsOptions,
   type ListSessionsOptions,
+  type ResolveApprovalInput,
   type SearchMessagesOptions,
   type Store,
   type UpsertUserSandboxInput,
@@ -758,6 +772,203 @@ export class PgStore implements Store {
       )
       return balance
     })
+  }
+
+  // ── 危险动作审批与熔断审计（approval_audits，CAS-279） ──
+
+  async createApprovalAudit(rec: ApprovalAuditRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO approval_audits (
+         id, user_id, session_id, job_id, tool_call_id,
+         category, risk_level, tool_name, action, title, target, params_summary, spec_hash,
+         status, decided_by, decision_reason, outcome, outcome_summary,
+         created_at, expires_at, decided_at, executed_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+      [
+        rec.id,
+        rec.userId ?? null,
+        rec.sessionId,
+        rec.jobId ?? null,
+        rec.toolCallId,
+        rec.category,
+        rec.riskLevel,
+        rec.toolName,
+        rec.action,
+        rec.title,
+        rec.target,
+        rec.paramsSummary,
+        rec.specHash,
+        rec.status,
+        rec.decidedBy ?? null,
+        rec.decisionReason ?? null,
+        rec.outcome ?? null,
+        rec.outcomeSummary ?? null,
+        rec.createdAt,
+        rec.expiresAt,
+        rec.decidedAt ?? null,
+        rec.executedAt ?? null,
+      ],
+    )
+  }
+
+  async resolveApprovalAudit(id: string, update: ResolveApprovalInput): Promise<ApprovalDecisionResult> {
+    const now = update.decidedAt ?? Date.now()
+    return this.tx(async (q) => {
+      const cur = await q('SELECT * FROM approval_audits WHERE id = $1 FOR UPDATE', [id])
+      if (!cur.rows.length) return { ok: false, code: 'not_found', error: '审批单不存在' }
+      const row = cur.rows[0] as ApprovalAuditRow
+      if (update.expectedUserId && row.user_id !== update.expectedUserId) {
+        return { ok: false, code: 'unauthorized', error: '无权操作该审批单' }
+      }
+      if (update.expectedSessionId && row.session_id !== update.expectedSessionId) {
+        return { ok: false, code: 'not_found', error: '审批单不属于当前会话' }
+      }
+      if (row.status !== 'pending') {
+        return {
+          ok: false,
+          code: 'already_resolved',
+          error: `审批单已处理（${row.status}），不可重复使用`,
+          record: toApprovalAudit(row),
+        }
+      }
+      if (update.status === 'approved' && now > num(row.expires_at)) {
+        const exp = await q(
+          `UPDATE approval_audits
+           SET status = 'timed_out', decided_by = 'system:timeout',
+               decision_reason = '审批超时默认拒绝', outcome = 'blocked', decided_at = $2
+           WHERE id = $1 RETURNING *`,
+          [id, now],
+        )
+        return {
+          ok: false,
+          code: 'expired',
+          error: '审批单已超时自动拒绝',
+          record: toApprovalAudit(exp.rows[0] as ApprovalAuditRow),
+        }
+      }
+      if (update.expectedSpecHash && row.spec_hash !== update.expectedSpecHash) {
+        return {
+          ok: false,
+          code: 'spec_mismatch',
+          error: '审批规格不匹配（参数已变化），原批准不可复用',
+          record: toApprovalAudit(row),
+        }
+      }
+
+      const nextOutcome = update.status === 'approved' ? null : 'blocked'
+      const upd = await q(
+        `UPDATE approval_audits
+         SET status = $2, decided_by = $3, decision_reason = $4, outcome = $5, decided_at = $6
+         WHERE id = $1 RETURNING *`,
+        [id, update.status, update.decidedBy, update.reason ?? null, nextOutcome, now],
+      )
+      return { ok: true, record: toApprovalAudit(upd.rows[0] as ApprovalAuditRow) }
+    })
+  }
+
+  async recordApprovalOutcome(
+    id: string,
+    outcome: ApprovalOutcome,
+    summary?: string,
+    executedAt = Date.now(),
+  ): Promise<ApprovalAuditRecord | undefined> {
+    const { rows } = await this.pool.query(
+      `UPDATE approval_audits
+       SET outcome = $2, outcome_summary = $3, executed_at = $4
+       WHERE id = $1 RETURNING *`,
+      [id, outcome, summary ?? null, executedAt],
+    )
+    return rows.length ? toApprovalAudit(rows[0] as ApprovalAuditRow) : undefined
+  }
+
+  async getApprovalAudit(id: string): Promise<ApprovalAuditRecord | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM approval_audits WHERE id = $1', [id])
+    return rows.length ? toApprovalAudit(rows[0] as ApprovalAuditRow) : undefined
+  }
+
+  async listApprovalAudits(opts: ListApprovalsOptions = {}): Promise<ApprovalAuditRecord[]> {
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 50))
+    const where: string[] = []
+    const params: unknown[] = []
+    if (opts.userId) {
+      where.push(`user_id = $${params.length + 1}`)
+      params.push(opts.userId)
+    }
+    if (opts.sessionId) {
+      where.push(`session_id = $${params.length + 1}`)
+      params.push(opts.sessionId)
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    params.push(limit)
+    const { rows } = await this.pool.query(
+      `SELECT * FROM approval_audits ${whereSql} ORDER BY created_at DESC LIMIT $${params.length}`,
+      params,
+    )
+    return rows.map((r) => toApprovalAudit(r as ApprovalAuditRow))
+  }
+
+  async expirePendingApprovals(now = Date.now()): Promise<ApprovalAuditRecord[]> {
+    const { rows } = await this.pool.query(
+      `UPDATE approval_audits
+       SET status = 'timed_out', decided_by = 'system:timeout',
+           decision_reason = '审批超时默认拒绝', outcome = 'blocked', decided_at = $1
+       WHERE status = 'pending' AND expires_at <= $1
+       RETURNING *`,
+      [now],
+    )
+    return rows.map((r) => toApprovalAudit(r as ApprovalAuditRow))
+  }
+}
+
+interface ApprovalAuditRow {
+  id: string
+  user_id: string | null
+  session_id: string
+  job_id: string | null
+  tool_call_id: string
+  category: ApprovalCategory
+  risk_level: ApprovalRiskLevel
+  tool_name: string
+  action: string
+  title: string
+  target: string
+  params_summary: string
+  spec_hash: string
+  status: ApprovalStatus
+  decided_by: string | null
+  decision_reason: string | null
+  outcome: ApprovalOutcome | null
+  outcome_summary: string | null
+  created_at: string | number
+  expires_at: string | number
+  decided_at: string | number | null
+  executed_at: string | number | null
+}
+
+function toApprovalAudit(r: ApprovalAuditRow): ApprovalAuditRecord {
+  return {
+    id: r.id,
+    userId: r.user_id ?? undefined,
+    sessionId: r.session_id,
+    jobId: r.job_id ?? undefined,
+    toolCallId: r.tool_call_id,
+    category: r.category,
+    riskLevel: r.risk_level,
+    toolName: r.tool_name,
+    action: r.action,
+    title: r.title,
+    target: r.target,
+    paramsSummary: r.params_summary,
+    specHash: r.spec_hash,
+    status: r.status,
+    decidedBy: r.decided_by ?? undefined,
+    decisionReason: r.decision_reason ?? undefined,
+    outcome: r.outcome ?? undefined,
+    outcomeSummary: r.outcome_summary ?? undefined,
+    createdAt: num(r.created_at),
+    expiresAt: num(r.expires_at),
+    decidedAt: r.decided_at == null ? undefined : num(r.decided_at),
+    executedAt: r.executed_at == null ? undefined : num(r.executed_at),
   }
 }
 

@@ -53,8 +53,9 @@ export class PiClient extends EventEmitter {
   private child?: ChildProcessWithoutNullStreams
   private buf = ''
   private ready = false
-  /** command → 等待中的 response。pi 的 response 带 command 字段，按它配对 */
-  private pending = new Map<string, { resolve: (e: PiEvent) => void; timer: NodeJS.Timeout }>()
+  private reqSeq = 0
+  /** reqKey(id 或 command) → 等待中的 response */
+  private pending = new Map<string, { command: string; resolve: (e: PiEvent) => void; timer: NodeJS.Timeout }>()
 
   constructor(private opts: PiClientOptions) {
     super()
@@ -94,9 +95,9 @@ export class PiClient extends EventEmitter {
     this.child.on('exit', (code) => {
       this.ready = false
       // 进程没了，等 response 的请求全部落空 —— 立刻拒掉，别等各自的超时
-      for (const [cmd, p] of this.pending) {
+      for (const [, p] of this.pending) {
         clearTimeout(p.timer)
-        p.resolve({ type: 'response', command: cmd, success: false, error: `pi exited (${code})` })
+        p.resolve({ type: 'response', command: p.command, success: false, error: `pi exited (${code})` })
       }
       this.pending.clear()
       this.emit('exit', code)
@@ -123,13 +124,20 @@ export class PiClient extends EventEmitter {
         this.ready = true
         this.emit('ready')
       }
-      // request/response 配对：response 带 command 字段
-      if (ev.type === 'response' && typeof ev.command === 'string') {
-        const p = this.pending.get(ev.command)
-        if (p) {
-          this.pending.delete(ev.command)
-          clearTimeout(p.timer)
-          p.resolve(ev)
+      // request/response 配对：优先按 id 精确配对（支持并发 steer/get_state），回退 command
+      if (ev.type === 'response') {
+        const key = typeof ev.id === 'string' && this.pending.has(ev.id)
+          ? ev.id
+          : typeof ev.command === 'string'
+            ? [...this.pending.entries()].find(([, v]) => v.command === ev.command)?.[0]
+            : undefined
+        if (key) {
+          const p = this.pending.get(key)
+          if (p) {
+            this.pending.delete(key)
+            clearTimeout(p.timer)
+            p.resolve(ev)
+          }
         }
       }
       this.emit('event', ev)
@@ -153,6 +161,31 @@ export class PiClient extends EventEmitter {
     this.send({ type: 'steer', message })
   }
 
+  /** 带 RPC 回执的插话：可得知 pi 是立即注入还是在空窗期排队 */
+  steerWithAck(message: string, timeoutMs = 10_000): Promise<PiEvent> {
+    return this.request('steer', { message }, timeoutMs)
+  }
+
+  /** 将 steering 模式设为 all，确保短时间连续多条插话按序全部送达 */
+  setSteeringMode(mode: 'all' | 'one-at-a-time'): Promise<PiEvent> {
+    return this.request('set_steering_mode', { mode }, 10_000)
+  }
+
+  /** 清空 pi 内部未消费的 steering/followUp 队列（abort 停止时调用） */
+  clearQueue(): Promise<PiEvent> {
+    return this.request('clear_queue', {}, 5_000)
+  }
+
+  /** 回应 pi 扩展发出的 extension_ui_request（审批卡确认/拒绝/超时/取消） */
+  sendExtensionUiResponse(
+    id: string,
+    payload: { value?: string; confirmed?: boolean; cancelled?: boolean },
+  ): void {
+    try {
+      this.send({ type: 'extension_ui_response', id, ...payload })
+    } catch { /* pi 已退出 */ }
+  }
+
   abort(): void {
     try {
       this.send({ type: 'abort' })
@@ -169,25 +202,22 @@ export class PiClient extends EventEmitter {
   }
 
   /**
-   * 发一条有 response 的命令并等它。看门狗探活（get_state）和
-   * 崩溃自愈（switch_session）都走这条。超时 reject —— 健康但忙碌的 pi
-   * 也会逐行处理 RPC，15s 不答就是死了/卡死了。
+   * 发一条带 id 关联的 RPC 命令并等它。看门狗探活（get_state）、
+   * 崩溃自愈（switch_session）与插话回执（steer）都走这条。
    */
   request(command: string, payload: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<PiEvent> {
-    if (this.pending.has(command)) {
-      return Promise.reject(new Error(`request ${command} 已在等待中`))
-    }
+    const id = `rpc-${++this.reqSeq}`
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(command)
+        this.pending.delete(id)
         reject(new Error(`request ${command} ${timeoutMs}ms 无响应`))
       }, timeoutMs)
-      this.pending.set(command, { resolve, timer })
+      this.pending.set(id, { command, resolve, timer })
       try {
-        this.send({ type: command, ...payload })
+        this.send({ id, type: command, ...payload })
       } catch (e) {
         clearTimeout(timer)
-        this.pending.delete(command)
+        this.pending.delete(id)
         reject(e)
       }
     })

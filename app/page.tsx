@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'react'
+import type { JobSnapshot } from '@cassia/shared'
 import type { UserSchema } from '@insforge/sdk'
 import { useCassia, type Attachment } from '@/lib/useCassia'
 import { AUTH_ENABLED, insforge } from '@/lib/commercial/insforge'
@@ -284,7 +285,8 @@ function Workspace({
     return () => clearTimeout(timer)
   }, [])
 
-  const running = os.status === 'running'
+  const running = os.status === 'running' || !!os.activeJob
+  const showJobBar = os.features.steerControlPlane !== false && running
   const readyAttachments = files.filter((f) => f.status === 'done' && f.attachment)
   const uploading = files.some((f) => f.status === 'uploading')
   const activeSession = os.sessions.find((s) => s.id === os.sessionId)
@@ -517,9 +519,17 @@ function Workspace({
             highlightEventId={os.highlightEventId}
             onClearHighlight={os.clearHighlight}
             onOpenSession={(sid) => os.openSession(sid)}
+            onDecideApproval={os.decideApproval}
           />
         </div>
-        <div className="composer">
+        {showJobBar && (
+          <RunningJobBar
+            job={os.activeJob}
+            onFocusSteer={focusComposer}
+            onStop={os.abort}
+          />
+        )}
+        <div className={running ? 'composer steering' : 'composer'}>
           {files.length > 0 && (
             <div className="chips">
               {files.map((f) => (
@@ -604,6 +614,17 @@ function Workspace({
         sandboxShared={activeSession?.sandboxShared ?? os.features.sharedSandbox}
         stickySharedSandbox={os.stickySharedSandbox}
         onClose={() => setMobilePc(false)}
+        memoryFilesEnabled={os.features.memoryFiles}
+        approvalGateEnabled={os.features.approvalGate}
+        memoryFiles={os.memoryFiles}
+        memoryRevision={os.memoryRevision}
+        loadMemoryFiles={os.loadMemoryFiles}
+        saveMemoryFile={os.saveMemoryFile}
+        deleteMemoryFile={os.deleteMemoryFile}
+        resetMemoryFile={os.resetMemoryFile}
+        approvalAudits={os.approvalAudits}
+        pendingApprovalCount={os.pendingApprovalCount}
+        refreshApprovals={os.refreshApprovals}
         subscribeConsole={os.subscribeConsole}
         consoleStart={os.consoleStart}
         consoleInput={os.consoleInput}
@@ -647,5 +668,85 @@ function Workspace({
         />
       )}
     </main>
+  )
+}
+
+/**
+ * 运行中作业状态条（Stage 3 插话控制面）：
+ * 显示作业 ID、当前阶段/工具、已运行时长、可中断提示，并提供「插话」与即时「停止」入口。
+ */
+function RunningJobBar({
+  job,
+  onFocusSteer,
+  onStop,
+}: {
+  job: JobSnapshot | null
+  onFocusSteer(): void
+  onStop(): void
+}) {
+  const { t } = useI18n()
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [job?.jobId])
+
+  const status = job?.status ?? 'running'
+  const elapsedSec = job ? Math.max(0, Math.floor((now - job.startedAt) / 1000)) : 0
+  const statusLabel =
+    status === 'awaiting_approval'
+      ? t('job.awaitingApproval')
+      : status === 'steering'
+        ? t('job.steering')
+        : status === 'stopping'
+          ? t('job.stopping')
+          : status === 'queued'
+            ? t('job.queued')
+            : t('job.running')
+
+  return (
+    <div
+      className={`job-bar status-${status}`}
+      data-job-bar="1"
+      data-job-id={job?.jobId ?? ''}
+      data-job-status={status}
+    >
+      <span className={`job-dot ${status}`} />
+      <span className="job-status-label">{statusLabel}</span>
+      {job && (
+        <span className="job-id-pill" title={job.jobId}>
+          #{job.jobId.slice(0, 6)}
+        </span>
+      )}
+      <span className="job-phase" title={job?.currentTool ?? job?.phase ?? ''}>
+        {job?.currentTool ? job.currentTool : job?.phase || t('job.interruptible')}
+      </span>
+      {job && job.steerCount > 0 && (
+        <span className="job-steer-count">
+          ↳ {job.steerCount} {t('job.steeredCount')}
+        </span>
+      )}
+      {job && <span className="job-elapsed dim">{elapsedSec}s</span>}
+      <div className="job-bar-actions">
+        <button
+          className="job-btn steer"
+          data-action="job-steer"
+          onClick={onFocusSteer}
+          disabled={status === 'stopping'}
+        >
+          ↳ {t('job.steerBtn')}
+        </button>
+        <button
+          className="job-btn stop"
+          data-action="job-stop"
+          onClick={onStop}
+          disabled={status === 'stopping'}
+        >
+          ■ {status === 'stopping' ? t('job.stopping') : t('job.stopBtn')}
+        </button>
+      </div>
+    </div>
   )
 }

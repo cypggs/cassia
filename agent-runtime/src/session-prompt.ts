@@ -1,16 +1,23 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
-import type { SessionKind } from '@cassia/shared'
+import {
+  MAX_MEMORY_INJECT_CHARS,
+  MEMORY_FILES,
+  MEMORY_MARKER_END,
+  MEMORY_MARKER_START,
+  MEMORY_SEED_MARKER,
+  MEMORY_TEMPLATES,
+  type SessionKind,
+} from '@cassia/shared'
 
 /**
- * agent-runtime 的系统提示词组装（CAS-278 主聊天 vs 旁聊语义差异）。
+ * agent-runtime 的系统提示词组装（CAS-278 主聊天 vs 旁聊 + CAS-279 记忆/人格文件）。
  *
- * 语义差异（不是只加个 UI 标签）：
- *   - main（主聊天）：长期主线，上下文最完整；启动时自动注入共享 home 下的
- *     SOUL.md / USER.md / MEMORY.md（与 Stage 3/6 衔接的前向钩子），并承接
- *     旁聊发回的摘要与未来主动/定时任务的汇报。
- *   - side（旁聊）：独立专题线程，上下文轻量、隔离、不污染主聊天，不默认注入
- *     人格/记忆文件；但与主聊天共享同一台电脑（home 文件、工具链、浏览器登录态）。
+ * 语义差异：
+ *   - main（主聊天）：长期主线，启动与每轮 `before_agent_start` 动态注入共享 home 下的
+ *     SOUL.md / USER.md / MEMORY.md，并指导 Agent 将学到的长期事实写回 MEMORY.md 且可见告知用户。
+ *   - side（旁聊）：独立专题线程，默认轻上下文、不预加载记忆文件；仅在用户消息明确涉及
+ *     偏好/长期记忆时按需注入，或由 Agent 按需用 read 查看 ~/MEMORY.md / ~/USER.md。
  */
 
 export const BASE_PROMPT = `
@@ -18,6 +25,8 @@ export const BASE_PROMPT = `
 调用工具前先用一句话说明你要做什么以及为什么 —— 这句话会显示在用户的任务时间线上。
 用用户提问所使用的语言作答。
 3 步以上的任务必须用 plan 工具建计划并随进展更新 —— 用户有一个专门的计划面板在盯着它。
+用户在你执行过程中随时可能发来「插话（steer）」消息修改方向、补充要求或叫停；收到插话时，保留此前已完成的有效工作并立即按新指示调整后续行动。
+如果某个危险工具调用被审批机制拒绝或熔断，请尊重决定，不要试图用其他命令绕过审批；直接向用户说明情况即可。
 `.trim()
 
 export const SHARED_SANDBOX_PROMPT = `
@@ -27,12 +36,15 @@ export const SHARED_SANDBOX_PROMPT = `
 
 export const MAIN_SESSION_PROMPT = `
 当前会话是用户的「主聊天（Main Chat）」：这是用户的长期主线对话，承载跨专题的连续上下文，也是旁聊结论摘要与主动/定时任务汇报的默认入口。
-请保持长期连贯性；若下方注入了用户的记忆或人格文件（SOUL.md / USER.md / MEMORY.md），请自然遵循并善用其中的偏好与长期事实。
+请保持长期连贯性；若下方注入了用户的记忆或人格文件（SOUL.md / USER.md / MEMORY.md），请自然遵循其中的人设、称呼、风格偏好与长期事实。
+当你从对话中学到对未来仍有价值的持久事实（如用户身份、项目代号、长期偏好、常用环境约定）或用户要求记住某事时，请使用 edit 或 write 工具把该事实简洁追加/更新到 ~/MEMORY.md，并在回复中明确告知用户「已记住并写入 MEMORY.md」。
+严禁把任何密码、API Key、Token 或一次性临时信息写入 MEMORY.md；不要擅自改写 SOUL.md 或 USER.md，除非用户明确要求。
 `.trim()
 
 export const SIDE_SESSION_PROMPT = `
 当前会话是一个独立的「旁聊（Side Chat）」专题线程：你的对话历史与主聊天及其他旁聊完全隔离，不会污染主聊天上下文。
-你与主聊天共享同一台个人电脑（home 目录文件、已装工具和浏览器登录态互通）。请聚焦解决当前专题；完成后用户可一键将本旁聊的结论摘要发回主聊天。
+你与主聊天共享同一台个人电脑（home 目录文件、已装工具和浏览器登录态互通）。用户的记忆与人格文件（~/SOUL.md、~/USER.md、~/MEMORY.md）位于共享 home 中；旁聊默认不预加载以保持轻盈，仅当当前任务需要了解用户偏好或长期背景时再按需 read 查阅。
+若在本旁聊中学到值得跨会话保留的长期事实，可写入 ~/MEMORY.md 并在回复中明确告知用户（严禁写入密钥）。完成后用户可一键将本旁聊结论发回主聊天。
 `.trim()
 
 export const BROWSER_PROMPT = `
@@ -55,11 +67,43 @@ playwright-core 是全局安装的，脚本里可能要设 NODE_PATH=$(npm root 
 close 杀浏览器，disconnect 只断开连接，浏览器照常开着。
 `.trim()
 
-/** Stage 3 记忆/人格文件列表（仅 main session 默认注入，单文件上限 4000 字符） */
-export const MAIN_MEMORY_FILES = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
-const MAX_MEMORY_FILE_CHARS = 4_000
+/** Stage 3 记忆/人格文件列表（保持导出兼容 Stage 2 测试） */
+export const MAIN_MEMORY_FILES = MEMORY_FILES
 
-export function loadMainMemoryFiles(cwd: string): string {
+/**
+ * 首次初始化共享 home 时非破坏性地播种 SOUL.md / USER.md / MEMORY.md 模板：
+ *   - 绝不覆盖已有文件（使用 wx 独占创建）；
+ *   - 写下 `.cassia-memory-seeded` 标记，用户主动删除某文件后不会被悄悄复活。
+ */
+export function seedMemoryTemplatesIfNeeded(cwd: string): boolean {
+  if (!cwd) return false
+  try {
+    mkdirSync(cwd, { recursive: true })
+    const realBase = realpathSync(resolve(cwd))
+    const marker = join(realBase, MEMORY_SEED_MARKER)
+    if (existsSync(marker)) return false
+
+    let seededAny = false
+    for (const name of MEMORY_FILES) {
+      const target = join(realBase, name)
+      if (existsSync(target)) continue
+      try {
+        writeFileSync(target, MEMORY_TEMPLATES[name], { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+        seededAny = true
+      } catch {
+        // 并发创建或文件已存在时静默跳过
+      }
+    }
+    try {
+      writeFileSync(marker, `seeded_at=${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+    } catch { /* 并发标记已存在 */ }
+    return seededAny
+  } catch {
+    return false
+  }
+}
+
+export function loadMemoryFilesSection(cwd: string, mode: 'main' | 'side_ondemand' = 'main'): string {
   if (!cwd || !existsSync(cwd)) return ''
   let realBase: string
   try {
@@ -69,7 +113,7 @@ export function loadMainMemoryFiles(cwd: string): string {
   }
 
   const sections: string[] = []
-  for (const name of MAIN_MEMORY_FILES) {
+  for (const name of MEMORY_FILES) {
     const candidate = join(realBase, name)
     try {
       if (!existsSync(candidate)) continue
@@ -82,8 +126,8 @@ export function loadMainMemoryFiles(cwd: string): string {
       const raw = readFileSync(realFile, 'utf8').trim()
       if (!raw) continue
       const content =
-        raw.length > MAX_MEMORY_FILE_CHARS
-          ? raw.slice(0, MAX_MEMORY_FILE_CHARS) + '\n…（内容过长已截断，完整内容请用 read 查看）'
+        raw.length > MAX_MEMORY_INJECT_CHARS
+          ? raw.slice(0, MAX_MEMORY_INJECT_CHARS) + '\n…（内容过长已截断，完整内容请用 read 查看）'
           : raw
       sections.push(`### ${name}\n${content}`)
     } catch {
@@ -92,7 +136,29 @@ export function loadMainMemoryFiles(cwd: string): string {
   }
 
   if (!sections.length) return ''
-  return `## 用户记忆与人格文件（仅主聊天默认注入）\n\n${sections.join('\n\n')}`
+  const heading =
+    mode === 'main'
+      ? '## 用户记忆与人格文件（主聊天自动注入）'
+      : '## 用户记忆与人格文件（旁聊按需注入）'
+  return `${MEMORY_MARKER_START}\n${heading}\n\n${sections.join('\n\n')}\n${MEMORY_MARKER_END}`
+}
+
+export function loadMainMemoryFiles(cwd: string): string {
+  return loadMemoryFilesSection(cwd, 'main')
+}
+
+/** 确定性替换系统提示词中的动态记忆区块，避免重复拼接 */
+export function replaceMemoryBlock(systemPrompt: string, nextBlock: string): string {
+  const startIdx = systemPrompt.indexOf(MEMORY_MARKER_START)
+  const endIdx = systemPrompt.indexOf(MEMORY_MARKER_END)
+  let base = systemPrompt
+  if (startIdx !== -1 && endIdx !== -1 && endIdx >= startIdx) {
+    const before = systemPrompt.slice(0, startIdx).trimEnd()
+    const after = systemPrompt.slice(endIdx + MEMORY_MARKER_END.length).trimStart()
+    base = [before, after].filter(Boolean).join('\n\n')
+  }
+  if (!nextBlock.trim()) return base
+  return base ? `${base}\n\n${nextBlock}` : nextBlock
 }
 
 export interface BuildSystemPromptOptions {
@@ -100,6 +166,7 @@ export interface BuildSystemPromptOptions {
   sessionKind?: SessionKind
   cwd?: string
   hasDisplay?: boolean
+  memoryFilesEnabled?: boolean
 }
 
 export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
@@ -107,7 +174,7 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   if (opts.sharedSandbox) parts.push(SHARED_SANDBOX_PROMPT)
   if (opts.sessionKind === 'main') {
     parts.push(MAIN_SESSION_PROMPT)
-    if (opts.cwd) {
+    if (opts.cwd && opts.memoryFilesEnabled !== false) {
       const mem = loadMainMemoryFiles(opts.cwd)
       if (mem) parts.push(mem)
     }

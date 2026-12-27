@@ -4,9 +4,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
 import type {
   AgentEvent,
+  ApprovalAuditRecord,
+  ApprovalDecisionResult,
   ChatEvent,
   EventEnvelope,
+  JobSnapshot,
   JoinSessionAck,
+  MemoryFileEntry,
+  MemoryFileName,
   SandboxUpdateEvent,
   SearchHit,
   SendToMainResult,
@@ -34,17 +39,24 @@ function sortSessions(list: SessionSummary[]): SessionSummary[] {
   })
 }
 
+function upsertAudit(list: ApprovalAuditRecord[], record: ApprovalAuditRecord): ApprovalAuditRecord[] {
+  const idx = list.findIndex((x) => x.id === record.id)
+  if (idx === -1) return [record, ...list].slice(0, 100)
+  const next = list.slice()
+  next[idx] = record
+  return next
+}
+
 /**
  * 前端的全部状态都在这里。
  *
  * 事件按 id upsert，不是无脑 push —— assistant 的流式消息和同一次工具调用的
- * 多次进展都复用同一个 id，靠覆盖而不是追加来更新。这样即使事件重复投递
- * 或乱序到达，最终态也是对的。
+ * 多次进展都复用同一个 id，靠覆盖而不是追加来更新。
  *
- * `lastMessageId` 是续传游标：断线重连时报给服务端，只补差集。
- *
- * 共享沙箱模式下保留 `stickySharedSandbox`：切换 session 时 events 短暂清空
- * 等待 join_session ack，但不把共享桌面 vncUrl 清空，避免重建 VNC 连接。
+ * Stage 3 扩展：
+ *   - `activeJob`：来自作业注册表 `jobUpdate` / `join_session.activeJob`，驱动运行状态条；
+ *   - `approvalAudits`：审批与熔断审计记录，随 `approval_audit_updated` 实时刷新；
+ *   - `memoryFiles` / `memoryRevision`：共享 home 下 SOUL/USER/MEMORY 文件 CRUD 与变更通知。
  */
 export function useCassia() {
   const { t } = useI18n()
@@ -53,10 +65,17 @@ export function useCassia() {
   const [features, setFeatures] = useState<ServerFeatures>({
     sharedSandbox: true,
     mainSideChat: true,
+    steerControlPlane: true,
+    approvalGate: true,
+    memoryFiles: true,
   })
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [events, setEvents] = useState<AgentEvent[]>([])
+  const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null)
+  const [approvalAudits, setApprovalAudits] = useState<ApprovalAuditRecord[]>([])
+  const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([])
+  const [memoryRevision, setMemoryRevision] = useState(0)
   const [highlightEventId, setHighlightEventId] = useState<string | null>(null)
   const [stickySharedSandbox, setStickySharedSandbox] = useState<SandboxUpdateEvent | null>(null)
   const lastIdRef = useRef<string | undefined>(undefined)
@@ -98,17 +117,29 @@ export function useCassia() {
     (incoming: AgentEvent[]) => {
       if (!incoming.length) return
       updateStickySandbox(incoming)
+
+      const timelineIncoming: AgentEvent[] = []
       for (const e of incoming) {
+        if (e.type === 'jobUpdate') {
+          const st = e.job.status
+          setActiveJob(
+            st === 'completed' || st === 'aborted' || st === 'failed' ? null : e.job,
+          )
+          continue
+        }
         if (e.noPersistent !== true) lastIdRef.current = e.id
+        timelineIncoming.push(e)
       }
-      setEvents((prev) => {
-        const byId = new Map(prev.map((e) => [e.id, e] as const))
-        for (const e of incoming) byId.set(e.id, e)
-        return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp)
-      })
-      // 会话列表只在标题/状态可能变化时刷新 —— 终端增量每秒好几条，
-      // 跟着一起刷会把控制面打满。
-      if (incoming.some((e) => e.type === 'statusUpdate' || e.type === 'chat')) {
+
+      if (timelineIncoming.length) {
+        setEvents((prev) => {
+          const byId = new Map(prev.map((e) => [e.id, e] as const))
+          for (const e of timelineIncoming) byId.set(e.id, e)
+          return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp)
+        })
+      }
+
+      if (timelineIncoming.some((e) => e.type === 'statusUpdate' || e.type === 'chat' || e.type === 'approvalUpdate')) {
         socketRef.current?.emit('list_sessions', { includeArchived: true }, (list: SessionSummary[]) =>
           setSessions(sortSessions(list)),
         )
@@ -130,18 +161,22 @@ export function useCassia() {
       setSessionId(id)
       currentSessionRef.current = id
       setEvents([])
+      setActiveJob(null)
       setHighlightEventId(focusEventId ?? null)
       lastIdRef.current = undefined
       s.emit('join_session', { sessionId: id }, (ack: JoinSessionAck | null) => {
-        if (ack) applyEvents(ack.events)
-        else setLoadError((n) => n + 1)
+        if (ack) {
+          setActiveJob(ack.activeJob ?? null)
+          applyEvents(ack.events)
+        } else {
+          setLoadError((n) => n + 1)
+        }
       })
     },
     [applyEvents],
   )
 
   useEffect(() => {
-    // 令牌从模块级存放点读（AuthGate 在挂载前已写好；开放模式为 null）
     const token = getSocketToken()
     const s = io(SOCKET_URL, {
       transports: ['websocket'],
@@ -158,24 +193,28 @@ export function useCassia() {
       s.emit('list_sessions', { includeArchived: true }, (list: SessionSummary[]) => {
         const sorted = sortSessions(list)
         setSessions(sorted)
-        // 主聊/旁聊模式下首次进入工作台默认直达唯一主聊天
         if (!currentSessionRef.current) {
           const main = sorted.find((x) => x.kind === 'main')
           if (main) openSession(main.id)
         }
       })
-      // 重连：带游标回来，服务端只补差集
+      s.emit('list_approvals', { limit: 60 }, (list: ApprovalAuditRecord[]) => {
+        if (Array.isArray(list)) setApprovalAudits(list)
+      })
       const sid = currentSessionRef.current
       if (sid) {
         s.emit(
           'join_session',
           { sessionId: sid, lastMessageId: lastIdRef.current },
-          (ack: JoinSessionAck | null) => ack && applyEvents(ack.events),
+          (ack: JoinSessionAck | null) => {
+            if (!ack) return
+            setActiveJob(ack.activeJob ?? null)
+            applyEvents(ack.events)
+          },
         )
       }
     })
     s.on('disconnect', () => setConnected(false))
-    // 令牌过期的唯一表现就是连不上 —— 通知 AuthGate 重取令牌
     s.on('connect_error', (err) => {
       if (err.message === 'unauthorized') window.dispatchEvent(new Event('cassia:unauthorized'))
     })
@@ -194,7 +233,13 @@ export function useCassia() {
         return sortSessions(next)
       })
     })
-    // 会话被删（本端或其它端）：从列表抹掉；正好是当前会话则优先退回主聊天
+    s.on('approval_audit_updated', ({ record }: { record: ApprovalAuditRecord }) => {
+      if (!record?.id) return
+      setApprovalAudits((prev) => upsertAudit(prev, record))
+    })
+    s.on('memory_updated', () => {
+      setMemoryRevision((n) => n + 1)
+    })
     s.on('session_deleted', ({ sessionId: sid }: { sessionId: string }) => {
       setSessions((prev) => prev.filter((x) => x.id !== sid))
       if (currentSessionRef.current === sid) {
@@ -205,12 +250,11 @@ export function useCassia() {
           currentSessionRef.current = null
           setSessionId(null)
           setEvents([])
+          setActiveJob(null)
           lastIdRef.current = undefined
         }
       }
     })
-    // Console（用户独立 shell）的原始字节 —— 瞬时流，绝不进 applyEvents/
-    // 持久化，只转给已订阅的视图（ConsoleView 挂载期间）
     s.on('console_data', ({ data }: { sessionId: string; data: string }) => {
       for (const cb of consoleListenersRef.current) cb(data)
     })
@@ -271,8 +315,6 @@ export function useCassia() {
 
   const deleteSession = useCallback(
     (id: string) => {
-      // 列表/视图的清理由服务端广播的 session_deleted 统一做（本端异端一致），
-      // ack 兜底刷新列表确保删非当前会话时也立刻生效
       socketRef.current?.emit('delete_session', { sessionId: id }, (ok: boolean) => {
         if (ok) refreshSessions()
       })
@@ -314,7 +356,6 @@ export function useCassia() {
         s.emit('send_message', { sessionId: sid, text, attachments })
         return
       }
-      // 主聊/旁聊模式下无选中会话时优先落主聊天；否则按旧版发送即新建
       const main = sessionsRef.current.find((x) => x.kind === 'main')
       if (main) {
         openSession(main.id)
@@ -330,18 +371,131 @@ export function useCassia() {
     [openSession],
   )
 
-  /** 任务跑着的时候插话 */
+  /** 任务跑着的时候高优先级插话 */
   const steer = useCallback((text: string, attachments?: Attachment[]) => {
     const sid = currentSessionRef.current
     if (!sid || !text.trim()) return
     socketRef.current?.emit('steer', { sessionId: sid, text, attachments })
   }, [])
 
-  /**
-   * 上传附件到当前会话的沙箱（uploads/ 下）。返回的元数据随下一条消息发出，
-   * 控制面会在 prompt 里告诉 Agent 文件在哪。
-   * 用 XHR 不用 fetch —— fetch 拿不到上传进度。
-   */
+  const decideApproval = useCallback(
+    (
+      approvalId: string,
+      decision: 'approve' | 'deny',
+      specHash: string,
+      reason?: string,
+    ): Promise<ApprovalDecisionResult> => {
+      const s = socketRef.current
+      const sid = currentSessionRef.current
+      if (!s || !sid) return Promise.resolve({ ok: false, error: t('error.noSession') })
+      return new Promise((resolve) => {
+        s.emit(
+          'approval_decision',
+          { sessionId: sid, approvalId, decision, specHash, reason },
+          (res: ApprovalDecisionResult) => {
+            if (res?.record) setApprovalAudits((prev) => upsertAudit(prev, res.record!))
+            resolve(res ?? { ok: false, error: t('error.network') })
+          },
+        )
+      })
+    },
+    [t],
+  )
+
+  const refreshApprovals = useCallback((sessionOnly = false) => {
+    const s = socketRef.current
+    if (!s) return
+    const sid = sessionOnly ? currentSessionRef.current ?? undefined : undefined
+    s.emit('list_approvals', { sessionId: sid, limit: 80 }, (list: ApprovalAuditRecord[]) => {
+      if (Array.isArray(list)) setApprovalAudits(list)
+    })
+  }, [])
+
+  const loadMemoryFiles = useCallback((): Promise<{
+    ok: boolean
+    files?: MemoryFileEntry[]
+    error?: string
+  }> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+    return new Promise((resolve) => {
+      s.emit(
+        'memory_list',
+        { sessionId: currentSessionRef.current ?? undefined },
+        (res: { ok: boolean; files?: MemoryFileEntry[]; error?: string }) => {
+          if (res?.ok && Array.isArray(res.files)) setMemoryFiles(res.files)
+          resolve(res ?? { ok: false, error: t('error.network') })
+        },
+      )
+    })
+  }, [t])
+
+  const saveMemoryFile = useCallback(
+    (name: MemoryFileName, content: string): Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit(
+          'memory_write',
+          { name, content, sessionId: currentSessionRef.current ?? undefined },
+          (res: { ok: boolean; file?: MemoryFileEntry; error?: string }) => {
+            if (res?.ok && res.file) {
+              setMemoryFiles((prev) =>
+                prev.length ? prev.map((f) => (f.name === name ? res.file! : f)) : [res.file!],
+              )
+            }
+            resolve(res ?? { ok: false, error: t('error.network') })
+          },
+        )
+      })
+    },
+    [t],
+  )
+
+  const deleteMemoryFile = useCallback(
+    (name: MemoryFileName): Promise<{ ok: boolean; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit(
+          'memory_delete',
+          { name, sessionId: currentSessionRef.current ?? undefined },
+          (res: { ok: boolean; error?: string }) => {
+            if (res?.ok) {
+              setMemoryFiles((prev) =>
+                prev.map((f) => (f.name === name ? { ...f, exists: false, content: '', size: 0 } : f)),
+              )
+            }
+            resolve(res ?? { ok: false, error: t('error.network') })
+          },
+        )
+      })
+    },
+    [t],
+  )
+
+  const resetMemoryFile = useCallback(
+    (name: MemoryFileName): Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit(
+          'memory_reset',
+          { name, sessionId: currentSessionRef.current ?? undefined },
+          (res: { ok: boolean; file?: MemoryFileEntry; error?: string }) => {
+            if (res?.ok && res.file) {
+              setMemoryFiles((prev) =>
+                prev.length ? prev.map((f) => (f.name === name ? res.file! : f)) : [res.file!],
+              )
+            }
+            resolve(res ?? { ok: false, error: t('error.network') })
+          },
+        )
+      })
+    },
+    [t],
+  )
+
   const upload = useCallback(
     (file: File, onProgress?: (pct: number) => void): Promise<Attachment> => {
       const sid = currentSessionRef.current
@@ -375,8 +529,6 @@ export function useCassia() {
     if (sid) socketRef.current?.emit('abort', { sessionId: sid })
   }, [])
 
-  // ── Console：用户独立 shell。订阅是 listener set（ConsoleView 挂载期间
-  // 注册），发送方法直接透传 sessionId（切换会话时视图自己会 close 旧的）。
   const consoleListenersRef = useRef(new Set<(data: string) => void>())
   const consoleExitListenersRef = useRef(new Set<() => void>())
 
@@ -405,25 +557,28 @@ export function useCassia() {
     socketRef.current?.emit('console_close', { sessionId })
   }, [])
 
-  // 钱包/充值是可选商业模块(lib/commercial/useWallet.ts),这里只组合
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
 
   const status = derivedStatus(events)
 
-  /** 当前会话累计消耗（积分快照之和）—— 任务行/时间线共用一个数 */
   const sessionCredits = events.reduce(
     (sum, e) => (e.type === 'usageReport' ? sum + (e.credits ?? 0) : sum),
     0,
   )
 
+  const pendingApprovalCount = approvalAudits.filter((a) => a.status === 'pending').length
+
   const clearHighlight = useCallback(() => setHighlightEventId(null), [])
 
   return {
-    connected, features, sessions, sessionId, events, status,
+    connected, features, sessions, sessionId, events, status, activeJob,
+    approvalAudits, pendingApprovalCount, memoryFiles, memoryRevision,
     stickySharedSandbox, highlightEventId, clearHighlight,
     newSession, openSession, send, steer, abort, upload,
+    decideApproval, refreshApprovals,
+    loadMemoryFiles, saveMemoryFile, deleteMemoryFile, resetMemoryFile,
     renameSession, togglePin, archiveSession, deleteSession,
     searchMessages, sendToMain,
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,
