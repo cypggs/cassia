@@ -13,6 +13,7 @@ import type {
   LogLine,
   MemoryFileEntry,
   MemoryFileName,
+  MemoryFileVersionMeta,
   SandboxUpdateEvent,
   ScheduledTaskKind,
   ScheduledTaskRecord,
@@ -31,6 +32,7 @@ import type {
   SpaceSummary,
 } from '@cassia/shared'
 import { SOCKET_URL, getSocketToken, authHeaders } from './commercial/authToken'
+import type { PromptAssemblyViewModel } from '@/components/PromptPanel'
 import { useWallet } from './commercial/useWallet'
 import { useI18n } from './i18n'
 
@@ -801,6 +803,68 @@ export function useCassia() {
     [loadVault],
   )
 
+  // ── Stage 6：生效 Prompt 组装（查看器数据源） ─────────────────────────
+  const loadPromptAssembly = useCallback(
+    (sid: string): Promise<PromptAssemblyViewModel | null> => {
+      const s = socketRef.current
+      if (!s || !sid) return Promise.resolve(null)
+      return new Promise((resolve) => {
+        s.emit('prompt_assembly_get', { sessionId: sid }, (res: unknown) =>
+          resolve(((res as PromptAssemblyViewModel | null) ?? null)),
+        )
+      })
+    },
+    [],
+  )
+
+  // ── Stage 6：L1 文件版本历史与回滚 ───────────────────────────────────
+  const listMemoryVersions = useCallback(
+    (name: MemoryFileName): Promise<{ ok: boolean; versions?: MemoryFileVersionMeta[]; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('memory_versions_list', { name }, (res: { ok: boolean; versions?: MemoryFileVersionMeta[]; error?: string }) =>
+          resolve(res ?? { ok: false, error: t('error.network') }),
+        )
+      })
+    },
+    [t],
+  )
+
+  const readMemoryVersion = useCallback(
+    (name: MemoryFileName, versionId: string): Promise<{ ok: boolean; content?: string; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit(
+          'memory_versions_read',
+          { name, versionId },
+          (res: { ok: boolean; content?: string; error?: string }) =>
+            resolve(res ?? { ok: false, error: t('error.network') }),
+        )
+      })
+    },
+    [t],
+  )
+
+  const rollbackMemoryVersion = useCallback(
+    (name: MemoryFileName, versionId: string): Promise<{ ok: boolean; error?: string }> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit(
+          'memory_versions_rollback',
+          { name, versionId },
+          (res: { ok: boolean; error?: string }) => {
+            if (res?.ok) setMemoryRevision((n) => n + 1)
+            resolve(res ?? { ok: false, error: t('error.network') })
+          },
+        )
+      })
+    },
+    [t],
+  )
+
   const getSocket = useCallback(() => socketRef.current, [])
   const { wallet, rechargeOpen, setRechargeOpen, createCheckout, refreshWallet } =
     useWallet(getSocket, connected)
@@ -1024,6 +1088,7 @@ export function useCassia() {
     newSession, openSession, send, steer, abort, upload,
     decideApproval, refreshApprovals,
     loadMemoryFiles, saveMemoryFile, deleteMemoryFile, resetMemoryFile,
+    loadPromptAssembly, listMemoryVersions, readMemoryVersion, rollbackMemoryVersion,
     loadSpaces, openSpace, closeSpace, refreshActiveSpace, createSpace, deleteSpace, submitSpaceAction, patchSpaceData,
     loadSchedules, createSchedule, updateSchedule, deleteSchedule, runScheduleNow,
     renameSession, togglePin, archiveSession, deleteSession,

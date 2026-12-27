@@ -141,6 +141,15 @@ export interface MemoryFileEntry {
   template: string
 }
 
+/** L1 文件版本元数据（CAS-282；正文经 memory_versions_read 按需取） */
+export interface MemoryFileVersionMeta {
+  id: string
+  name: MemoryFileName
+  size: number
+  source: 'user' | 'agent' | 'rollback'
+  createdAt: number
+}
+
 export interface EventBase {
   /** 22 位 nanoid，同时充当客户端续传游标 */
   id: string

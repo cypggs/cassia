@@ -2040,3 +2040,103 @@ html .computer .memory-actions button.send {
   touch-action: manipulation;
 }
 .vnc-kb-key:active { background: var(--accent); color: #fff; }
+
+/* ── Stage 6（CAS-282）：生效 Prompt 查看器 + 记忆版本历史 ── */
+.prompt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  overflow: auto;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.prompt-conflicts {
+  border: 1px solid rgba(220, 80, 80, 0.45);
+  background: rgba(220, 80, 80, 0.08);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.prompt-conflicts-title { font-weight: 600; margin-bottom: 4px; }
+.prompt-conflict-item { margin-top: 6px; font-size: 12px; }
+.prompt-conflict-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+  opacity: 0.85;
+  margin-top: 2px;
+}
+.prompt-summary { display: flex; flex-direction: column; gap: 3px; }
+.prompt-row { display: flex; gap: 8px; align-items: baseline; }
+.prompt-row code { font-size: 12px; }
+.prompt-layers { display: flex; flex-direction: column; gap: 4px; }
+.prompt-layer { border: 1px solid var(--line, rgba(128,128,128,0.25)); border-radius: 8px; }
+.prompt-layer-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: none;
+  border: none;
+  color: inherit;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  text-align: left;
+}
+.prompt-layer-title { font-weight: 600; }
+.prompt-layer-body { padding: 0 10px 8px; font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
+.prompt-badge {
+  font-size: 11px;
+  border: 1px solid rgba(230, 180, 60, 0.6);
+  color: #d29b1f;
+  border-radius: 6px;
+  padding: 0 4px;
+  margin-left: 4px;
+}
+.prompt-badge.warn { border-color: rgba(220, 80, 80, 0.6); color: #d05050; }
+.prompt-actions { display: flex; gap: 8px; }
+.prompt-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: rgba(128, 128, 128, 0.08);
+  border-radius: 8px;
+  padding: 10px;
+  margin: 0;
+}
+.memory-versions { margin-top: 10px; border-top: 1px dashed rgba(128,128,128,0.3); padding-top: 8px; }
+.memory-versions-head {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.memory-versions-body { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.memory-version-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.memory-version-row .ghost { font-size: 11px; padding: 1px 6px; }
+.memory-version-src {
+  border: 1px solid rgba(128, 128, 128, 0.4);
+  border-radius: 6px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+.memory-version-src.src-agent { color: #7a9e7a; }
+.memory-version-src.src-rollback { color: #d29b1f; }
+.memory-diff {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  background: rgba(128, 128, 128, 0.06);
+  border-radius: 8px;
+  padding: 8px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.memory-diff .diff-add { color: #3a9e5f; }
+.memory-diff .diff-del { color: #d05050; }
+.memory-diff-legend { font-size: 11px; }

@@ -15,7 +15,8 @@ import type {
 import { SOCKET_URL, type UsageRecordItem, type UsageSummary, type VaultSecretMeta } from '@/lib/useCassia'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n, type I18nKey } from '@/lib/i18n'
-import { ApprovalAuditView, MemoryView } from './MemoryPanel'
+import { ApprovalAuditView, MemoryView, type MemoryVersionMeta } from './MemoryPanel'
+import { PromptView, type PromptAssemblyViewModel } from './PromptPanel'
 
 /**
  * 右侧：Agent 的计算环境。
@@ -28,7 +29,7 @@ import { ApprovalAuditView, MemoryView } from './MemoryPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost' | 'vault'
+type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost' | 'vault' | 'prompt'
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -42,6 +43,15 @@ export interface ConsoleOps {
 export interface LogsOps {
   logs: LogLine[]
   loadLogs: (sessionId: string, limit?: number) => Promise<LogLine[]>
+}
+
+/** Stage 6 生效 Prompt 查看器 + L1 版本历史（useCassia 持有） */
+export interface PromptOps {
+  promptPipelineEnabled?: boolean
+  loadPromptAssembly: (sessionId: string) => Promise<PromptAssemblyViewModel | null>
+  listMemoryVersions: (name: MemoryFileName) => Promise<{ ok: boolean; versions?: MemoryVersionMeta[]; error?: string }>
+  readMemoryVersion: (name: MemoryFileName, versionId: string) => Promise<{ ok: boolean; content?: string; error?: string }>
+  rollbackMemoryVersion: (name: MemoryFileName, versionId: string) => Promise<{ ok: boolean; error?: string }>
 }
 
 /** Stage 5 成本看板（useCassia 持有） */
@@ -91,6 +101,11 @@ export function ComputerPanel({
   refreshApprovals,
   logs,
   loadLogs,
+  promptPipelineEnabled,
+  loadPromptAssembly,
+  listMemoryVersions,
+  readMemoryVersion,
+  rollbackMemoryVersion,
   usageSummary,
   loadUsageSummary,
   vaultSecrets,
@@ -104,7 +119,7 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
-} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps) {
+} & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps & PromptOps) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('screen')
   const eventSandbox = lastSandboxUpdate(events)
@@ -117,6 +132,15 @@ export function ComputerPanel({
     <div className="panel computer">
       <div className="panel-head">
         <div className="tabs">
+          {promptPipelineEnabled !== false && (
+            <button
+              className={tab === 'prompt' ? 'tab on' : 'tab'}
+              data-tab="prompt"
+              onClick={() => setTab('prompt')}
+            >
+              {t('tab.prompt')}
+            </button>
+          )}
           <button className={tab === 'screen' ? 'tab on' : 'tab'} data-tab="screen" onClick={() => setTab('screen')}>
             {t('tab.screen')}
           </button>
@@ -227,6 +251,9 @@ export function ComputerPanel({
               onSave={saveMemoryFile}
               onDelete={deleteMemoryFile}
               onReset={resetMemoryFile}
+              onListVersions={listMemoryVersions}
+              onReadVersion={readMemoryVersion}
+              onRollback={rollbackMemoryVersion}
             />
           </div>
         )}
@@ -236,6 +263,16 @@ export function ComputerPanel({
               audits={approvalAudits}
               sessionId={sessionId}
               onRefresh={refreshApprovals}
+            />
+          </div>
+        )}
+        {promptPipelineEnabled !== false && (
+          <div className={tab === 'prompt' ? 'view' : 'view off'}>
+            <PromptView
+              active={tab === 'prompt'}
+              sessionId={sessionId}
+              pipelineEnabled={promptPipelineEnabled}
+              onLoad={loadPromptAssembly}
             />
           </div>
         )}

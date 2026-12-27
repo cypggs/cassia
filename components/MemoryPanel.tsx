@@ -7,7 +7,9 @@ import type {
   ApprovalStatus,
   MemoryFileEntry,
   MemoryFileName,
+  MemoryFileVersionMeta,
 } from '@cassia/shared'
+import { diffLines } from '@cassia/shared'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 
 const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'IDENTITY.md', 'USER.md', 'AGENTS.md', 'MEMORY.md'] as const
@@ -33,6 +35,9 @@ export function MemoryView({
   onSave,
   onDelete,
   onReset,
+  onListVersions,
+  onReadVersion,
+  onRollback,
 }: {
   active: boolean
   files: MemoryFileEntry[]
@@ -41,6 +46,10 @@ export function MemoryView({
   onSave(name: MemoryFileName, content: string): Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }>
   onDelete(name: MemoryFileName): Promise<{ ok: boolean; error?: string }>
   onReset(name: MemoryFileName): Promise<{ ok: boolean; file?: MemoryFileEntry; error?: string }>
+  /** Stage 6 版本历史（可选）：未提供时隐藏版本区 */
+  onListVersions?(name: MemoryFileName): Promise<{ ok: boolean; versions?: MemoryVersionMeta[]; error?: string }>
+  onReadVersion?(name: MemoryFileName, versionId: string): Promise<{ ok: boolean; content?: string; error?: string }>
+  onRollback?(name: MemoryFileName, versionId: string): Promise<{ ok: boolean; error?: string }>
 }) {
   const { t } = useI18n()
   const [selected, setSelected] = useState<MemoryFileName>('USER.md')
@@ -290,6 +299,133 @@ export function MemoryView({
           {t('memory.delete')}
         </button>
       </div>
+
+      {onListVersions && onReadVersion && onRollback && (
+        <MemoryVersions
+          fileName={selected}
+          revision={revision}
+          currentContent={currentFile?.content ?? ''}
+          onList={onListVersions}
+          onRead={onReadVersion}
+          onRollback={onRollback}
+        />
+      )}
+    </div>
+  )
+}
+
+export type MemoryVersionMeta = MemoryFileVersionMeta
+
+const VERSION_SOURCE_KEY: Record<MemoryVersionMeta['source'], I18nKey> = {
+  user: 'memory.version.src.user',
+  agent: 'memory.version.src.agent',
+  rollback: 'memory.version.src.rollback',
+}
+
+/**
+ * Stage 6：L1 文件版本历史 —— 每次写入留一版，可看与当前的 diff、可一键回滚。
+ */
+function MemoryVersions({
+  fileName,
+  revision,
+  currentContent,
+  onList,
+  onRead,
+  onRollback,
+}: {
+  fileName: MemoryFileName
+  revision: number
+  currentContent: string
+  onList(name: MemoryFileName): Promise<{ ok: boolean; versions?: MemoryVersionMeta[]; error?: string }>
+  onRead(name: MemoryFileName, versionId: string): Promise<{ ok: boolean; content?: string; error?: string }>
+  onRollback(name: MemoryFileName, versionId: string): Promise<{ ok: boolean; error?: string }>
+}) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const [versions, setVersions] = useState<MemoryVersionMeta[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [diffVersion, setDiffVersion] = useState<{ id: string; lines: ReturnType<typeof diffLines> } | null>(null)
+  const [rollingBack, setRollingBack] = useState<string | null>(null)
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await onList(fileName)
+      if (res.ok && Array.isArray(res.versions)) setVersions(res.versions)
+      else setError(res.error ?? t('memory.version.loadFailed'))
+    } finally {
+      setLoading(false)
+    }
+  }, [fileName, onList, t])
+
+  // 展开时拉取；revision 变化（保存/回滚/agent 写回）时若已展开则刷新
+  useEffect(() => {
+    if (open) void refresh()
+    else setDiffVersion(null)
+  }, [open, revision, fileName, refresh])
+
+  const showDiff = async (v: MemoryVersionMeta) => {
+    const res = await onRead(fileName, v.id)
+    if (!res.ok || typeof res.content !== 'string') {
+      setError(res.error ?? t('memory.version.loadFailed'))
+      return
+    }
+    setDiffVersion({ id: v.id, lines: diffLines(res.content, currentContent) })
+  }
+
+  const rollback = async (v: MemoryVersionMeta) => {
+    if (!window.confirm(t('memory.version.confirmRollback'))) return
+    setRollingBack(v.id)
+    setError(null)
+    try {
+      const res = await onRollback(fileName, v.id)
+      if (!res.ok) setError(res.error ?? t('memory.version.rollbackFailed'))
+      setDiffVersion(null)
+    } finally {
+      setRollingBack(null)
+    }
+  }
+
+  return (
+    <div className="memory-versions" data-memory-versions={fileName}>
+      <button className="memory-versions-head" onClick={() => setOpen((v) => !v)}>
+        <span>
+          {open ? '▾' : '▸'} {t('memory.version.title')} ({versions.length})
+        </span>
+      </button>
+      {open && (
+        <div className="memory-versions-body">
+          {loading && <div className="dim">{t('memory.loading')}</div>}
+          {error && <div className="memory-error">{error}</div>}
+          {!loading && versions.length === 0 && <div className="dim">{t('memory.version.empty')}</div>}
+          {versions.map((v) => (
+            <div key={v.id} className="memory-version-row">
+              <span className={`memory-version-src src-${v.source}`}>{t(VERSION_SOURCE_KEY[v.source])}</span>
+              <span className="dim">{new Date(v.createdAt).toLocaleString()}</span>
+              <span className="dim">{v.size}B</span>
+              <button className="ghost" onClick={() => void showDiff(v)}>
+                {t('memory.version.diff')}
+              </button>
+              <button className="ghost" disabled={rollingBack === v.id} onClick={() => void rollback(v)}>
+                {rollingBack === v.id ? '…' : t('memory.version.rollback')}
+              </button>
+            </div>
+          ))}
+          {diffVersion && (
+            <pre className="memory-diff" data-memory-diff="1">
+              {diffVersion.lines.map((l, i) => (
+                <div key={i} className={l.type === 'add' ? 'diff-add' : l.type === 'del' ? 'diff-del' : 'diff-same'}>
+                  {l.type === 'add' ? '+ ' : l.type === 'del' ? '- ' : '  '}
+                  {l.text}
+                </div>
+              ))}
+            </pre>
+          )}
+          <div className="dim memory-diff-legend">{t('memory.version.diffLegend')}</div>
+        </div>
+      )}
     </div>
   )
 }
