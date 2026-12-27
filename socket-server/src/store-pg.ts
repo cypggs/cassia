@@ -36,6 +36,7 @@ import {
   isSharedSandbox,
   parseSearchTerms,
   storedSandboxId,
+  sandboxRowKey,
   userSandboxKey,
   type CreateScheduledTaskInput,
   type CreateSpaceInput,
@@ -104,7 +105,7 @@ export class PgStore implements Store {
   }
 
   private async ensureUserSandboxRow(userId?: string | null, now = Date.now()): Promise<string> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     const realUserId = userId?.trim() || null
     await this.pool.query(
       `INSERT INTO user_sandboxes
@@ -570,14 +571,14 @@ export class PgStore implements Store {
   // ── 一用户一沙箱（user_sandboxes） ──
 
   async getUserSandbox(userId?: string | null): Promise<UserSandboxRecord | undefined> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     const { rows } = await this.pool.query('SELECT * FROM user_sandboxes WHERE id = $1', [key])
     return rows.length ? toUserSandbox(rows[0]) : undefined
   }
 
   async upsertUserSandbox(input: UpsertUserSandboxInput): Promise<UserSandboxRecord> {
     const now = input.now ?? Date.now()
-    const key = userSandboxKey(input.userId)
+    const key = sandboxRowKey(input.userId)
     const realUserId = input.userId?.trim() || null
 
     return this.tx(async (q) => {
@@ -636,7 +637,7 @@ export class PgStore implements Store {
   }
 
   async touchUserSandbox(userId?: string | null, now = Date.now()): Promise<void> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     await this.pool.query('UPDATE user_sandboxes SET last_active_at = $2 WHERE id = $1', [key, now])
   }
 
@@ -645,7 +646,7 @@ export class PgStore implements Store {
     nextStatus?: SandboxStatus,
     now = Date.now(),
   ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     return this.tx(async (q) => {
       const cur = await q('SELECT * FROM user_sandboxes WHERE id = $1 FOR UPDATE', [key])
       if (!cur.rows.length) return { prevTotalMs: 0, deltaMs: 0 }

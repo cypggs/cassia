@@ -101,6 +101,10 @@ CORS_ORIGIN=https://your-domain.com
 
 注意：`NEXT_PUBLIC_*` 在构建时 baked 进前端，改了要重跑 `deploy.sh`。
 
+### 选择沙箱
+
+单用户自托管可在安装时选择[同机 Podman 沙箱](docs/21-local-sandbox.md)（`SANDBOX_PROVIDER=local`），控制面通过 `127.0.0.1` 连接终端、文件和桌面。选 `cloud` 使用下方的腾讯云 AGS 或 E2B。切换后聊天记录保留，两边工作目录独立。未设置时沿用原配置。
+
 ### 构建沙箱模板
 
 使用腾讯云 Agent Sandbox 时请按[腾讯云部署指南](docs/tencent-ags.md)构建并注册自定义桌面工具，配置 `E2B_DOMAIN`、`E2B_API_KEY` 和 `E2B_TEMPLATE`。以下命令适用于原生 E2B。

@@ -1,13 +1,13 @@
 /**
  * 速度与延迟探针：同一观测点、同一方法，对任意 Cassia 部署做可重复测量。
  *
- *   BASE_URL=https://cassia.cypggs.com node scripts/perf-probe.mjs [--runs 3] [--msg]
+ *   BASE_URL=https://cassia.cypggs.com node scripts/perf-probe.mjs [--runs 3] [--no-msg] [--cleanup]
  *
  * 测五项（issue CAS-288 口径）：
  *   1. 首页 TTFB + TLS 握手 + TCP 建连（curl 计时分解，逐次原始值）
  *   2. Socket.IO 握手（HTTP polling 请求耗时）
  *   3. send_message → 首条 assistant 回复的首 token 延迟（真实消息，真模型）
- *   4. sandbox 内一条命令的往返（console PTY：发 echo 标记 → 收到回显）
+ *   4. sandbox 内一条命令的往返（console PTY：发 printf 分段标记 → 收到执行结果）
  *   额外记录：sandbox 就绪耗时（冷/热启动参考）
  *
  * 输出：每次运行一行 JSON（timings.* 单位毫秒），最后打中位数汇总表。
@@ -83,7 +83,7 @@ function socketProbe() {
             if (!ack?.ok) return fail('console_start', JSON.stringify(ack))
             setTimeout(() => {
               markerSentAt = performance.now()
-              s.emit('console_input', { sessionId, data: `echo ${marker}\r` })
+              s.emit('console_input', { sessionId, data: `printf '%s%s\\n' PX ${marker.slice(2)}\r` })
             }, 400)
           })
           if (!SKIP_MSG) {
@@ -105,8 +105,8 @@ function socketProbe() {
       if (e.type === 'statusUpdate' && e.agentStatus === 'running' && timings.agent_running_ms === undefined) {
         timings.agent_running_ms = el()
       }
-      if (e.type === 'chat' && e.sender === 'assistant' && timings.first_token_ms === undefined) {
-        timings.first_token_ms = el()
+      if (timings.message_sent_ms !== undefined && e.type === 'chat' && e.content && e.sender === 'assistant' && timings.first_token_ms === undefined) {
+        timings.first_token_ms = +(el() - timings.message_sent_ms).toFixed(1)
         finishWhenConsoleDone()
       }
     })
@@ -128,7 +128,6 @@ function socketProbe() {
     let finished = false
     function finishWhenConsoleDone() {
       if (finished) return
-      const needConsole = !SKIP_MSG
       const consoleDone = timings.console_rtt_ms !== undefined
       const msgDone = SKIP_MSG || timings.first_token_ms !== undefined
       if (consoleDone && msgDone) finish()
@@ -137,7 +136,10 @@ function socketProbe() {
       if (finished) return
       finished = true
       s.emit('console_close', { sessionId })
-      setTimeout(() => {
+      setTimeout(async () => {
+        if (process.argv.includes('--cleanup')) {
+          await s.timeout(3000).emitWithAck('delete_session', { sessionId }).catch(() => {})
+        }
         s.close()
         resolve(timings)
       }, 300)
@@ -146,8 +148,8 @@ function socketProbe() {
       if (finished) return
       finished = true
       s.close()
-      resolve({ ...timings, incomplete: true, console_tail: consoleBuf.join('').slice(-200) })
-    }, 180_000)
+      resolve({ ...timings, incomplete: true })
+    }, 180_000).unref()
   })
 }
 
@@ -169,10 +171,12 @@ for (let i = 1; i <= RUNS; i++) {
 console.log('\n──────── 中位数汇总 ────────')
 const keys = ['dns_ms', 'tcp_connect_ms', 'tls_handshake_ms', 'ttfb_ms', 'total_ms',
   'socket_handshake_ms', 'ws_connect_ms', 'sandbox_ready_ms', 'agent_running_ms',
-  'first_token_ms', 'console_rtt_ms']
+  'console_started_ms', 'first_token_ms', 'console_rtt_ms']
 const summary = { base: BASE, runs: results.length }
 for (const k of keys) {
   const m = median(results.map((r) => r[k]).filter((v) => v !== undefined))
   if (m !== null) summary[k] = +m.toFixed(1)
 }
 console.log(JSON.stringify(summary, null, 2))
+
+if (results.length !== RUNS || results.some((r) => r.incomplete || r.http_code !== 200)) process.exitCode = 1

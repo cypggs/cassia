@@ -1,3 +1,4 @@
+import { sandboxProvider } from './sandbox-provider.js'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -288,6 +289,14 @@ export function userSandboxKey(userId?: string | null): string {
   return userId?.trim() || DEFAULT_USER_SANDBOX_ID
 }
 
+// Keep the cloud instance and its upgrade/rollback history while the local desktop is active.
+// Do not namespace userSandboxKey itself: memories, sessions and vault belong to the same user.
+export function sandboxRowKey(userId?: string | null): string {
+  if (sandboxProvider() !== 'local') return userSandboxKey(userId)
+  if (userId) throw new Error('本地容器仅支持单用户开放模式')
+  return 'local:default'
+}
+
 export interface UserSandboxRecord {
   /** 主键：鉴权模式为 userId，开放模式为 'default' */
   id: string
@@ -507,6 +516,7 @@ export async function createStore(): Promise<Store> {
 // 仅给 sandbox_id 持久化列标记 AGS 地域，事件仍使用原始 ID。
 // 历史无前缀记录属于原生 E2B。迁移和回滚都不向另一家供应商发送旧 ID。
 function sandboxPrefix(): string {
+  if (sandboxProvider() === 'local') return 'local:'
   const domain = process.env.E2B_DOMAIN
   return !process.env.AGENT_RUNTIME_URL && domain?.endsWith('.tencentags.com') ? domain + ':' : ''
 }

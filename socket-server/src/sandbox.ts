@@ -1,9 +1,10 @@
 /**
- * agent-runtime 的供给。两种模式，同一个接口：
+ * agent-runtime 的供给。三种模式，同一个接口：
  *
- * - **local**：设了 `AGENT_RUNTIME_URL` 就直接用它。开发时把 runtime 跑在本机，
+ * - **dev**：设了 `AGENT_RUNTIME_URL` 就直接用它。开发时把 runtime 跑在本机，
  *   省掉沙箱冷启动，改一行代码立刻见效。
- * - **e2b**：起一个 E2B / 腾讯云 AGS 沙箱，runtime 由模板的 start_cmd 自启。
+ * - **local**：连接同机常驻的容器，文件、命令、画面均走回环地址。
+ * - **cloud**：起一个 E2B / 腾讯云 AGS 沙箱，runtime 由模板的 start_cmd 自启。
  *
  * 共享沙箱模式（CAS-277，`sharedSandbox: true`）：
  *   - 同一用户的所有 session 共用这一个 RuntimeHandle（文件根为 `/home/user`，
@@ -14,6 +15,7 @@
  *   - 每个 session 独立沙箱，文件根为 `/home/user/workspace/<sessionId>`。
  */
 
+import { sandboxProvider, LOCAL_ID, LOCAL_RUNTIME, LOCAL_ENVD, LOCAL_SCREEN } from './sandbox-provider.js'
 import type { Sandbox } from 'e2b'
 import { agsHeaders, isAgs } from './ags.js'
 import { buildSandboxModelsJson, resolveModel } from './models.js'
@@ -82,6 +84,10 @@ function sanitizeUserKey(raw?: string | null): string {
 }
 
 export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> {
+  if (sandboxProvider() === 'local') {
+    if (opts.userId) throw new Error('本地容器不允许跨用户共用')
+    return localDesktop(opts.sessionId, opts.model, opts.sharedSandbox)
+  }
   const local = process.env.AGENT_RUNTIME_URL
   if (local) {
     const root = process.env.WORKSPACE
@@ -203,6 +209,37 @@ function toUploadPayload(
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
 }
 
+/** Only attach to the installed container. No cloud lifecycle calls or host filesystem access. */
+async function localDesktop(sessionId: string, model: string, shared?: boolean): Promise<RuntimeHandle> {
+  if (!shared) throw new Error('本地容器需要 SHARED_SANDBOX=1')
+  if (!process.env.RUNTIME_AUTH_TOKEN) throw new Error('本地容器需要 RUNTIME_AUTH_TOKEN')
+  const { Sandbox } = await import('e2b')
+  // SDK debug mode binds the envd client directly, bypassing the E2B API.
+  const sbx = await Sandbox.connect(LOCAL_ID, { debug: true, sandboxUrl: `http://${LOCAL_ENVD}` })
+  async function ready() {
+    await Promise.all([LOCAL_RUNTIME + '/healthz', LOCAL_ENVD + '/health'].map(async (path) => {
+      const response = await fetch('http://' + path, { redirect: 'error', signal: AbortSignal.timeout(4000) })
+      if (!response.ok) throw new Error(`本地沙箱未就绪 (HTTP ${response.status})`)
+    }))
+  }
+  await ready()
+  const models = buildSandboxModelsJson(model)
+  if (models) await writePiAgentFile(sbx, 'models.json', models)
+  if (process.env.MCP_SERVERS) await writePiAgentFile(sbx, 'mcp.json', process.env.MCP_SERVERS)
+  return {
+    sandboxId: LOCAL_ID,
+    template: LOCAL_ID,
+    wsUrl: `ws://${LOCAL_RUNTIME}/ws`,
+    vncUrl: `ws://${LOCAL_SCREEN}/websockify`,
+    headers: {}, // Trigger the same server-side screen proxy as AGS.
+    token: process.env.RUNTIME_AUTH_TOKEN,
+    touch() {},
+    resume: ready,
+    async kill() {}, // systemd owns this persistent container.
+    ...sandboxIO(() => sbx, sessionId, true),
+  }
+}
+
 async function provisionE2B(opts: ProvisionOptions): Promise<RuntimeHandle> {
   const { Sandbox } = await import('e2b')
 
@@ -282,7 +319,6 @@ function sandboxHandle(
   desktop: boolean,
   sharedSandbox: boolean,
 ): RuntimeHandle {
-  const rootDir = sharedSandbox ? E2B_SHARED_HOME : `${E2B_WORKSPACE}/${sessionId}`
   const ags = isAgs()
   let pausing: Promise<void> | undefined
   return {
@@ -307,22 +343,31 @@ function sandboxHandle(
       await pausing?.catch(() => {})
       await sbx.kill()
     },
+    ...sandboxIO(() => sbx, sessionId, sharedSandbox),
+  }
+}
+
+// Cloud resumes can rotate the envd access token, so read the current client on every call.
+function sandboxIO(client: () => Sandbox, sessionId: string, sharedSandbox: boolean):
+  Pick<RuntimeHandle, 'writeFile' | 'readFile' | 'readTextFile' | 'deleteFile' | 'fileExists' | 'listFiles' | 'uploadsSize' | 'execCommand'> {
+  const rootDir = sharedSandbox ? E2B_SHARED_HOME : `${E2B_WORKSPACE}/${sessionId}`
+  return {
     async writeFile(rel, data) {
-      await sbx.files.write(`${rootDir}/${rel}`, toUploadPayload(data), { user: 'user' })
+      await client().files.write(`${rootDir}/${rel}`, toUploadPayload(data), { user: 'user' })
     },
     async readFile(rel) {
-      return sbx.files.read(`${rootDir}/${rel}`, { format: 'stream', user: 'user' })
+      return client().files.read(`${rootDir}/${rel}`, { format: 'stream', user: 'user' })
     },
     async readTextFile(rel) {
       try {
-        return await sbx.files.read(`${rootDir}/${rel}`, { format: 'text', user: 'user' })
+        return await client().files.read(`${rootDir}/${rel}`, { format: 'text', user: 'user' })
       } catch {
         return null
       }
     },
     async deleteFile(rel) {
       try {
-        await sbx.files.remove(`${rootDir}/${rel}`, { user: 'user' })
+        await client().files.remove(`${rootDir}/${rel}`, { user: 'user' })
         return true
       } catch {
         return false
@@ -330,14 +375,14 @@ function sandboxHandle(
     },
     async fileExists(rel) {
       try {
-        return await sbx.files.exists(`${rootDir}/${rel}`, { user: 'user' })
+        return await client().files.exists(`${rootDir}/${rel}`, { user: 'user' })
       } catch {
         return false
       }
     },
     async listFiles() {
       if (!sharedSandbox) {
-        const entries = await sbx.files.list(rootDir, { depth: 4, user: 'user' })
+        const entries = await client().files.list(rootDir, { depth: 4, user: 'user' })
         return entries
           .filter((e) => e.type === 'file')
           .map((e) => ({
@@ -349,7 +394,7 @@ function sandboxHandle(
       }
       // 共享 home 模式：先 depth=1 列出顶层，跳过 .chromium/.pi/.cache/.supervisor 等
       // 隐藏目录，只对可见子目录递归 depth=3，防止浏览器缓存文件拖慢列表请求。
-      const top = await sbx.files.list(rootDir, { depth: 1, user: 'user' })
+      const top = await client().files.list(rootDir, { depth: 1, user: 'user' })
       const out: { path: string; size: number; mtime: number }[] = []
       const dirs: string[] = []
       for (const e of top) {
@@ -362,7 +407,7 @@ function sandboxHandle(
         }
       }
       for (const d of dirs.slice(0, 20)) {
-        const sub = await sbx.files.list(d, { depth: 3, user: 'user' }).catch(() => [])
+        const sub = await client().files.list(d, { depth: 3, user: 'user' }).catch(() => [])
         for (const e of sub) {
           if (e.type !== 'file') continue
           const rel = e.path.slice(rootDir.length + 1)
@@ -374,7 +419,7 @@ function sandboxHandle(
     },
     async uploadsSize() {
       try {
-        const entries = await sbx.files.list(`${rootDir}/uploads`, { depth: 4, user: 'user' })
+        const entries = await client().files.list(`${rootDir}/uploads`, { depth: 4, user: 'user' })
         return entries.filter((e) => e.type === 'file').reduce((sum, e) => sum + e.size, 0)
       } catch {
         // uploads 目录不存在（从未上传过）按 0 计
@@ -384,7 +429,7 @@ function sandboxHandle(
     async execCommand(command, cmdOpts) {
       const timeoutMs = Math.max(1_000, Math.min(60_000, cmdOpts?.timeoutMs ?? 15_000))
       try {
-        const res = await sbx.commands.run(command, {
+        const res = await client().commands.run(command, {
           user: 'user',
           cwd: rootDir,
           timeoutMs,
@@ -445,6 +490,10 @@ export async function reconnect(
   opts: { sharedSandbox?: boolean; template?: string } = {},
 ): Promise<RuntimeHandle> {
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
+  if (sandboxProvider() === 'local') {
+    if (sandboxId !== LOCAL_ID) throw new Error('无法将云沙箱接到本地容器')
+    return localDesktop(sessionId, model, opts.sharedSandbox)
+  }
   const template = opts.template ?? process.env.E2B_TEMPLATE ?? 'cassia-lite'
   const modelsJson = buildSandboxModelsJson(model)
   const sbx = await connectSandbox(sandboxId, timeoutMs)

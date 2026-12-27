@@ -1,9 +1,10 @@
+import { sandboxProvider } from './sandbox-provider.js'
 import { SandboxNotFoundError, type Sandbox } from 'e2b'
 import type { Server } from 'node:http'
 import WebSocket, { WebSocketServer, createWebSocketStream } from 'ws'
 
 export function isAgs(): boolean {
-  return !!process.env.E2B_DOMAIN?.endsWith('.tencentags.com')
+  return sandboxProvider() === 'cloud' && !!process.env.E2B_DOMAIN?.endsWith('.tencentags.com')
 }
 
 // 鉴权、网络和暂停冲突都不能证明旧实例消失，不能据此删除用户文件。

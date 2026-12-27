@@ -5,6 +5,10 @@
 > 2026-12-27 **已部署上线**：`https://cassiatest.cypggs.com`（证书有效，首页 200，
 > 开放模式，与生产一致）。生产 cassia.cypggs.com（AWS us-east-2）未做任何改动。
 
+## 后续试验 · 同机沙箱
+
+广州测试站当前使用 [rootless Podman 本地沙箱](21-local-sandbox.md)。原 AGS 测试实例已暂停。下方为第一次部署的历史基线。新版探针从发送消息开始计时，并通过分段 printf 排除终端输入回显，不能直接与旧探针数值相除。
+
 ## 0. 实测结论（2026-12-27，观测点 = 广州测试机，方法 = scripts/perf-probe.mjs，3 次中位）
 
 | 指标 | 生产 cassia.cypggs.com | 测试 cassiatest.cypggs.com | 改善 |

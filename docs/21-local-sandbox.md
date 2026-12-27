@@ -1,0 +1,81 @@
+# 单机安装与沙箱切换
+
+| 安装选择 | 控制面连接 | 使用范围 |
+|---|---|---|
+| `SANDBOX_PROVIDER=cloud` | [腾讯云 AGS](tencent-ags.md) 或 E2B | 继续使用现有模板、密钥和生命周期配置 |
+| `SANDBOX_PROVIDER=local` | 本机 rootless Podman 的常驻桌面 | 单用户、`SHARED_SANDBOX=1`、无 `INSFORGE_URL` |
+
+未设选择项时兼容原行为。仅开发时用 `AGENT_RUNTIME_URL` 连接独立 runtime。正式选择 local 或 cloud 前移除该变量。拼写错误、配置冲突和多用户共用单容器都会报错，本机服务故障不会触发云端购买或新建实例。
+
+**访问边界**　开放模式下能访问站点的人共享同一个终端、文件和模型额度。仅供可信用户使用，建议在反代或 VPN 上限制访问，并关闭公网对 3000、4000 和沙箱端口的直接访问。单机容器与控制面共享内核。需要隔离不同用户时选 cloud。
+
+## 首次安装
+
+按 [部署指南](deploy.md) 安装宿主机 systemd 版 Cassia。下列命令在仓库根目录执行，假设服务名为 `cassia-socket`、运行用户为 `ubuntu`、端口为 4000。模型网关及模型密钥仍配在控制面的 `.env.production`。仅用本地时无需 E2B 密钥。
+
+1. 选云端时配置 `E2B_API_KEY`、模板及域名，使用现有云端流程即可。
+2. 选本地时准备支持 cgroup v2 和非特权用户命名空间的 Linux x86-64 主机。实测为 Ubuntu 26.04、Podman 5.7、4 核 8 GiB。安装依赖并导入镜像。若服务账号不同，在 sudo 后加 `APP_USER=实际账号`。
+
+```bash
+# 在可构建镜像的机器执行，使用仓库内的桌面、runtime 和 envd
+bash sandbox-ags/build.sh localhost/cassia-ags:local
+docker save localhost/cassia-ags:local -o cassia-desktop.tar
+
+# 将可信归档传至目标机，在目标仓库根目录执行
+sudo apt-get install -y podman uidmap slirp4netns nftables curl openssl
+sudo bash deploy/local-sandbox/install.sh localhost/cassia-ags:local < cassia-desktop.tar
+sudo bash deploy/local-sandbox/select.sh local
+```
+
+导入参数是 Podman 加载后的镜像名或镜像 ID。已导入并标记为 `localhost/cassia-local:installed` 时可省略参数和重定向重新安装。升级前备份 home 卷，重新导入目标镜像后执行相同命令。重启会中断运行中的任务。首次安装需要为 `cassia-sbx` 分配 subuid/subgid，脚本在新建普通账号时使用系统默认分配。
+
+nginx 需要同时为 `/socket.io/` 和 `/sessions/` 转发 WebSocket 升级头，见 [站点配置](../deploy/nginx-cassiatest.conf) 与 [http 级 map](../deploy/nginx-00-websocket-map.conf)。检查 `nginx -t` 后再 reload。设置正确的 `NEXT_PUBLIC_SOCKET_URL`，浏览器只收到站点签发的画面 URL。
+
+## 日常切换和验证
+
+等所有任务结束再选一个命令。脚本写入 systemd 覆盖配置并重启控制面，页面会短暂重连。覆盖配置优先于 `.env.production`。云模式先检查云密钥配置，本地模式检查两个回环服务。若控制面健康检查未返回目标模式，脚本恢复先前的覆盖配置。网关可用性需另测。
+
+```bash
+sudo bash deploy/local-sandbox/select.sh cloud
+# 或
+sudo bash deploy/local-sandbox/select.sh local
+
+curl -fsS http://127.0.0.1:4000/healthz
+systemctl is-active cassia-socket cassia-sandbox
+sudo journalctl -u cassia-sandbox -n 30
+# 本地模式专用，使用主聊及一条临时旁聊，校验 PTY、VNC、无效票据
+SOCKET_URL=https://cassiatest.cypggs.com node scripts/e2e-local-sandbox.mjs
+```
+
+- 数据库中 `default` 和 `local:default` 分别保存两边的接回记录。切回云端时会按平台状态接回旧实例。云端已回收的实例无法恢复。云端切本地前可先待其空闲暂停，或切换后在云端确认旧测试实例已暂停。切换命令不会删除云端资源。
+- 聊天历史、Spaces 和定时任务仍用同一数据库。磁盘文件、附件、记忆文件、浏览器状态和进程不会跨环境复制。依赖旧文件的自动任务需要单独核对。切回云端会停止本地容器，保留 `cassia-home` 卷。只在本地运行期间，控制面休眠会断开会话，桌面保持运行。
+- `cassia-sandbox.service` 使用独立账号、只读根文件系统和持久化 home，限制 2 核、3 GiB、512 个进程。宿主机代码目录、密钥目录和容器管理套接字均未挂入。home 卷没有独立硬盘限额，需监控可用空间。
+- 只发布 `127.0.0.1` 的 18330（runtime）、49983（envd）、15901（VNC）。仅允许 root 和控制面账号连接。独立 nftables 表限制沙箱账号向宿主机、私网和链路本地地址发起连接。若重载防火墙清空规则，重启沙箱并核对 `sudo nft list table inet cassia_sandbox`。模型请求仍需出网。控制面与 runtime 的令牌由安装脚本生成，保存在仅 root 可读的 `/etc/cassia-sandbox/runtime.env`。
+
+## 广州测试站实测 · 2026-12-27
+
+控制面和观测点同在广州机，经测试站 HTTPS 入口，使用同一个 Kimi 网关和 `anthropic/k3.2-flash`。同一桌面镜像 `f4bbce3-ags`。每种模式两组、每组连续四个新会话，包含一次重启控制面后的首次接回。第一组云端为改造前基线，第二组云端为切回原实例后。两组本地均启用 WebSocket 打开即发送。未把首次试跑中仍有固定 500 ms 等待的旧实现混入。命令使用真实模型额度。
+
+```bash
+BASE_URL=https://cassiatest.cypggs.com node scripts/perf-probe.mjs --runs 4 --cleanup
+```
+
+| 毫秒，8 次中位数 | 广州 AGS | 同机 Podman |
+|---|---:|---:|
+| 建连起算至 sandboxUpdate | 110.75 | 60.75 |
+| 建连起算至控制面确认发送终端启动请求 | 610.45 | 65.9 |
+| 终端 printf 执行往返 | 11.2 | 5.65 |
+| 发消息至首条非空助手文本 | 2387.8 | 2821.15 |
+
+终端启动确认改善约 89%，包含本地模式取消固定轮询等待的收益。命令往返缩短约 50%。首字反而慢约 18%。从 agent 进入 running 到首条助手文本的中位数为云端 1691 ms、本地 1894 ms，仍需拆分 pi 和模型网关耗时。小样本有波动，不能推断单次对话一定更快或更慢。
+
+| 指标（ms） | 第一组 | 第二组 |
+|---|---|---|
+| AGS 就绪 | 146.3 / 109.1 / 66.6 / 86.7 | 542.6 / 124.8 / 112.4 / 71.9 |
+| 本地就绪 | 343.1 / 63.5 / 55.8 / 53.6 | 109.3 / 58 / 70 / 47.5 |
+| AGS 终端确认 | 649 / 606.3 / 568.3 / 591.1 | 1100.5 / 625.1 / 614.6 / 571.8 |
+| 本地终端确认 | 412.2 / 70.2 / 59.3 / 60.6 | 112.8 / 61.6 / 72.5 / 50.8 |
+| AGS 往返 | 11 / 13 / 11 / 11.6 | 13.2 / 11.4 / 10.1 / 10.4 |
+| 本地往返 | 14.2 / 4.6 / 5.4 / 13.1 | 5.8 / 5.5 / 7.4 / 4.7 |
+| AGS 首字 | 2433.7 / 2470 / 3795.9 / 2341.9 | 2443.5 / 2240 / 1918.3 / 2113.7 |
+| 本地首字 | 3151.7 / 4913.5 / 2168.8 / 2960.9 | 2439.1 / 2367.4 / 3360.6 / 2681.4 |
