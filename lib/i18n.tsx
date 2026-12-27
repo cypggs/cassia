@@ -36,6 +36,23 @@ const dict = {
 
   // ── 左侧栏 ──
   'nav.newTask': { en: 'New task', zh: '新任务' },
+  'nav.newSide': { en: '+ Side', zh: '+ 新旁聊' },
+  'nav.newSideTitle': { en: 'Start a new side chat (focused thread on your shared PC)', zh: '新建旁聊（独立上下文专题线程，共享同一台电脑）' },
+  'nav.mainChat': { en: 'Main Chat', zh: '主聊天' },
+  'nav.mainSubtitle': { en: 'Long-term primary thread', zh: '长期主线 · 默认记忆与汇报入口' },
+  'nav.sideSection': { en: 'Side chats', zh: '旁聊' },
+  'nav.sideEmpty': { en: 'No side chats yet', zh: '还没有旁聊' },
+  'nav.untitledSide': { en: 'New side chat', zh: '新旁聊' },
+  'nav.archivedSection': { en: 'Archived', zh: '已归档' },
+  'nav.archive': { en: 'Archive', zh: '归档' },
+  'nav.unarchive': { en: 'Restore', zh: '取消归档' },
+  'nav.archivedBadge': { en: 'Archived', zh: '已归档' },
+  'nav.searchPlaceholder': { en: 'Search all chats…', zh: '搜索全部对话…' },
+  'nav.searchEmpty': { en: 'No matching messages', zh: '没有找到匹配消息' },
+  'nav.searchSearching': { en: 'Searching…', zh: '搜索中…' },
+  'nav.searchClear': { en: 'Clear search', zh: '清空搜索' },
+  'nav.kindMain': { en: 'Main', zh: '主聊' },
+  'nav.kindSide': { en: 'Side', zh: '旁聊' },
   'nav.empty': { en: 'No tasks yet', zh: '还没有任务' },
   'nav.connected': { en: 'Connected', zh: '已连接' },
   'nav.disconnected': { en: 'Disconnected', zh: '未连接' },
@@ -44,6 +61,30 @@ const dict = {
   'nav.unpin': { en: 'Unpin', zh: '取消置顶' },
   'nav.rename': { en: 'Rename', zh: '重命名' },
   'nav.delete': { en: 'Delete', zh: '删除' },
+
+  // ── 旁聊发回主聊天 ──
+  'chat.sendToMain': { en: 'Send to Main', zh: '发回主聊天' },
+  'chat.sendingToMain': { en: 'Summarizing…', zh: '正在摘要…' },
+  'chat.sendToMainTitle': {
+    en: 'Generate a concise summary of this side chat and send it back to Main Chat',
+    zh: '一键生成本旁聊的结论摘要并发回主聊天',
+  },
+  'chat.sentToMainToast': {
+    en: 'Summary sent to Main Chat',
+    zh: '已将旁聊结论摘要发回主聊天',
+  },
+  'chat.viewMain': { en: 'View Main', zh: '查看主聊天' },
+  'chat.sendToMainFailed': {
+    en: 'Could not send summary to Main Chat',
+    zh: '发回主聊天失败',
+  },
+  'chat.originSidePrefix': { en: 'From side chat:', zh: '来自旁聊：' },
+  'chat.originScheduled': { en: 'Scheduled report', zh: '定时任务汇报' },
+  'chat.originProactive': { en: 'Proactive report', zh: '主动任务汇报' },
+  'chat.archivedHint': {
+    en: 'This side chat is archived. Send a message or restore it to bring it back.',
+    zh: '此旁聊已归档，可查看历史、取消归档或发消息自动恢复。',
+  },
 
   // ── 删除确认 ──
   'delete.title': { en: 'Delete this task?', zh: '删除这个任务？' },

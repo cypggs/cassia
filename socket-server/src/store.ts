@@ -1,4 +1,4 @@
-import type { AgentEvent, SandboxStatus, SessionSummary } from '@cassia/shared'
+import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
 import type { CommercialStore } from './commercial/store.js'
 
 /**
@@ -6,6 +6,8 @@ import type { CommercialStore } from './commercial/store.js'
  * 鉴权模式下 id = InsForge userId（UUID）。
  */
 export const DEFAULT_USER_SANDBOX_ID = 'default'
+export const DEFAULT_MAIN_TITLE = '主聊天'
+export const DEFAULT_SIDE_TITLE = '新任务'
 
 /**
  * 共享沙箱开关（一用户一沙箱）。
@@ -15,6 +17,72 @@ export function isSharedSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env.SHARED_SANDBOX?.trim().toLowerCase()
   if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
   return true
+}
+
+/**
+ * 主聊天 + 旁聊模式开关（CAS-278）。
+ * 默认开启；设 MAIN_SIDE_CHAT=0 / false / off 立即回退平铺会话列表，不强制唯一 main。
+ */
+export function isMainSideChat(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.MAIN_SIDE_CHAT?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/** 哪些事件算实质对话活跃（决定侧栏按最近活跃排序，沙箱休眠广播不扰乱排序） */
+export function isActivityEvent(event: AgentEvent): boolean {
+  return (
+    event.type === 'chat' ||
+    event.type === 'toolUsed' ||
+    event.type === 'explanation' ||
+    (event.type === 'statusUpdate' && event.agentStatus === 'running')
+  )
+}
+
+export interface ListSessionsOptions {
+  /** 是否包含已归档的旁聊（默认 false，仅列活跃会话） */
+  includeArchived?: boolean
+}
+
+export interface SearchMessagesOptions {
+  userId?: string
+  query: string
+  /** 默认 true：跨聊搜索包含归档旁聊（命中标明已归档） */
+  includeArchived?: boolean
+  limit?: number
+}
+
+/** 拆出最多 5 个非空检索词 */
+export function parseSearchTerms(query: string): string[] {
+  return query
+    .trim()
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 5)
+}
+
+/** LIKE 模式转义（配合 ESCAPE '\'），防止用户输入 % / _ 被当成通配符 */
+export function escapeLike(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&')
+}
+
+/** 从命中的正文中截取包含关键词的上下文摘录 */
+export function buildSearchSnippet(content: string, terms: string[], radius = 48): string {
+  const clean = content.replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  const lower = clean.toLowerCase()
+  let firstIdx = -1
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase())
+    if (idx !== -1 && (firstIdx === -1 || idx < firstIdx)) firstIdx = idx
+  }
+  if (firstIdx === -1) {
+    return clean.length > radius * 2 ? clean.slice(0, radius * 2) + '…' : clean
+  }
+  const start = Math.max(0, firstIdx - radius)
+  const end = Math.min(clean.length, firstIdx + radius * 2)
+  return (start > 0 ? '…' : '') + clean.slice(start, end) + (end < clean.length ? '…' : '')
 }
 
 /** 归一化的 user_sandboxes.id：鉴权模式是 userId，开放模式是 'default' */
@@ -70,18 +138,27 @@ export interface UpsertUserSandboxInput {
 export interface CoreStore {
   /** 会话属主(null = 封存存量);会话不存在返回 undefined */
   sessionOwner(id: string): Promise<string | null | undefined>
-  createSession(title?: string, userId?: string): Promise<SessionSummary>
+  createSession(title?: string, userId?: string, kind?: SessionKind): Promise<SessionSummary>
+  /** 确保用户有且仅有一个 main session（首次登录/启动幂等自动创建，并发安全） */
+  ensureMainSession(userId?: string): Promise<SessionSummary>
+  getMainSession(userId?: string): Promise<SessionSummary | undefined>
   getSession(id: string): Promise<SessionSummary | undefined>
-  /** userId 传了只列自己的;undefined(开放模式)列全部 */
-  listSessions(userId?: string): Promise<SessionSummary[]>
+  /** userId 传了只列自己的;undefined(开放模式)列全部；默认不含已归档 */
+  listSessions(userId?: string, opts?: ListSessionsOptions): Promise<SessionSummary[]>
   append(sessionId: string, event: AgentEvent): void
   /** 游标续传:返回 lastMessageId 之后的事件;游标未知则返回全部 */
   eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]>
   renameSession(id: string, title: string): Promise<void>
   /** 置顶/取消置顶。置顶用时间戳而不是布尔 —— 同一批置顶的也要有先后 */
   setPinned(id: string, pinned: boolean): Promise<void>
-  /** 删会话;事件随外键级联删除 */
-  deleteSession(id: string): Promise<void>
+  /** 归档/取消归档旁聊。main session 不可归档（返回 false） */
+  setArchived(id: string, archived: boolean): Promise<boolean>
+  /** 删会话;事件随外键级联删除。按持久化 kind='main' 无条件拒绝删除（即使 MAIN_SIDE_CHAT=0） */
+  deleteSession(id: string): Promise<boolean>
+  /** 跨聊关键词搜索全部会话消息（及会话标题），按 userId 严格隔离 */
+  searchMessages(opts: SearchMessagesOptions): Promise<SearchHit[]>
+  /** 将历史 sessions 幂等迁移至主聊/旁聊结构（老会话保持 side，为各用户补建唯一 main） */
+  migrateMainSideSessions(): Promise<{ createdMains: number; backfilledSessions: number }>
 
   // ── 一用户一沙箱（user_sandboxes） ──
   getUserSandbox(userId?: string | null): Promise<UserSandboxRecord | undefined>

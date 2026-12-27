@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
-import type { AgentEvent } from '@cassia/shared'
+import type { AgentEvent, SessionKind } from '@cassia/shared'
 
 /**
  * 控制面 ↔ 沙箱内 agent-runtime 的连接。
@@ -28,6 +28,8 @@ export interface BridgeOptions {
   sharedSandbox?: boolean
   /** 所属用户键（本地开发模式下用于区分不同用户的共享目录） */
   userId?: string
+  /** 会话语义类型：main | side（MAIN_SIDE_CHAT=0 时省略） */
+  sessionKind?: SessionKind
 }
 
 export class RuntimeBridge extends EventEmitter {
@@ -65,6 +67,7 @@ export class RuntimeBridge extends EventEmitter {
         token: this.opts.token,
         sharedSandbox: this.opts.sharedSandbox,
         userId: this.opts.userId,
+        sessionKind: this.opts.sessionKind,
       }))
       this.startHeartbeat()
       this.emit('open')

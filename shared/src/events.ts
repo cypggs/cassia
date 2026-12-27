@@ -16,6 +16,7 @@ export type AgentStatus = 'running' | 'stopped' | 'failed'
 export type ToolStatus = 'running' | 'success' | 'error'
 export type PlanTaskStatus = 'todo' | 'doing' | 'done' | 'failed'
 export type SandboxStatus = 'starting' | 'running' | 'paused' | 'stopped'
+export type SessionKind = 'main' | 'side'
 
 export interface EventBase {
   /** 22 位 nanoid，同时充当客户端续传游标 */
@@ -31,6 +32,13 @@ export interface EventBase {
 
 // ── 对话 ────────────────────────────────────────────────────────────
 
+/** 跨会话投递来源（旁聊结论发回主聊 / 后续 Stage 4 主动或定时任务汇报） */
+export interface ChatOrigin {
+  kind: 'side_summary' | 'proactive' | 'scheduled'
+  sourceSessionId?: string
+  sourceTitle?: string
+}
+
 export interface ChatEvent extends EventBase {
   type: 'chat'
   sender: 'user' | 'assistant'
@@ -38,6 +46,8 @@ export interface ChatEvent extends EventBase {
   content: string
   /** 用户随消息上传的附件。path 是会话工作目录内的相对路径（uploads/...） */
   attachments?: { name: string; path: string; size: number }[]
+  /** 跨会话来源标记（如从旁聊一键发回主聊天的摘要卡片） */
+  origin?: ChatOrigin
 }
 
 /** Agent 对当前进展的自述，在计划步骤之间承上启下 */
@@ -194,9 +204,13 @@ export type AgentEventType = AgentEvent['type']
 
 export interface SessionSummary {
   id: string
+  /** 会话类型：main（每用户唯一主聊天）| side（旁聊专题线程）；MAIN_SIDE_CHAT=0 时省略 */
+  kind?: SessionKind
   title: string
   createdAt: number
   updatedAt: number
+  /** 最近实质活跃时间（对话/工具/发回摘要），侧栏排序依据；缺省回退 updatedAt */
+  lastActivity: number
   agentStatus: AgentStatus
   sandboxId?: string
   /** 共享沙箱模式下的用户沙箱行 ID（引用 user_sandboxes.id） */
@@ -205,8 +219,45 @@ export interface SessionSummary {
   sandboxShared?: boolean
   /** 共享沙箱当前状态（用于跨会话实时感知） */
   sandboxStatus?: SandboxStatus
-  /** 置顶时间（ms epoch）；未置顶没有此字段。列表按 置顶优先 + updatedAt 排序 */
+  /** 置顶时间（ms epoch）；未置顶没有此字段。列表按 置顶优先 + lastActivity 排序 */
   pinnedAt?: number
+  /** 置顶布尔便捷位（与 pinnedAt 同步） */
+  pinned?: boolean
+  /** 归档时间（ms epoch）；未归档没有此字段；main 不可归档 */
+  archivedAt?: number
+  /** 归档布尔便捷位（与 archivedAt 同步） */
+  archived?: boolean
+  /** 持久化主聊天保护位（即使 MAIN_SIDE_CHAT=0 仍不可删除/归档，防回滚期误删主聊） */
+  protected?: boolean
+}
+
+/** 跨聊关键词搜索命中项（点击直接跳转会话并定位消息） */
+export interface SearchHit {
+  sessionId: string
+  sessionTitle: string
+  sessionKind: SessionKind
+  archived: boolean
+  /** 命中的消息事件 ID（仅命中会话标题时省略） */
+  eventId?: string
+  sender?: 'user' | 'assistant'
+  /** 包含关键词上下文的摘录 */
+  snippet: string
+  timestamp: number
+}
+
+/** 旁聊结论发回主聊天的返回结果 */
+export interface SendToMainResult {
+  ok: boolean
+  mainSessionId?: string
+  eventId?: string
+  summary?: string
+  error?: string
+}
+
+/** 控制面运行时特性开关（前端据此无重建适配回滚） */
+export interface ServerFeatures {
+  sharedSandbox: boolean
+  mainSideChat: boolean
 }
 
 // ── 传输封装 ────────────────────────────────────────────────────────

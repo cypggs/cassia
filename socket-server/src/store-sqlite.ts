@@ -1,12 +1,21 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { nid } from '@cassia/shared'
-import type { AgentEvent, SandboxStatus, SessionSummary } from '@cassia/shared'
+import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
 import {
+  buildSearchSnippet,
   currentSandboxId,
+  DEFAULT_MAIN_TITLE,
+  DEFAULT_SIDE_TITLE,
+  escapeLike,
+  isActivityEvent,
+  isMainSideChat,
   isSharedSandbox,
+  parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type ListSessionsOptions,
+  type SearchMessagesOptions,
   type Store,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
@@ -74,7 +83,10 @@ export class SqliteStore implements Store {
         sandbox_id TEXT,
         user_id TEXT,
         pinned_at INTEGER,
-        user_sandbox_id TEXT REFERENCES user_sandboxes(id) ON DELETE SET NULL
+        user_sandbox_id TEXT REFERENCES user_sandboxes(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL DEFAULT 'side' CHECK (kind IN ('main', 'side')),
+        archived_at INTEGER,
+        last_activity_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS events (
         id TEXT PRIMARY KEY,
@@ -133,9 +145,10 @@ export class SqliteStore implements Store {
     `)
     this.migrateSchema()
     this.migrateLegacySandboxesSync()
+    if (isMainSideChat()) this.migrateMainSideSessionsSync()
   }
 
-  /** 老库平滑迁移：缺列补列，usage_records 放开 session_id NOT NULL 并补齐沙箱计费列 */
+  /** 老库平滑迁移：缺列补列，usage_records 放开 session_id NOT NULL 并补齐沙箱计费列与主/旁聊列 */
   private migrateSchema(): void {
     const sessionCols = this.db.prepare('PRAGMA table_info(sessions)').all() as unknown as TableInfoRow[]
     if (!sessionCols.some((c) => c.name === 'user_id')) {
@@ -147,7 +160,26 @@ export class SqliteStore implements Store {
     if (!sessionCols.some((c) => c.name === 'user_sandbox_id')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN user_sandbox_id TEXT')
     }
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_user_sandbox ON sessions(user_sandbox_id)')
+    if (!sessionCols.some((c) => c.name === 'kind')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'side'")
+    }
+    if (!sessionCols.some((c) => c.name === 'archived_at')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN archived_at INTEGER')
+    }
+    if (!sessionCols.some((c) => c.name === 'last_activity_at')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0')
+    }
+    this.db.exec(`
+      UPDATE sessions SET kind = 'side' WHERE kind IS NULL OR kind NOT IN ('main', 'side');
+      UPDATE sessions SET last_activity_at = updated_at WHERE last_activity_at IS NULL OR last_activity_at = 0;
+      CREATE INDEX IF NOT EXISTS idx_sessions_user_sandbox ON sessions(user_sandbox_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_main_per_user
+        ON sessions(user_id) WHERE kind = 'main' AND user_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_main_open
+        ON sessions(kind) WHERE kind = 'main' AND user_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_sessions_list
+        ON sessions(user_id, archived_at, last_activity_at DESC);
+    `)
 
     const usageCols = this.db.prepare('PRAGMA table_info(usage_records)').all() as unknown as TableInfoRow[]
     const sessionCol = usageCols.find((c) => c.name === 'session_id')
@@ -274,6 +306,82 @@ export class SqliteStore implements Store {
     return this.migrateLegacySandboxesSync()
   }
 
+  /**
+   * 存量老会话迁移（CAS-278）：
+   * 策略 = 老 session 全部保持 kind='side'（零数据修改、不把历史临时任务错升为不可删 main），
+   * 为每个已有用户分组幂等补建一条干净的唯一 main session，并回填 last_activity_at。
+   */
+  private migrateMainSideSessionsSync(): { createdMains: number; backfilledSessions: number } {
+    const backfilled = this.db
+      .prepare('UPDATE sessions SET last_activity_at = updated_at WHERE last_activity_at IS NULL OR last_activity_at = 0')
+      .run()
+    const groups = this.db
+      .prepare('SELECT DISTINCT user_id FROM sessions')
+      .all() as unknown as { user_id: string | null }[]
+
+    let createdMains = 0
+    for (const g of groups) {
+      const uid = g.user_id ?? undefined
+      const existed = this.getMainSessionRowSync(uid)
+      if (!existed) {
+        this.ensureMainSessionSync(uid)
+        createdMains++
+      }
+    }
+    return { createdMains, backfilledSessions: Number(backfilled.changes ?? 0) }
+  }
+
+  async migrateMainSideSessions(): Promise<{ createdMains: number; backfilledSessions: number }> {
+    return this.migrateMainSideSessionsSync()
+  }
+
+  private getMainSessionRowSync(userId?: string): SessionRow | undefined {
+    const base = `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
+                  FROM sessions s
+                  LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id`
+    return (
+      userId
+        ? this.db.prepare(`${base} WHERE s.user_id = ? AND s.kind = 'main' LIMIT 1`).get(userId)
+        : this.db.prepare(`${base} WHERE s.user_id IS NULL AND s.kind = 'main' LIMIT 1`).get()
+    ) as unknown as SessionRow | undefined
+  }
+
+  private ensureMainSessionSync(userId?: string): SessionSummary {
+    const existing = this.getMainSessionRowSync(userId)
+    if (existing) return toSummary(existing)
+
+    const now = Date.now()
+    const shared = isSharedSandbox()
+    const userSandboxId = shared ? this.ensureUserSandboxRowSync(userId, now) : null
+    const id = nid()
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO sessions
+             (id, title, created_at, updated_at, last_activity_at, agent_status, user_id, user_sandbox_id, kind, archived_at)
+           VALUES (?, ?, ?, ?, ?, 'stopped', ?, ?, 'main', NULL)`,
+        )
+        .run(id, DEFAULT_MAIN_TITLE, now, now, now, userId ?? null, userSandboxId)
+    } catch (e) {
+      // 并发插入命中唯一索引（idx_sessions_one_main_*）→ 读回赢家行
+      const winner = this.getMainSessionRowSync(userId)
+      if (winner) return toSummary(winner)
+      throw e
+    }
+    const created = this.getMainSessionRowSync(userId)
+    if (!created) throw new Error('ensureMainSession 插入后读取失败')
+    return toSummary(created)
+  }
+
+  async ensureMainSession(userId?: string): Promise<SessionSummary> {
+    return this.ensureMainSessionSync(userId)
+  }
+
+  async getMainSession(userId?: string): Promise<SessionSummary | undefined> {
+    const row = this.getMainSessionRowSync(userId)
+    return row ? toSummary(row) : undefined
+  }
+
   /** 会话属主（NULL = 鉴权引入前的存量，封存不可见）；会话不存在返回 undefined */
   async sessionOwner(id: string): Promise<string | null | undefined> {
     const row = this.db.prepare('SELECT user_id FROM sessions WHERE id = ?').get(id) as unknown as
@@ -296,17 +404,29 @@ export class SqliteStore implements Store {
     return key
   }
 
-  async createSession(title = '新任务', userId?: string): Promise<SessionSummary> {
+  async createSession(
+    title = DEFAULT_SIDE_TITLE,
+    userId?: string,
+    kind: SessionKind = 'side',
+  ): Promise<SessionSummary> {
+    if (kind === 'main' && isMainSideChat()) {
+      return this.ensureMainSessionSync(userId)
+    }
     const now = Date.now()
     const shared = isSharedSandbox()
     const userSandboxId = shared ? this.ensureUserSandboxRowSync(userId, now) : null
     const existingSbx = shared && userSandboxId ? await this.getUserSandbox(userId) : undefined
+    const effectiveKind: SessionKind = kind === 'main' ? 'main' : 'side'
     const summary: SessionSummary = {
       id: nid(),
+      ...(isMainSideChat() ? { kind: effectiveKind } : {}),
       title,
       createdAt: now,
       updatedAt: now,
+      lastActivity: now,
       agentStatus: 'stopped',
+      pinned: false,
+      archived: false,
       ...(shared
         ? {
             sandboxId: existingSbx?.sandboxId,
@@ -318,9 +438,11 @@ export class SqliteStore implements Store {
     }
     this.db
       .prepare(
-        'INSERT INTO sessions (id, title, created_at, updated_at, agent_status, user_id, user_sandbox_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `INSERT INTO sessions
+           (id, title, created_at, updated_at, last_activity_at, agent_status, user_id, user_sandbox_id, kind, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
-      .run(summary.id, title, now, now, 'stopped', userId ?? null, userSandboxId)
+      .run(summary.id, title, now, now, now, 'stopped', userId ?? null, userSandboxId, effectiveKind)
     return summary
   }
 
@@ -339,18 +461,26 @@ export class SqliteStore implements Store {
   /**
    * 列会话。鉴权模式传 userId 只列自己的；开放模式（userId 恒 undefined）列全部，
    * 行为与鉴权引入前一致。封存的存量会话（user_id IS NULL）只在开放模式可见。
-   * 排序：置顶优先（ pinned_at 非 NULL），其余按最近活跃。
+   * 排序：置顶优先（pinned_at 非 NULL）→ main → 最近实质活跃（last_activity_at DESC）。
    */
-  async listSessions(userId?: string): Promise<SessionSummary[]> {
+  async listSessions(userId?: string, opts?: ListSessionsOptions): Promise<SessionSummary[]> {
+    const includeArchived = opts?.includeArchived === true
     const base = `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
                   FROM sessions s
                   LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id`
-    const order = 'ORDER BY (s.pinned_at IS NULL), s.updated_at DESC'
-    const rows = (
-      userId
-        ? this.db.prepare(`${base} WHERE s.user_id = ? ${order}`).all(userId)
-        : this.db.prepare(`${base} ${order}`).all()
-    ) as unknown as SessionRow[]
+    const where: string[] = []
+    const params: unknown[] = []
+    if (userId) {
+      where.push('s.user_id = ?')
+      params.push(userId)
+    }
+    if (!includeArchived) {
+      where.push('s.archived_at IS NULL')
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    const order =
+      "ORDER BY (s.pinned_at IS NULL), (s.kind != 'main'), COALESCE(NULLIF(s.last_activity_at, 0), s.updated_at) DESC"
+    const rows = this.db.prepare(`${base} ${whereSql} ${order}`).all(...(params as never[])) as unknown as SessionRow[]
     return rows.map(toSummary)
   }
 
@@ -359,6 +489,10 @@ export class SqliteStore implements Store {
     const updates: string[] = ['updated_at = ?']
     const params: unknown[] = [event.timestamp]
 
+    if (isActivityEvent(event)) {
+      updates.push('last_activity_at = MAX(COALESCE(last_activity_at, 0), ?)')
+      params.push(event.timestamp)
+    }
     if (event.type === 'statusUpdate') {
       updates.push('agent_status = ?')
       params.push(event.agentStatus)
@@ -387,10 +521,12 @@ export class SqliteStore implements Store {
         params.push(storedSandboxId(event.sandboxId))
       }
     }
-    // 首条用户消息当标题 —— 够用，且不必等 LLM 生成
+    // 首条用户消息当旁聊临时标题（不改 main 标题；后续异步标题生成可进一步精炼）；
+    // 若用户向已归档旁聊发新消息，自动取消归档
     if (event.type === 'chat' && event.sender === 'user') {
-      updates.push("title = CASE WHEN title = '新任务' THEN ? ELSE title END")
+      updates.push("title = CASE WHEN kind != 'main' AND title = '新任务' THEN ? ELSE title END")
       params.push(event.content.slice(0, 40))
+      updates.push('archived_at = NULL')
     }
     params.push(sessionId)
     this.db
@@ -445,9 +581,132 @@ export class SqliteStore implements Store {
     this.db.prepare('UPDATE sessions SET pinned_at = ? WHERE id = ?').run(pinned ? Date.now() : null, id)
   }
 
-  async deleteSession(id: string): Promise<void> {
+  async setArchived(id: string, archived: boolean): Promise<boolean> {
+    const row = this.db.prepare('SELECT kind FROM sessions WHERE id = ?').get(id) as unknown as
+      | { kind: SessionKind }
+      | undefined
+    if (!row) return false
+    if (archived && row.kind === 'main') return false
+    const res = this.db
+      .prepare('UPDATE sessions SET archived_at = ? WHERE id = ?')
+      .run(archived ? Date.now() : null, id)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    const row = this.db.prepare('SELECT kind FROM sessions WHERE id = ?').get(id) as unknown as
+      | { kind: SessionKind }
+      | undefined
+    if (!row) return false
+    // 按持久化 kind 无条件保护 main session，避免关闭 MAIN_SIDE_CHAT=0 期间误删主聊导致数据丢失
+    if (row.kind === 'main') return false
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id)
-    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
+    const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  async searchMessages(opts: SearchMessagesOptions): Promise<SearchHit[]> {
+    const terms = parseSearchTerms(opts.query)
+    if (!terms.length) return []
+    const limit = Math.max(1, Math.min(50, opts.limit ?? 30))
+    const includeArchived = opts.includeArchived !== false
+
+    const where: string[] = ["json_extract(e.payload, '$.type') = 'chat'"]
+    const params: unknown[] = []
+    if (opts.userId) {
+      where.push('s.user_id = ?')
+      params.push(opts.userId)
+    }
+    if (!includeArchived) {
+      where.push('s.archived_at IS NULL')
+    }
+    for (const term of terms) {
+      where.push("lower(COALESCE(json_extract(e.payload, '$.content'), '')) LIKE ? ESCAPE '\\'")
+      params.push(`%${escapeLike(term.toLowerCase())}%`)
+    }
+    params.push(limit)
+
+    const msgRows = this.db
+      .prepare(
+        `SELECT e.id AS event_id, e.session_id, e.ts,
+                s.title AS session_title, s.kind AS session_kind, s.archived_at,
+                json_extract(e.payload, '$.sender') AS sender,
+                json_extract(e.payload, '$.content') AS content
+         FROM events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY e.ts DESC
+         LIMIT ?`,
+      )
+      .all(...(params as never[])) as unknown as Array<{
+        event_id: string
+        session_id: string
+        ts: number
+        session_title: string
+        session_kind: SessionKind
+        archived_at: number | null
+        sender: 'user' | 'assistant'
+        content: string
+      }>
+
+    const hits: SearchHit[] = msgRows.map((r) => ({
+      sessionId: r.session_id,
+      sessionTitle: r.session_title,
+      sessionKind: r.session_kind === 'main' ? 'main' : 'side',
+      archived: r.archived_at != null,
+      eventId: r.event_id,
+      sender: r.sender,
+      snippet: buildSearchSnippet(String(r.content ?? ''), terms),
+      timestamp: r.ts,
+    }))
+
+    if (hits.length < limit) {
+      const seenSessions = new Set(hits.map((h) => h.sessionId))
+      const tWhere: string[] = []
+      const tParams: unknown[] = []
+      if (opts.userId) {
+        tWhere.push('s.user_id = ?')
+        tParams.push(opts.userId)
+      }
+      if (!includeArchived) {
+        tWhere.push('s.archived_at IS NULL')
+      }
+      for (const term of terms) {
+        tWhere.push("lower(s.title) LIKE ? ESCAPE '\\'")
+        tParams.push(`%${escapeLike(term.toLowerCase())}%`)
+      }
+      tParams.push(limit)
+      const titleRows = this.db
+        .prepare(
+          `SELECT s.id, s.title, s.kind, s.archived_at,
+                  COALESCE(NULLIF(s.last_activity_at, 0), s.updated_at) AS ts
+           FROM sessions s
+           WHERE ${tWhere.join(' AND ')}
+           ORDER BY ts DESC
+           LIMIT ?`,
+        )
+        .all(...(tParams as never[])) as unknown as Array<{
+          id: string
+          title: string
+          kind: SessionKind
+          archived_at: number | null
+          ts: number
+        }>
+      for (const r of titleRows) {
+        if (seenSessions.has(r.id) || hits.length >= limit) continue
+        seenSessions.add(r.id)
+        hits.push({
+          sessionId: r.id,
+          sessionTitle: r.title,
+          sessionKind: r.kind === 'main' ? 'main' : 'side',
+          archived: r.archived_at != null,
+          snippet: r.title,
+          timestamp: r.ts,
+        })
+      }
+    }
+
+    return hits
   }
 
   // ── 一用户一沙箱（user_sandboxes） ──
@@ -782,10 +1041,13 @@ interface SessionRow {
   title: string
   created_at: number
   updated_at: number
+  last_activity_at: number | null
   agent_status: SessionSummary['agentStatus']
   sandbox_id: string | null
   user_id: string | null
   pinned_at: number | null
+  archived_at: number | null
+  kind: SessionKind | null
   user_sandbox_id: string | null
   user_sbx_id: string | null
   user_sbx_status: SandboxStatus | null
@@ -823,14 +1085,19 @@ function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
 
 function toSummary(r: SessionRow): SessionSummary {
   const shared = isSharedSandbox()
+  const mainSide = isMainSideChat()
   const sandboxRaw = shared
     ? (r.user_sandbox_id ? r.user_sbx_id : r.sandbox_id)
     : r.sandbox_id
+  const lastActivity = r.last_activity_at && r.last_activity_at > 0 ? r.last_activity_at : r.updated_at
+  const kind: SessionKind = r.kind === 'main' ? 'main' : 'side'
   return {
     id: r.id,
+    ...(mainSide ? { kind } : {}),
     title: r.title,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    lastActivity,
     agentStatus: r.agent_status,
     sandboxId: currentSandboxId(sandboxRaw),
     ...(shared
@@ -841,5 +1108,9 @@ function toSummary(r: SessionRow): SessionSummary {
         }
       : { sandboxShared: false }),
     pinnedAt: r.pinned_at ?? undefined,
+    pinned: r.pinned_at != null,
+    archivedAt: r.archived_at ?? undefined,
+    archived: r.archived_at != null,
+    ...(kind === 'main' ? { protected: true } : {}),
   }
 }

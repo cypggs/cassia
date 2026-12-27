@@ -72,11 +72,22 @@ if (userSandboxes.length) {
 let sOk = 0
 for (const s of sessions) {
   const r = await client.query(
-    `INSERT INTO public.sessions (id, title, created_at, updated_at, agent_status, sandbox_id, user_id, pinned_at, user_sandbox_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
+    `INSERT INTO public.sessions
+       (id, title, created_at, updated_at, last_activity_at, agent_status, sandbox_id, user_id, pinned_at, user_sandbox_id, kind, archived_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO NOTHING`,
     [
-      s.id, s.title, s.created_at, s.updated_at, s.agent_status,
-      s.sandbox_id ?? null, s.user_id ?? null, s.pinned_at ?? null, s.user_sandbox_id ?? null,
+      s.id,
+      s.title,
+      s.created_at,
+      s.updated_at,
+      s.last_activity_at ?? s.updated_at,
+      s.agent_status,
+      s.sandbox_id ?? null,
+      s.user_id ?? null,
+      s.pinned_at ?? null,
+      s.user_sandbox_id ?? null,
+      s.kind === 'main' ? 'main' : 'side',
+      s.archived_at ?? null,
     ],
   )
   sOk += r.rowCount

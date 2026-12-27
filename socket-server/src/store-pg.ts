@@ -1,11 +1,20 @@
 import pg from 'pg'
 import { nid } from '@cassia/shared'
-import type { AgentEvent, SandboxStatus, SessionSummary } from '@cassia/shared'
+import type { AgentEvent, SandboxStatus, SearchHit, SessionKind, SessionSummary } from '@cassia/shared'
 import {
+  buildSearchSnippet,
   currentSandboxId,
+  DEFAULT_MAIN_TITLE,
+  DEFAULT_SIDE_TITLE,
+  escapeLike,
+  isActivityEvent,
+  isMainSideChat,
   isSharedSandbox,
+  parseSearchTerms,
   storedSandboxId,
   userSandboxKey,
+  type ListSessionsOptions,
+  type SearchMessagesOptions,
   type Store,
   type UpsertUserSandboxInput,
   type UserSandboxRecord,
@@ -69,17 +78,74 @@ export class PgStore implements Store {
     return key
   }
 
-  async createSession(title = '新任务', userId?: string): Promise<SessionSummary> {
+  private async getMainSessionRow(userId?: string): Promise<SessionRow | undefined> {
+    const base = `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
+                  FROM sessions s
+                  LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id`
+    const { rows } = userId
+      ? await this.pool.query(`${base} WHERE s.user_id = $1 AND s.kind = 'main' LIMIT 1`, [userId])
+      : await this.pool.query(`${base} WHERE s.user_id IS NULL AND s.kind = 'main' LIMIT 1`)
+    return rows[0] as SessionRow | undefined
+  }
+
+  async getMainSession(userId?: string): Promise<SessionSummary | undefined> {
+    const row = await this.getMainSessionRow(userId)
+    return row ? toSummary(row) : undefined
+  }
+
+  async ensureMainSession(userId?: string): Promise<SessionSummary> {
+    const existing = await this.getMainSessionRow(userId)
+    if (existing) return toSummary(existing)
+
+    const now = Date.now()
+    const shared = isSharedSandbox()
+    const userSandboxId = shared ? await this.ensureUserSandboxRow(userId, now) : null
+    const id = nid()
+    if (userId) {
+      await this.pool.query(
+        `INSERT INTO sessions
+           (id, title, created_at, updated_at, last_activity_at, agent_status, user_id, user_sandbox_id, kind, archived_at)
+         VALUES ($1, $2, $3, $4, $5, 'stopped', $6, $7, 'main', NULL)
+         ON CONFLICT (user_id) WHERE kind = 'main' AND user_id IS NOT NULL DO NOTHING`,
+        [id, DEFAULT_MAIN_TITLE, now, now, now, userId, userSandboxId],
+      )
+    } else {
+      await this.pool.query(
+        `INSERT INTO sessions
+           (id, title, created_at, updated_at, last_activity_at, agent_status, user_id, user_sandbox_id, kind, archived_at)
+         VALUES ($1, $2, $3, $4, $5, 'stopped', NULL, $6, 'main', NULL)
+         ON CONFLICT (kind) WHERE kind = 'main' AND user_id IS NULL DO NOTHING`,
+        [id, DEFAULT_MAIN_TITLE, now, now, now, userSandboxId],
+      )
+    }
+    const created = await this.getMainSessionRow(userId)
+    if (!created) throw new Error('ensureMainSession 插入后读取失败')
+    return toSummary(created)
+  }
+
+  async createSession(
+    title = DEFAULT_SIDE_TITLE,
+    userId?: string,
+    kind: SessionKind = 'side',
+  ): Promise<SessionSummary> {
+    if (kind === 'main' && isMainSideChat()) {
+      return this.ensureMainSession(userId)
+    }
     const now = Date.now()
     const shared = isSharedSandbox()
     const userSandboxId = shared ? await this.ensureUserSandboxRow(userId, now) : null
     const existingSbx = shared && userSandboxId ? await this.getUserSandbox(userId) : undefined
+    const effectiveKind: SessionKind = kind === 'main' ? 'main' : 'side'
     const summary: SessionSummary = {
       id: nid(),
+      ...(isMainSideChat() ? { kind: effectiveKind } : {}),
       title,
       createdAt: now,
       updatedAt: now,
+      lastActivity: now,
       agentStatus: 'stopped',
+      pinned: false,
+      archived: false,
       ...(shared
         ? {
             sandboxId: existingSbx?.sandboxId,
@@ -90,8 +156,10 @@ export class PgStore implements Store {
         : { sandboxShared: false }),
     }
     await this.pool.query(
-      'INSERT INTO sessions (id, title, created_at, updated_at, agent_status, user_id, user_sandbox_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-      [summary.id, title, now, now, 'stopped', userId ?? null, userSandboxId],
+      `INSERT INTO sessions
+         (id, title, created_at, updated_at, last_activity_at, agent_status, user_id, user_sandbox_id, kind, archived_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)`,
+      [summary.id, title, now, now, now, 'stopped', userId ?? null, userSandboxId, effectiveKind],
     )
     return summary
   }
@@ -108,15 +176,25 @@ export class PgStore implements Store {
   }
 
   /** userId 传了就只列自己的；undefined（开放模式）列全部，与 SQLite 版一致。
-   *  排序：置顶优先，其余按最近活跃。 */
-  async listSessions(userId?: string): Promise<SessionSummary[]> {
+   *  排序：置顶优先 → main → 最近实质活跃。 */
+  async listSessions(userId?: string, opts?: ListSessionsOptions): Promise<SessionSummary[]> {
+    const includeArchived = opts?.includeArchived === true
     const base = `SELECT s.*, us.sandbox_id AS user_sbx_id, us.status AS user_sbx_status
                   FROM sessions s
                   LEFT JOIN user_sandboxes us ON us.id = s.user_sandbox_id`
-    const order = 'ORDER BY (s.pinned_at IS NULL), s.updated_at DESC'
-    const { rows } = userId
-      ? await this.pool.query(`${base} WHERE s.user_id = $1 ${order}`, [userId])
-      : await this.pool.query(`${base} ${order}`)
+    const where: string[] = []
+    const params: unknown[] = []
+    if (userId) {
+      where.push(`s.user_id = $${params.length + 1}`)
+      params.push(userId)
+    }
+    if (!includeArchived) {
+      where.push('s.archived_at IS NULL')
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    const order =
+      "ORDER BY (s.pinned_at IS NULL), (s.kind != 'main'), COALESCE(NULLIF(s.last_activity_at, 0), s.updated_at) DESC"
+    const { rows } = await this.pool.query(`${base} ${whereSql} ${order}`, params)
     return rows.map(toSummary)
   }
 
@@ -131,6 +209,10 @@ export class PgStore implements Store {
     const params: unknown[] = [sessionId, event.timestamp]
     let n = 2
 
+    if (isActivityEvent(event)) {
+      updates.push(`last_activity_at = GREATEST(COALESCE(last_activity_at, 0), $${++n})`)
+      params.push(event.timestamp)
+    }
     if (event.type === 'statusUpdate') {
       updates.push(`agent_status = $${++n}`)
       params.push(event.agentStatus)
@@ -156,10 +238,11 @@ export class PgStore implements Store {
         params.push(storedSandboxId(event.sandboxId))
       }
     }
-    // 首条用户消息当标题
+    // 首条用户消息当旁聊临时标题（不改 main 标题）；发消息给归档旁聊自动恢复
     if (event.type === 'chat' && event.sender === 'user') {
-      updates.push(`title = CASE WHEN title = '新任务' THEN $${++n} ELSE title END`)
+      updates.push(`title = CASE WHEN kind != 'main' AND title = '新任务' THEN $${++n} ELSE title END`)
       params.push(event.content.slice(0, 40))
+      updates.push('archived_at = NULL')
     }
     await this.pool.query(`UPDATE sessions SET ${updates.join(', ')} WHERE id = $1`, params)
 
@@ -214,9 +297,128 @@ export class PgStore implements Store {
     ])
   }
 
-  /** events 外键是 ON DELETE CASCADE，删会话一行就够 */
-  async deleteSession(id: string): Promise<void> {
-    await this.pool.query('DELETE FROM sessions WHERE id = $1', [id])
+  async setArchived(id: string, archived: boolean): Promise<boolean> {
+    const cur = await this.pool.query('SELECT kind FROM sessions WHERE id = $1', [id])
+    if (!cur.rows.length) return false
+    if (archived && cur.rows[0].kind === 'main') return false
+    const res = await this.pool.query('UPDATE sessions SET archived_at = $2 WHERE id = $1', [
+      id,
+      archived ? Date.now() : null,
+    ])
+    return (res.rowCount ?? 0) > 0
+  }
+
+  /** events 外键是 ON DELETE CASCADE，删会话一行就够；按持久化 kind='main' 无条件拒绝删除 */
+  async deleteSession(id: string): Promise<boolean> {
+    const cur = await this.pool.query('SELECT kind FROM sessions WHERE id = $1', [id])
+    if (!cur.rows.length) return false
+    if (cur.rows[0].kind === 'main') return false
+    const res = await this.pool.query('DELETE FROM sessions WHERE id = $1', [id])
+    return (res.rowCount ?? 0) > 0
+  }
+
+  async searchMessages(opts: SearchMessagesOptions): Promise<SearchHit[]> {
+    const terms = parseSearchTerms(opts.query)
+    if (!terms.length) return []
+    const limit = Math.max(1, Math.min(50, opts.limit ?? 30))
+    const includeArchived = opts.includeArchived !== false
+
+    const where: string[] = ["e.payload->>'type' = 'chat'"]
+    const params: unknown[] = []
+    if (opts.userId) {
+      where.push(`s.user_id = $${params.length + 1}`)
+      params.push(opts.userId)
+    }
+    if (!includeArchived) {
+      where.push('s.archived_at IS NULL')
+    }
+    for (const term of terms) {
+      where.push(`COALESCE(e.payload->>'content', '') ILIKE $${params.length + 1} ESCAPE '\\'`)
+      params.push(`%${escapeLike(term)}%`)
+    }
+    params.push(limit)
+
+    const { rows: msgRows } = await this.pool.query(
+      `SELECT e.id AS event_id, e.session_id, e.ts,
+              s.title AS session_title, s.kind AS session_kind, s.archived_at,
+              e.payload->>'sender' AS sender,
+              e.payload->>'content' AS content
+       FROM events e
+       JOIN sessions s ON s.id = e.session_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY e.ts DESC
+       LIMIT $${params.length}`,
+      params,
+    )
+
+    const hits: SearchHit[] = msgRows.map((r) => ({
+      sessionId: r.session_id,
+      sessionTitle: r.session_title,
+      sessionKind: r.session_kind === 'main' ? 'main' : 'side',
+      archived: r.archived_at != null,
+      eventId: r.event_id,
+      sender: r.sender,
+      snippet: buildSearchSnippet(String(r.content ?? ''), terms),
+      timestamp: num(r.ts),
+    }))
+
+    if (hits.length < limit) {
+      const seenSessions = new Set(hits.map((h) => h.sessionId))
+      const tWhere: string[] = []
+      const tParams: unknown[] = []
+      if (opts.userId) {
+        tWhere.push(`s.user_id = $${tParams.length + 1}`)
+        tParams.push(opts.userId)
+      }
+      if (!includeArchived) {
+        tWhere.push('s.archived_at IS NULL')
+      }
+      for (const term of terms) {
+        tWhere.push(`s.title ILIKE $${tParams.length + 1} ESCAPE '\\'`)
+        tParams.push(`%${escapeLike(term)}%`)
+      }
+      tParams.push(limit)
+      const { rows: titleRows } = await this.pool.query(
+        `SELECT s.id, s.title, s.kind, s.archived_at,
+                COALESCE(NULLIF(s.last_activity_at, 0), s.updated_at) AS ts
+         FROM sessions s
+         WHERE ${tWhere.join(' AND ')}
+         ORDER BY ts DESC
+         LIMIT $${tParams.length}`,
+        tParams,
+      )
+      for (const r of titleRows) {
+        if (seenSessions.has(r.id) || hits.length >= limit) continue
+        seenSessions.add(r.id)
+        hits.push({
+          sessionId: r.id,
+          sessionTitle: r.title,
+          sessionKind: r.kind === 'main' ? 'main' : 'side',
+          archived: r.archived_at != null,
+          snippet: r.title,
+          timestamp: num(r.ts),
+        })
+      }
+    }
+
+    return hits
+  }
+
+  async migrateMainSideSessions(): Promise<{ createdMains: number; backfilledSessions: number }> {
+    const upd = await this.pool.query(
+      'UPDATE sessions SET last_activity_at = updated_at WHERE last_activity_at IS NULL OR last_activity_at = 0',
+    )
+    const { rows } = await this.pool.query('SELECT DISTINCT user_id FROM sessions')
+    let createdMains = 0
+    for (const r of rows) {
+      const uid = (r.user_id as string | null) ?? undefined
+      const existed = await this.getMainSessionRow(uid)
+      if (!existed) {
+        await this.ensureMainSession(uid)
+        createdMains++
+      }
+    }
+    return { createdMains, backfilledSessions: upd.rowCount ?? 0 }
   }
 
   // ── 一用户一沙箱（user_sandboxes） ──
@@ -569,9 +771,12 @@ interface SessionRow {
   title: string
   created_at: string | number
   updated_at: string | number
+  last_activity_at?: string | number | null
   agent_status: SessionSummary['agentStatus']
   sandbox_id: string | null
   pinned_at: string | number | null
+  archived_at?: string | number | null
+  kind?: SessionKind | null
   user_sandbox_id: string | null
   user_sbx_id: string | null
   user_sbx_status: SandboxStatus | null
@@ -605,14 +810,21 @@ function toUserSandbox(r: UserSandboxRow): UserSandboxRecord {
 
 function toSummary(r: SessionRow): SessionSummary {
   const shared = isSharedSandbox()
+  const mainSide = isMainSideChat()
   const sandboxRaw = shared
     ? (r.user_sandbox_id ? r.user_sbx_id : r.sandbox_id)
     : r.sandbox_id
+  const updatedAt = num(r.updated_at)
+  const rawActivity = r.last_activity_at == null ? 0 : num(r.last_activity_at)
+  const lastActivity = rawActivity > 0 ? rawActivity : updatedAt
+  const kind: SessionKind = r.kind === 'main' ? 'main' : 'side'
   return {
     id: r.id,
+    ...(mainSide ? { kind } : {}),
     title: r.title,
     createdAt: num(r.created_at),
-    updatedAt: num(r.updated_at),
+    updatedAt,
+    lastActivity,
     agentStatus: r.agent_status,
     sandboxId: currentSandboxId(sandboxRaw),
     ...(shared
@@ -623,5 +835,9 @@ function toSummary(r: SessionRow): SessionSummary {
         }
       : { sandboxShared: false }),
     pinnedAt: r.pinned_at == null ? undefined : num(r.pinned_at),
+    pinned: r.pinned_at != null,
+    archivedAt: r.archived_at == null ? undefined : num(r.archived_at),
+    archived: r.archived_at != null,
+    ...(kind === 'main' ? { protected: true } : {}),
   }
 }
