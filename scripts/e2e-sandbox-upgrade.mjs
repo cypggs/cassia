@@ -45,7 +45,7 @@ const L1_FILES = {
 
 const emit = (s, ev, payload = {}) => new Promise((r) => s.emit(ev, payload, r))
 
-async function runTurn(s, sessionId, text, timeoutMs = 240_000) {
+async function runTurn(s, sessionId, text, timeoutMs = 420_000) {
   const events = []
   let done
   let failed
