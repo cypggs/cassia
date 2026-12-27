@@ -35,6 +35,15 @@ export interface BridgeOptions {
   memoryFiles?: boolean
   steerControlPlane?: boolean
   approvalTimeoutMs?: number
+  /** Stage 4 feature flags */
+  spacesEnabled?: boolean
+  schedulerEnabled?: boolean
+}
+
+export interface BridgeToolRpcRequest {
+  callId: string
+  tool: string
+  args: Record<string, unknown>
 }
 
 export interface BridgeApprovalRequest {
@@ -112,6 +121,8 @@ export class RuntimeBridge extends EventEmitter {
         memoryFiles: this.opts.memoryFiles,
         steerControlPlane: this.opts.steerControlPlane,
         approvalTimeoutMs: this.opts.approvalTimeoutMs,
+        spacesEnabled: this.opts.spacesEnabled,
+        schedulerEnabled: this.opts.schedulerEnabled,
       }))
       this.startHeartbeat()
       this.emit('open')
@@ -139,6 +150,9 @@ export class RuntimeBridge extends EventEmitter {
         restarted?: boolean
         configKey?: string
         error?: string
+        callId?: string
+        tool?: string
+        args?: Record<string, unknown>
       }
       try {
         msg = JSON.parse(raw.toString())
@@ -178,6 +192,12 @@ export class RuntimeBridge extends EventEmitter {
         } satisfies BridgeSteerAck)
       } else if (msg.type === 'memory_file_changed' && msg.file) {
         this.emit('memory_file_changed', msg.file)
+      } else if (msg.type === 'tool_rpc_request' && msg.callId && msg.tool) {
+        this.emit('tool_rpc_request', {
+          callId: msg.callId,
+          tool: msg.tool,
+          args: msg.args && typeof msg.args === 'object' ? msg.args : {},
+        } satisfies BridgeToolRpcRequest)
       } else if (msg.type === 'attach_ready') {
         const info: BridgeAttachReady = {
           ok: msg.ok === true,
@@ -248,6 +268,10 @@ export class RuntimeBridge extends EventEmitter {
     reason?: string
   }): boolean {
     return this.send({ type: 'approval_decision', ...payload })
+  }
+
+  toolRpcResponse(callId: string, result: unknown): boolean {
+    return this.send({ type: 'tool_rpc_response', callId, result })
   }
 
   abort(): boolean {

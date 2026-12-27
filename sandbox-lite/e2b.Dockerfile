@@ -91,6 +91,10 @@ RUN test -f /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli
  && test -f /opt/cassia/pi-extension/persistent-shell.ts \
  && test -f /opt/cassia/pi-extension/plan.ts \
  && test -f /opt/cassia/pi-extension/file-guard.ts \
+ && test -f /opt/cassia/pi-extension/approval-guard.ts \
+ && test -f /opt/cassia/pi-extension/memory-context.ts \
+ && test -f /opt/cassia/pi-extension/space-tools.ts \
+ && test -f /opt/cassia/pi-extension/schedule-tools.ts \
  && echo 'integrity OK'
 
 COPY sandbox-lite/start.sh /opt/cassia/start.sh

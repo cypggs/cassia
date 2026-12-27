@@ -4,10 +4,20 @@ import type {
   ApprovalDecisionResult,
   ApprovalOutcome,
   ApprovalStatus,
+  NowThenVerdict,
   SandboxStatus,
+  ScheduledRunStatus,
+  ScheduledTaskKind,
+  ScheduledTaskRecord,
+  ScheduledTaskRunRecord,
+  ScheduledTaskStatus,
   SearchHit,
   SessionKind,
   SessionSummary,
+  SpaceRecord,
+  SpaceRunRecord,
+  SpaceRunStatus,
+  SpaceSummary,
 } from '@cassia/shared'
 import type { CommercialStore } from './commercial/store.js'
 
@@ -69,6 +79,26 @@ export function isMemoryFiles(env: NodeJS.ProcessEnv = process.env): boolean {
   return true
 }
 
+/**
+ * Stage 4 Spaces（交互式 HTML 空间）开关。
+ * 默认开启；设 SPACES_ENABLED=0 / false / off 立即关闭空间入口与动作派发（数据表无损保留）。
+ */
+export function isSpacesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.SPACES_ENABLED?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+/**
+ * Stage 4 定时任务 + 条件型 Hook + 主动汇报调度器开关。
+ * 默认开启；设 SCHEDULER_ENABLED=0 / false / off 立即停掉控制面调度与管理入口（任务表无损保留）。
+ */
+export function isSchedulerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.SCHEDULER_ENABLED?.trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
 /** 哪些事件算实质对话活跃（决定侧栏按最近活跃排序，沙箱休眠广播不扰乱排序） */
 export function isActivityEvent(event: AgentEvent): boolean {
   return (
@@ -94,6 +124,93 @@ export interface ListApprovalsOptions {
   userId?: string
   sessionId?: string
   limit?: number
+}
+
+export interface CreateSpaceInput {
+  id?: string
+  userId: string | null
+  title: string
+  description?: string
+  icon?: string
+  html: string
+  data?: Record<string, unknown>
+  sourceSessionId?: string
+  now?: number
+}
+
+export interface UpdateSpaceInput {
+  title?: string
+  description?: string
+  icon?: string
+  html?: string
+  data?: Record<string, unknown>
+  mergeData?: boolean
+  now?: number
+}
+
+export interface UpdateSpaceRunInput {
+  status?: SpaceRunStatus
+  result?: Record<string, unknown>
+  summary?: string
+  error?: string
+  startedAt?: number
+  finishedAt?: number
+}
+
+export interface CreateScheduledTaskInput {
+  id?: string
+  userId: string | null
+  title: string
+  kind: ScheduledTaskKind
+  scheduleExpr: string
+  timezone: string
+  prompt: string
+  checkScript?: string
+  verifyScript?: string
+  status?: ScheduledTaskStatus
+  nextRunAt?: number
+  now?: number
+}
+
+export interface UpdateScheduledTaskInput {
+  title?: string
+  scheduleExpr?: string
+  timezone?: string
+  prompt?: string
+  checkScript?: string | null
+  verifyScript?: string | null
+  status?: ScheduledTaskStatus
+  nextRunAt?: number | null
+  resetBaseline?: boolean
+  now?: number
+}
+
+export interface UpdateScheduledTaskRuntimeInput {
+  /** Only claim the same active firing observed by the due-task scan. */
+  expectedDueAt?: number | null
+  lastCheckHash?: string | null
+  lastCheckOutput?: string | null
+  lastCheckAt?: number
+  checkCountDelta?: number
+  wakeCountDelta?: number
+  lastRunAt?: number
+  nextRunAt?: number | null
+  lastRunStatus?: ScheduledRunStatus
+  lastRunSummary?: string | null
+  now?: number
+}
+
+export interface UpdateScheduledTaskRunInput {
+  status?: ScheduledRunStatus
+  agentAwakened?: boolean
+  checkOutputBefore?: string
+  checkOutputAfter?: string
+  nowThenVerdict?: NowThenVerdict
+  nowThenReason?: string
+  reportEventId?: string
+  summary?: string
+  error?: string
+  finishedAt?: number
 }
 
 export interface ListSessionsOptions {
@@ -250,6 +367,39 @@ export interface CoreStore {
   getApprovalAudit(id: string): Promise<ApprovalAuditRecord | undefined>
   listApprovalAudits(opts?: ListApprovalsOptions): Promise<ApprovalAuditRecord[]>
   expirePendingApprovals(now?: number): Promise<ApprovalAuditRecord[]>
+
+  // ── Spaces 交互空间（CAS-280 Stage 4，按 userId 严格隔离） ──
+  spaceOwner(id: string): Promise<string | null | undefined>
+  createSpace(input: CreateSpaceInput): Promise<SpaceRecord>
+  getSpace(id: string, expectedUserId: string | null): Promise<SpaceRecord | undefined>
+  listSpaces(userId: string | null): Promise<SpaceSummary[]>
+  updateSpace(id: string, expectedUserId: string | null, patch: UpdateSpaceInput): Promise<SpaceRecord | undefined>
+  deleteSpace(id: string, expectedUserId: string | null): Promise<boolean>
+  createSpaceRun(run: SpaceRunRecord): Promise<SpaceRunRecord>
+  updateSpaceRun(runId: string, patch: UpdateSpaceRunInput): Promise<SpaceRunRecord | undefined>
+  getSpaceRun(runId: string): Promise<SpaceRunRecord | undefined>
+  listSpaceRuns(spaceId: string, expectedUserId: string | null, limit?: number): Promise<SpaceRunRecord[]>
+
+  // ── 定时任务 + 条件型 Hook（CAS-280 Stage 4，按 userId 严格隔离） ──
+  scheduleOwner(id: string): Promise<string | null | undefined>
+  createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTaskRecord>
+  getScheduledTask(id: string, expectedUserId: string | null): Promise<ScheduledTaskRecord | undefined>
+  listScheduledTasks(userId: string | null): Promise<ScheduledTaskRecord[]>
+  listDueScheduledTasks(now?: number): Promise<ScheduledTaskRecord[]>
+  updateScheduledTask(
+    id: string,
+    expectedUserId: string | null,
+    patch: UpdateScheduledTaskInput,
+  ): Promise<ScheduledTaskRecord | undefined>
+  updateScheduledTaskRuntimeState(
+    id: string,
+    patch: UpdateScheduledTaskRuntimeInput,
+  ): Promise<ScheduledTaskRecord | undefined>
+  deleteScheduledTask(id: string, expectedUserId: string | null): Promise<boolean>
+  createScheduledTaskRun(run: ScheduledTaskRunRecord): Promise<ScheduledTaskRunRecord>
+  updateScheduledTaskRun(runId: string, patch: UpdateScheduledTaskRunInput): Promise<ScheduledTaskRunRecord | undefined>
+  listScheduledTaskRuns(taskId: string, expectedUserId: string | null, limit?: number): Promise<ScheduledTaskRunRecord[]>
+  listRecentScheduledRunsByUser(userId: string | null, limit?: number): Promise<ScheduledTaskRunRecord[]>
 
   close(): Promise<void>
 }

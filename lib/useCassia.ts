@@ -13,10 +13,21 @@ import type {
   MemoryFileEntry,
   MemoryFileName,
   SandboxUpdateEvent,
+  ScheduledTaskKind,
+  ScheduledTaskRecord,
+  ScheduledTaskRunRecord,
+  ScheduledTaskStatus,
+  ScheduleMutationResult,
+  ScheduleRunNowResult,
   SearchHit,
   SendToMainResult,
   ServerFeatures,
   SessionSummary,
+  SpaceActionResult,
+  SpaceMutationResult,
+  SpaceRecord,
+  SpaceRunRecord,
+  SpaceSummary,
 } from '@cassia/shared'
 import { SOCKET_URL, getSocketToken, authHeaders } from './commercial/authToken'
 import { useWallet } from './commercial/useWallet'
@@ -47,6 +58,45 @@ function upsertAudit(list: ApprovalAuditRecord[], record: ApprovalAuditRecord): 
   return next
 }
 
+function upsertSpaceSummary(list: SpaceSummary[], space: SpaceRecord, latestRun?: SpaceRunRecord): SpaceSummary[] {
+  const prev = list.find((s) => s.id === space.id)
+  const summary: SpaceSummary = {
+    id: space.id,
+    title: space.title,
+    description: space.description,
+    icon: space.icon,
+    revision: space.revision,
+    sourceSessionId: space.sourceSessionId,
+    createdAt: space.createdAt,
+    updatedAt: space.updatedAt,
+    activeRunCount: prev?.activeRunCount ?? 0,
+    lastRun: latestRun ?? prev?.lastRun,
+  }
+  const rest = list.filter((s) => s.id !== space.id)
+  return [summary, ...rest].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+function upsertSpaceRun(list: SpaceRunRecord[], run: SpaceRunRecord): SpaceRunRecord[] {
+  const idx = list.findIndex((r) => r.id === run.id)
+  if (idx === -1) return [run, ...list].slice(0, 50)
+  const next = list.slice()
+  next[idx] = run
+  return next
+}
+
+function upsertSchedule(list: ScheduledTaskRecord[], task: ScheduledTaskRecord): ScheduledTaskRecord[] {
+  const rest = list.filter((t) => t.id !== task.id)
+  return [task, ...rest].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+function upsertScheduleRun(list: ScheduledTaskRunRecord[], run: ScheduledTaskRunRecord): ScheduledTaskRunRecord[] {
+  const idx = list.findIndex((r) => r.id === run.id)
+  if (idx === -1) return [run, ...list].slice(0, 80)
+  const next = list.slice()
+  next[idx] = run
+  return next
+}
+
 /**
  * 前端的全部状态都在这里。
  *
@@ -68,6 +118,8 @@ export function useCassia() {
     steerControlPlane: true,
     approvalGate: true,
     memoryFiles: true,
+    spaces: true,
+    scheduler: true,
   })
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
@@ -76,6 +128,11 @@ export function useCassia() {
   const [approvalAudits, setApprovalAudits] = useState<ApprovalAuditRecord[]>([])
   const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([])
   const [memoryRevision, setMemoryRevision] = useState(0)
+  const [spaces, setSpaces] = useState<SpaceSummary[]>([])
+  const [activeSpace, setActiveSpace] = useState<SpaceRecord | null>(null)
+  const [activeSpaceRuns, setActiveSpaceRuns] = useState<SpaceRunRecord[]>([])
+  const [schedules, setSchedules] = useState<ScheduledTaskRecord[]>([])
+  const [scheduleRuns, setScheduleRuns] = useState<ScheduledTaskRunRecord[]>([])
   const [highlightEventId, setHighlightEventId] = useState<string | null>(null)
   const [stickySharedSandbox, setStickySharedSandbox] = useState<SandboxUpdateEvent | null>(null)
   const lastIdRef = useRef<string | undefined>(undefined)
@@ -86,6 +143,11 @@ export function useCassia() {
   useEffect(() => {
     currentSessionRef.current = sessionId
   }, [sessionId])
+
+  const activeSpaceIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    activeSpaceIdRef.current = activeSpace?.id ?? null
+  }, [activeSpace?.id])
 
   const sessionsRef = useRef<SessionSummary[]>([])
   useEffect(() => {
@@ -201,6 +263,24 @@ export function useCassia() {
       s.emit('list_approvals', { limit: 60 }, (list: ApprovalAuditRecord[]) => {
         if (Array.isArray(list)) setApprovalAudits(list)
       })
+      s.emit('space_list', {}, (res: { ok?: boolean; spaces?: SpaceSummary[] }) => {
+        if (res?.ok && Array.isArray(res.spaces)) setSpaces(res.spaces)
+      })
+      s.emit('schedule_list', {}, (res: { ok?: boolean; tasks?: ScheduledTaskRecord[]; runs?: ScheduledTaskRunRecord[] }) => {
+        if (res?.ok) {
+          if (Array.isArray(res.tasks)) setSchedules(res.tasks)
+          if (Array.isArray(res.runs)) setScheduleRuns(res.runs)
+        }
+      })
+      const openSpaceId = activeSpaceIdRef.current
+      if (openSpaceId) {
+        s.emit('space_get', { spaceId: openSpaceId }, (res: { ok?: boolean; space?: SpaceRecord; runs?: SpaceRunRecord[] }) => {
+          if (res?.ok && res.space) {
+            setActiveSpace(res.space)
+            if (Array.isArray(res.runs)) setActiveSpaceRuns(res.runs)
+          }
+        })
+      }
       const sid = currentSessionRef.current
       if (sid) {
         s.emit(
@@ -239,6 +319,49 @@ export function useCassia() {
     })
     s.on('memory_updated', () => {
       setMemoryRevision((n) => n + 1)
+    })
+    s.on('space_updated', ({ space, latestRun }: { space: SpaceRecord; latestRun?: SpaceRunRecord }) => {
+      if (!space?.id) return
+      setSpaces((prev) => upsertSpaceSummary(prev, space, latestRun))
+      if (activeSpaceIdRef.current === space.id) {
+        setActiveSpace(space)
+        if (latestRun) setActiveSpaceRuns((prev) => upsertSpaceRun(prev, latestRun))
+      }
+    })
+    s.on('space_deleted', ({ spaceId }: { spaceId: string }) => {
+      setSpaces((prev) => prev.filter((x) => x.id !== spaceId))
+      if (activeSpaceIdRef.current === spaceId) {
+        setActiveSpace(null)
+        setActiveSpaceRuns([])
+      }
+    })
+    s.on('space_run_updated', ({ spaceId, run }: { spaceId: string; run: SpaceRunRecord }) => {
+      if (!spaceId || !run?.id) return
+      if (activeSpaceIdRef.current === spaceId) {
+        setActiveSpaceRuns((prev) => upsertSpaceRun(prev, run))
+      }
+      setSpaces((prev) =>
+        prev.map((sp) => {
+          if (sp.id !== spaceId) return sp
+          const running = run.status === 'queued' || run.status === 'running'
+          const nextActive = running
+            ? Math.max(1, sp.activeRunCount ?? 0)
+            : Math.max(0, (sp.activeRunCount ?? 1) - 1)
+          return { ...sp, activeRunCount: nextActive, lastRun: run }
+        }),
+      )
+    })
+    s.on('schedule_updated', ({ task }: { task: ScheduledTaskRecord }) => {
+      if (!task?.id) return
+      setSchedules((prev) => upsertSchedule(prev, task))
+    })
+    s.on('schedule_deleted', ({ taskId }: { taskId: string }) => {
+      setSchedules((prev) => prev.filter((t) => t.id !== taskId))
+      setScheduleRuns((prev) => prev.filter((r) => r.taskId !== taskId))
+    })
+    s.on('schedule_run_updated', ({ run }: { taskId: string; run: ScheduledTaskRunRecord }) => {
+      if (!run?.id) return
+      setScheduleRuns((prev) => upsertScheduleRun(prev, run))
     })
     s.on('session_deleted', ({ sessionId: sid }: { sessionId: string }) => {
       setSessions((prev) => prev.filter((x) => x.id !== sid))
@@ -572,13 +695,216 @@ export function useCassia() {
 
   const clearHighlight = useCallback(() => setHighlightEventId(null), [])
 
+  // ── Stage 4：Spaces 操作与轮询兜底刷新 ────────────────────────────────
+  const loadSpaces = useCallback(() => {
+    socketRef.current?.emit('space_list', {}, (res: { ok?: boolean; spaces?: SpaceSummary[] }) => {
+      if (res?.ok && Array.isArray(res.spaces)) setSpaces(res.spaces)
+    })
+  }, [])
+
+  const openSpace = useCallback((spaceId: string): Promise<{ ok: boolean; space?: SpaceRecord; runs?: SpaceRunRecord[] }> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve({ ok: false })
+    return new Promise((resolve) => {
+      s.emit('space_get', { spaceId }, (res: { ok?: boolean; space?: SpaceRecord; runs?: SpaceRunRecord[] }) => {
+        if (res?.ok && res.space) {
+          setActiveSpace(res.space)
+          setActiveSpaceRuns(Array.isArray(res.runs) ? res.runs : [])
+          resolve({ ok: true, space: res.space, runs: res.runs ?? [] })
+        } else {
+          resolve({ ok: false })
+        }
+      })
+    })
+  }, [])
+
+  const closeSpace = useCallback(() => {
+    setActiveSpace(null)
+    setActiveSpaceRuns([])
+  }, [])
+
+  const refreshActiveSpace = useCallback((): Promise<{ ok: boolean; space?: SpaceRecord; runs?: SpaceRunRecord[] }> => {
+    const id = activeSpaceIdRef.current
+    if (!id) return Promise.resolve({ ok: false })
+    return openSpace(id)
+  }, [openSpace])
+
+  // 当打开的空间有正在执行的后台动作时，开启 4s 轮询兜底（配合实时推送双保险）
+  const hasActiveSpaceRun = activeSpaceRuns.some((r) => r.status === 'queued' || r.status === 'running')
+  useEffect(() => {
+    if (!activeSpace?.id || !hasActiveSpaceRun) return
+    const timer = setInterval(() => {
+      void refreshActiveSpace()
+    }, 4_000)
+    return () => clearInterval(timer)
+  }, [activeSpace?.id, hasActiveSpaceRun, refreshActiveSpace])
+
+  const createSpace = useCallback(
+    (payload: { title: string; description?: string; icon?: string; html: string; data?: Record<string, unknown> }): Promise<SpaceMutationResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('space_create', { ...payload, sourceSessionId: currentSessionRef.current ?? undefined }, (res: SpaceMutationResult) => {
+          if (res?.ok && res.space) {
+            setSpaces((prev) => upsertSpaceSummary(prev, res.space!))
+          }
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
+  const deleteSpace = useCallback((spaceId: string): Promise<boolean> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      s.emit('space_delete', { spaceId }, (res: { ok?: boolean }) => {
+        if (res?.ok) {
+          setSpaces((prev) => prev.filter((x) => x.id !== spaceId))
+          if (activeSpaceIdRef.current === spaceId) {
+            setActiveSpace(null)
+            setActiveSpaceRuns([])
+          }
+        }
+        resolve(res?.ok === true)
+      })
+    })
+  }, [])
+
+  const submitSpaceAction = useCallback(
+    (spaceId: string, action: string, payload: Record<string, unknown>, prompt?: string): Promise<SpaceActionResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('space_action', { spaceId, action, payload, prompt }, (res: SpaceActionResult) => {
+          if (res?.ok && res.run && activeSpaceIdRef.current === spaceId) {
+            setActiveSpaceRuns((prev) => upsertSpaceRun(prev, res.run!))
+          }
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
+  const patchSpaceData = useCallback(
+    (spaceId: string, patch: Record<string, unknown>): Promise<SpaceMutationResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('space_patch_data', { spaceId, patch }, (res: SpaceMutationResult) => {
+          if (res?.ok && res.space && activeSpaceIdRef.current === spaceId) {
+            setActiveSpace(res.space)
+          }
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
+  // ── Stage 4：定时任务与条件型 Hook 操作 ───────────────────────────────
+  const loadSchedules = useCallback(() => {
+    socketRef.current?.emit(
+      'schedule_list',
+      {},
+      (res: { ok?: boolean; tasks?: ScheduledTaskRecord[]; runs?: ScheduledTaskRunRecord[] }) => {
+        if (res?.ok) {
+          if (Array.isArray(res.tasks)) setSchedules(res.tasks)
+          if (Array.isArray(res.runs)) setScheduleRuns(res.runs)
+        }
+      },
+    )
+  }, [])
+
+  const createSchedule = useCallback(
+    (payload: {
+      title: string
+      kind: ScheduledTaskKind
+      scheduleExpr: string
+      timezone?: string
+      prompt: string
+      checkScript?: string
+      verifyScript?: string
+      status?: ScheduledTaskStatus
+    }): Promise<ScheduleMutationResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('schedule_create', payload, (res: ScheduleMutationResult) => {
+          if (res?.ok && res.task) setSchedules((prev) => upsertSchedule(prev, res.task!))
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
+  const updateSchedule = useCallback(
+    (
+      taskId: string,
+      patch: {
+        title?: string
+        scheduleExpr?: string
+        timezone?: string
+        prompt?: string
+        checkScript?: string | null
+        verifyScript?: string | null
+        status?: ScheduledTaskStatus
+      },
+    ): Promise<ScheduleMutationResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('schedule_update', { taskId, ...patch }, (res: ScheduleMutationResult) => {
+          if (res?.ok && res.task) setSchedules((prev) => upsertSchedule(prev, res.task!))
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
+  const deleteSchedule = useCallback((taskId: string): Promise<boolean> => {
+    const s = socketRef.current
+    if (!s) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      s.emit('schedule_delete', { taskId }, (res: { ok?: boolean }) => {
+        if (res?.ok) {
+          setSchedules((prev) => prev.filter((x) => x.id !== taskId))
+          setScheduleRuns((prev) => prev.filter((r) => r.taskId !== taskId))
+        }
+        resolve(res?.ok === true)
+      })
+    })
+  }, [])
+
+  const runScheduleNow = useCallback(
+    (taskId: string, forceWake = false): Promise<ScheduleRunNowResult> => {
+      const s = socketRef.current
+      if (!s) return Promise.resolve({ ok: false, error: t('error.network') })
+      return new Promise((resolve) => {
+        s.emit('schedule_run_now', { taskId, forceWake }, (res: ScheduleRunNowResult) => {
+          if (res?.task) setSchedules((prev) => upsertSchedule(prev, res.task!))
+          if (res?.run) setScheduleRuns((prev) => upsertScheduleRun(prev, res.run!))
+          resolve(res ?? { ok: false, error: t('error.network') })
+        })
+      })
+    },
+    [t],
+  )
+
   return {
     connected, features, sessions, sessionId, events, status, activeJob,
     approvalAudits, pendingApprovalCount, memoryFiles, memoryRevision,
+    spaces, activeSpace, activeSpaceRuns, schedules, scheduleRuns,
     stickySharedSandbox, highlightEventId, clearHighlight,
     newSession, openSession, send, steer, abort, upload,
     decideApproval, refreshApprovals,
     loadMemoryFiles, saveMemoryFile, deleteMemoryFile, resetMemoryFile,
+    loadSpaces, openSpace, closeSpace, refreshActiveSpace, createSpace, deleteSpace, submitSpaceAction, patchSpaceData,
+    loadSchedules, createSchedule, updateSchedule, deleteSchedule, runScheduleNow,
     renameSession, togglePin, archiveSession, deleteSession,
     searchMessages, sendToMain,
     subscribeConsole, consoleStart, consoleInput, consoleResize, consoleClose,

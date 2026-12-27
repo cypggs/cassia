@@ -204,9 +204,12 @@ function OriginBadge({
     }
     return <div className="bubble-origin">↗ {label}</div>
   }
+  const titleSuffix = origin.sourceTitle ? ` · ${origin.sourceTitle}` : ''
   return (
-    <div className="bubble-origin">
-      {origin.kind === 'scheduled' ? `⏱ ${t('chat.originScheduled')}` : `⚡ ${t('chat.originProactive')}`}
+    <div className="bubble-origin" data-origin-kind={origin.kind} data-origin-task={origin.sourceTaskId ?? ''}>
+      {origin.kind === 'scheduled'
+        ? `⏱ ${t('chat.originScheduled')}${titleSuffix}`
+        : `⚡ ${t('chat.originProactive')}${titleSuffix}`}
     </div>
   )
 }

@@ -37,6 +37,7 @@ import {
   type BridgeApprovalResult,
   type BridgeCircuitBroken,
   type BridgeSteerAck,
+  type BridgeToolRpcRequest,
 } from './bridge.js'
 import {
   collectUnseenMainHandoffs,
@@ -47,13 +48,16 @@ import {
 import { JobRegistry, SessionAbortTracker, SessionEventQueue } from './control-plane.js'
 import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
+import { Stage4Manager } from './stage4.js'
 import {
   createStore,
   DEFAULT_SIDE_TITLE,
   isApprovalGate,
   isMainSideChat,
   isMemoryFiles,
+  isSchedulerEnabled,
   isSharedSandbox,
+  isSpacesEnabled,
   isSteerControlPlane,
   userSandboxKey,
 } from './store.js'
@@ -79,6 +83,8 @@ const MAIN_SIDE_CHAT = isMainSideChat()
 const STEER_CONTROL_PLANE = isSteerControlPlane()
 const APPROVAL_GATE = isApprovalGate()
 const MEMORY_FILES_ENABLED = isMemoryFiles()
+const SPACES_ENABLED = isSpacesEnabled()
+const SCHEDULER_ENABLED = isSchedulerEnabled()
 const APPROVAL_TIMEOUT_MS = Math.max(
   3_000,
   Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
@@ -150,6 +156,8 @@ interface UserSandboxLive {
   sessions: Set<string>
   /** 正在运行 agent 的 session 集合：非空则沙箱保活 */
   runningSessions: Set<string>
+  /** Stage 4 后台任务（空间动作 / 定时任务 / Hook）运行集合：非空则沙箱保活，且不进入 sessions 事件广播 */
+  backgroundWorkers: Set<string>
   /** 打开了 Console PTY 的 session 集合：非空则心跳保活 */
   consoleSessions: Set<string>
   /** 该用户在线浏览器 socket.id 集合（精确去重，用于用户级断连宽限） */
@@ -205,7 +213,7 @@ function joinedSessionsForUser(userKey: string): Set<string> {
 
 const http = createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', process.env.CORS_ORIGIN ?? '*')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'content-type, authorization')
   if (req.method === 'OPTIONS') {
     res.writeHead(204).end()
@@ -223,12 +231,15 @@ const http = createServer((req, res) => {
         steerControlPlane: STEER_CONTROL_PLANE,
         approvalGate: APPROVAL_GATE,
         memoryFiles: MEMORY_FILES_ENABLED,
+        spaces: SPACES_ENABLED,
+        scheduler: SCHEDULER_ENABLED,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
       }))
     })
     return
   }
   if (commercial.handleHttp(req, res, url)) return
+  if (stage4.handleHttp(req, res, url)) return
   if (url.pathname === '/deploy' && req.method === 'POST') {
     return void handleDeploy(req, res, url)
   }
@@ -461,6 +472,55 @@ const commercial: Commercial = createCommercial({
   isAgentRunning,
   abortBridge: (sessionId) => getActiveBridge(sessionId)?.abort(),
 })
+
+const stage4 = new Stage4Manager({
+  store,
+  commercial,
+  spacesEnabled: SPACES_ENABLED,
+  schedulerEnabled: SCHEDULER_ENABLED,
+  model: MODEL,
+  sharedSandbox: SHARED_SANDBOX,
+  approvalGate: APPROVAL_GATE,
+  memoryFiles: MEMORY_FILES_ENABLED,
+  approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+  runtimeAuthToken: RUNTIME_AUTH_TOKEN,
+  pickApiKeys,
+  async ensureSandboxHandle(ownerUserId, reason) {
+    const main = await store.ensureMainSession(ownerUserId ?? undefined)
+    if (SHARED_SANDBOX) {
+      const { userLive } = await ensureUserSandbox(userSandboxKey(ownerUserId), ownerUserId, main.id)
+      userLive.lastActive = Date.now()
+      userLive.handle.touch()
+      return userLive.handle
+    }
+    const rt = await ensureRuntime(main.id)
+    rt.handle.touch()
+    console.log(`[stage4] non-shared sandbox handle for ${reason} -> main=${main.id}`)
+    return rt.handle
+  },
+  async trackBackgroundRun(ownerUserId, workerId, fn) {
+    const u = SHARED_SANDBOX ? userSandboxes.get(userSandboxKey(ownerUserId)) : undefined
+    if (u) {
+      u.backgroundWorkers.add(workerId)
+      u.lastActive = Date.now()
+      if (!u.dormant) u.handle.touch()
+    }
+    try {
+      return await fn()
+    } finally {
+      if (u) {
+        u.backgroundWorkers.delete(workerId)
+        u.lastActive = Date.now()
+      }
+    }
+  },
+  postReportToMain,
+  emitToUser(ownerUserId, eventName, payload) {
+    if (ownerUserId) io.to(`user:${ownerUserId}`).emit(eventName, payload)
+    else if (!commercial.enabled) io.emit(eventName, payload)
+  },
+})
+stage4.startScheduler()
 
 if (isAgs()) {
   serveAgsScreens(http, (scopeId) => {
@@ -724,6 +784,18 @@ function attachStage3BridgeHandlers(
   bridge.on('memory_file_changed', (file: MemoryFileName) => {
     if (MEMORY_FILES_ENABLED) emitMemoryUpdated(ownerUserId, file)
   })
+
+  bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
+    void stage4
+      .handleToolRpc(ownerUserId ?? null, sessionId, req)
+      .then((result) => bridge.toolRpcResponse(req.callId, result))
+      .catch((err) =>
+        bridge.toolRpcResponse(req.callId, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      )
+  })
 }
 
 function flushPreStartSteers(sessionId: string): void {
@@ -874,6 +946,8 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     memoryFiles: MEMORY_FILES_ENABLED,
     steerControlPlane: STEER_CONTROL_PLANE,
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+    spacesEnabled: SPACES_ENABLED,
+    schedulerEnabled: SCHEDULER_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
   bridge.on('event', (e: AgentEvent) => {
@@ -1049,6 +1123,7 @@ async function ensureUserSandbox(
             dormant: false,
             sessions: new Set([triggerSessionId]),
             runningSessions: new Set(),
+            backgroundWorkers: new Set(),
             consoleSessions: new Set(),
             clientSockets: clients,
             disconnectedAt: clients.size === 0 ? connectedAt : undefined,
@@ -1102,6 +1177,7 @@ async function ensureUserSandbox(
       dormant: false,
       sessions: new Set([triggerSessionId]),
       runningSessions: new Set(),
+      backgroundWorkers: new Set(),
       consoleSessions: new Set(),
       clientSockets: clients,
       disconnectedAt: clients.size === 0 ? readyAt : undefined,
@@ -1216,6 +1292,7 @@ async function markUserDormant(u: UserSandboxLive): Promise<void> {
     }
   }
   u.runningSessions.clear()
+  u.backgroundWorkers.clear()
   u.consoleSessions.clear()
   u.screen?.close()
   u.screen = undefined
@@ -1257,6 +1334,8 @@ function openLegacyBridge(
     memoryFiles: MEMORY_FILES_ENABLED,
     steerControlPlane: STEER_CONTROL_PLANE,
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+    spacesEnabled: SPACES_ENABLED,
+    schedulerEnabled: SCHEDULER_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
   bridge.on('event', (e: AgentEvent) => {
@@ -1478,8 +1557,8 @@ async function reapIdle(): Promise<void> {
         }
       }
 
-      // 3. 引用计数保活：只要该用户还有任意 session 正在跑 agent，就不休眠
-      if (u.runningSessions.size > 0) continue
+      // 3. 引用计数保活：只要该用户还有任意 session 或后台任务正在运行，就不休眠
+      if (u.runningSessions.size > 0 || u.backgroundWorkers.size > 0) continue
 
       // 4. 用户级断连宽限：该用户所有浏览器均断开且无 Console 活动，过宽限期提前休眠
       if (
@@ -1560,7 +1639,7 @@ const heartbeat = setInterval(() => {
     const now = Date.now()
     for (const u of userSandboxes.values()) {
       if (u.dormant) continue
-      if (u.runningSessions.size > 0 || u.consoleSessions.size > 0) {
+      if (u.runningSessions.size > 0 || u.backgroundWorkers.size > 0 || u.consoleSessions.size > 0) {
         u.handle.touch()
       }
       // 每分钟定期结算一次用户级时长，即使控制面异常崩溃也最多漏记 <60s
@@ -1591,6 +1670,8 @@ io.on('connection', (socket) => {
     steerControlPlane: STEER_CONTROL_PLANE,
     approvalGate: APPROVAL_GATE,
     memoryFiles: MEMORY_FILES_ENABLED,
+    spaces: SPACES_ENABLED,
+    scheduler: SCHEDULER_ENABLED,
   }
   socket.emit('server_features', features)
 
@@ -2446,6 +2527,193 @@ io.on('connection', (socket) => {
     l.bridge?.consoleClose()
   })
 
+  // ── Stage 4：Spaces 交互空间 Socket API（所有写/读严格绑定当前 userId）──
+  socket.on('space_list', async (_: unknown, ack?: (r: unknown) => void) => {
+    const cb = typeof _ === 'function' ? (_ as (r: unknown) => void) : ack
+    try {
+      cb?.({ ok: true, spaces: await stage4.listSpaces(userId ?? null) })
+    } catch (e) {
+      cb?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  socket.on('space_get', async (p: { spaceId?: string }, ack?: (r: unknown) => void) => {
+    try {
+      const detail = await stage4.getSpaceDetail(userId ?? null, String(p?.spaceId ?? ''))
+      if (!detail) return ack?.({ ok: false, code: 'not_found', error: '空间不存在或无权访问' })
+      ack?.({ ok: true, ...detail })
+    } catch (e) {
+      ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  socket.on(
+    'space_create',
+    async (
+      p: { title?: string; description?: string; icon?: string; html?: string; data?: Record<string, unknown>; sourceSessionId?: string },
+      ack?: (r: unknown) => void,
+    ) => {
+      try {
+        ack?.(await stage4.createSpace(userId ?? null, p ?? {}))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'space_update',
+    async (
+      p: { spaceId?: string; title?: string; description?: string; icon?: string; html?: string; data?: Record<string, unknown>; mergeData?: boolean },
+      ack?: (r: unknown) => void,
+    ) => {
+      try {
+        ack?.(await stage4.updateSpace(userId ?? null, String(p?.spaceId ?? ''), p ?? {}))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'space_patch_data',
+    async (p: { spaceId?: string; patch?: Record<string, unknown> }, ack?: (r: unknown) => void) => {
+      try {
+        ack?.(
+          await stage4.updateSpace(userId ?? null, String(p?.spaceId ?? ''), {
+            data: p?.patch && typeof p.patch === 'object' ? p.patch : {},
+            mergeData: true,
+          }),
+        )
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on('space_delete', async (p: { spaceId?: string }, ack?: (r: { ok: boolean }) => void) => {
+    try {
+      ack?.({ ok: await stage4.deleteSpace(userId ?? null, String(p?.spaceId ?? '')) })
+    } catch {
+      ack?.({ ok: false })
+    }
+  })
+
+  socket.on(
+    'space_action',
+    async (
+      p: { spaceId?: string; action?: string; payload?: Record<string, unknown>; prompt?: string },
+      ack?: (r: unknown) => void,
+    ) => {
+      try {
+        ack?.(await stage4.submitSpaceAction(userId ?? null, String(p?.spaceId ?? ''), p ?? {}))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on('space_runs', async (p: { spaceId?: string }, ack?: (r: unknown) => void) => {
+    try {
+      const detail = await stage4.getSpaceDetail(userId ?? null, String(p?.spaceId ?? ''))
+      if (!detail) return ack?.({ ok: false, code: 'not_found', runs: [] })
+      ack?.({ ok: true, runs: detail.runs })
+    } catch (e) {
+      ack?.({ ok: false, runs: [], error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  // ── Stage 4：定时任务 + 条件型 Hook Socket API ────────────────────────
+  socket.on('schedule_list', async (_: unknown, ack?: (r: unknown) => void) => {
+    const cb = typeof _ === 'function' ? (_ as (r: unknown) => void) : ack
+    try {
+      const [tasks, runs] = await Promise.all([
+        stage4.listScheduledTasks(userId ?? null),
+        stage4.listScheduledRuns(userId ?? null, undefined, 40),
+      ])
+      cb?.({ ok: true, tasks, runs })
+    } catch (e) {
+      cb?.({ ok: false, tasks: [], runs: [], error: e instanceof Error ? e.message : String(e) })
+    }
+  })
+
+  socket.on(
+    'schedule_create',
+    async (
+      p: {
+        title?: string
+        kind?: 'cron' | 'hook'
+        scheduleExpr?: string
+        timezone?: string
+        prompt?: string
+        checkScript?: string
+        verifyScript?: string
+        status?: 'active' | 'paused'
+      },
+      ack?: (r: unknown) => void,
+    ) => {
+      try {
+        ack?.(await stage4.createScheduledTask(userId ?? null, p ?? {}))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'schedule_update',
+    async (
+      p: {
+        taskId?: string
+        title?: string
+        scheduleExpr?: string
+        timezone?: string
+        prompt?: string
+        checkScript?: string | null
+        verifyScript?: string | null
+        status?: 'active' | 'paused'
+      },
+      ack?: (r: unknown) => void,
+    ) => {
+      try {
+        ack?.(await stage4.updateScheduledTask(userId ?? null, String(p?.taskId ?? ''), p ?? {}))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on('schedule_delete', async (p: { taskId?: string }, ack?: (r: { ok: boolean }) => void) => {
+    try {
+      ack?.({ ok: await stage4.deleteScheduledTask(userId ?? null, String(p?.taskId ?? '')) })
+    } catch {
+      ack?.({ ok: false })
+    }
+  })
+
+  socket.on(
+    'schedule_run_now',
+    async (p: { taskId?: string; forceWake?: boolean }, ack?: (r: unknown) => void) => {
+      try {
+        ack?.(await stage4.runScheduledTaskNow(userId ?? null, String(p?.taskId ?? ''), { forceWake: p?.forceWake === true }))
+      } catch (e) {
+        ack?.({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
+  socket.on(
+    'schedule_runs',
+    async (p?: { taskId?: string; limit?: number }, ack?: (r: unknown) => void) => {
+      try {
+        const runs = await stage4.listScheduledRuns(userId ?? null, p?.taskId, p?.limit ?? 30)
+        ack?.({ ok: true, runs })
+      } catch (e) {
+        ack?.({ ok: false, runs: [], error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
   commercial.registerSocketHandlers(socket, userId)
 })
 
@@ -2664,7 +2932,7 @@ async function waitAndSend(
 
 http.listen(PORT, () => {
   console.log(
-    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}`,
+    `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}  spaces=${SPACES_ENABLED ? 'on' : 'off'}  scheduler=${SCHEDULER_ENABLED ? 'on' : 'off'}`,
   )
   commercial.logStartup()
   console.log(
@@ -2685,6 +2953,8 @@ http.listen(PORT, () => {
     approvalGate: APPROVAL_GATE ? 'on' : 'off',
     approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
     memoryFiles: MEMORY_FILES_ENABLED ? 'on' : 'off',
+    spaces: SPACES_ENABLED ? 'on' : 'off',
+    scheduler: SCHEDULER_ENABLED ? 'on' : 'off',
     autoTitle: AUTO_TITLE ? 'on' : 'off',
     runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
     domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
@@ -2700,6 +2970,7 @@ http.listen(PORT, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, async () => {
+    stage4.stopScheduler()
     if (SHARED_SANDBOX) {
       // 关机不杀也不 pause 云端沙箱，但在 DB 中把 active_since 结算并清零（status='paused'），
       // 避免把控制面离线停机窗口错误累加进用户沙箱运行时长；重启 reconnect 后重新起算。
