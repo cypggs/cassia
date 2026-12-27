@@ -1034,7 +1034,11 @@ export class SqliteStore implements Store {
       const nextImageTag =
         input.imageTag === undefined ? (existing?.image_tag ?? null) : input.imageTag
       const nextLegacyId =
-        input.legacySandboxId === undefined ? (existing?.legacy_sandbox_id ?? null) : input.legacySandboxId
+        input.legacySandboxId === undefined
+          ? (existing?.legacy_sandbox_id ?? null)
+          : input.legacySandboxId === null
+            ? null
+            : storedSandboxId(input.legacySandboxId)
       const nextUpgradedAt = input.upgradedAt ?? existing?.upgraded_at ?? null
 
       let totalRuntimeMs = existing?.total_runtime_ms ?? 0
