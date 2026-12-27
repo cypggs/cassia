@@ -17,11 +17,39 @@ import type { MemoryFileName } from './events.js'
 
 export const MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'IDENTITY.md', 'USER.md', 'AGENTS.md', 'MEMORY.md'] as const
 export const MEMORY_SEED_MARKER = '.cassia-memory-seeded'
+/**
+ * Stage 6 增量播种标记：v1 标记存在的存量 home 不会复活用户主动删除的文件，
+ * 但需要补种 Stage 6 新增的两个文件（IDENTITY.md / AGENTS.md）——补种完成后写 v2 标记，
+ * 之后用户删除它们同样不被复活。
+ */
+export const MEMORY_SEED_MARKER_V2 = '.cassia-memory-seeded-v2'
+/** v2 增量播种只碰这两个 Stage 6 新增文件 */
+export const MEMORY_SEED_V2_FILES: readonly MemoryFileName[] = ['IDENTITY.md', 'AGENTS.md'] as const
 export const MAX_MEMORY_FILE_BYTES = 64 * 1024
 export const MAX_MEMORY_INJECT_CHARS = 4_000
 
 export const MEMORY_MARKER_START = '<!-- CASSIA_MEMORY_START -->'
 export const MEMORY_MARKER_END = '<!-- CASSIA_MEMORY_END -->'
+
+/**
+ * 决定本次播种要碰哪些文件（三个播种点共用，保证行为一致）：
+ * - legacy（PROMPT_PIPELINE=0 旧路径，行为与 Stage 3-5 完全一致）：无 v1 标记种原三文件；有 v1 标记什么都不做；
+ * - pipeline（默认）：无 v1 种全部五文件；有 v1 无 v2（Stage 6 前存量）补种 IDENTITY/AGENTS 后写 v2；双标记齐全不做。
+ * 用户主动删除的文件在任何模式下都不会被复活。
+ */
+export function memoryFilesToSeed(
+  hasV1Marker: boolean,
+  hasV2Marker: boolean,
+  legacy = false,
+): { files: readonly MemoryFileName[]; writeV1: boolean; writeV2: boolean } {
+  if (legacy) {
+    if (hasV1Marker) return { files: [], writeV1: false, writeV2: false }
+    return { files: ['SOUL.md', 'USER.md', 'MEMORY.md'], writeV1: true, writeV2: false }
+  }
+  if (hasV1Marker && hasV2Marker) return { files: [], writeV1: false, writeV2: false }
+  if (hasV1Marker) return { files: MEMORY_SEED_V2_FILES, writeV1: false, writeV2: true }
+  return { files: MEMORY_FILES, writeV1: true, writeV2: true }
+}
 
 export function isMemoryFileName(name: string): name is MemoryFileName {
   return (MEMORY_FILES as readonly string[]).includes(name)

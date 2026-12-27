@@ -24,7 +24,9 @@ import {
   MEMORY_MARKER_END,
   MEMORY_MARKER_START,
   MEMORY_SEED_MARKER,
+  MEMORY_SEED_MARKER_V2,
   MEMORY_TEMPLATES,
+  memoryFilesToSeed,
   shouldInjectSideMemoryOnDemand,
   type L1InputFile,
   type MemoryFileName,
@@ -42,20 +44,35 @@ function seedIfNeeded(cwd: string): void {
   try {
     mkdirSync(cwd, { recursive: true })
     const realBase = realpathSync(resolve(cwd))
-    const marker = join(realBase, MEMORY_SEED_MARKER)
-    if (existsSync(marker)) return
-    for (const name of MEMORY_FILES) {
+    // 旧路径（PIPELINE=0）播种行为与 Stage 3-5 完全一致；新路径才补种五文件
+    const plan = memoryFilesToSeed(
+      existsSync(join(realBase, MEMORY_SEED_MARKER)),
+      existsSync(join(realBase, MEMORY_SEED_MARKER_V2)),
+      !PIPELINE,
+    )
+    if (!plan.files.length) return
+    for (const name of plan.files) {
       const target = join(realBase, name)
       if (existsSync(target)) continue
       try {
         writeFileSync(target, MEMORY_TEMPLATES[name], { encoding: 'utf8', mode: 0o644, flag: 'wx' })
       } catch { /* ignore */ }
     }
-    try {
-      writeFileSync(marker, `seeded_at=${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
-    } catch { /* ignore */ }
+    const stamp = `seeded_at=${new Date().toISOString()}\n`
+    if (plan.writeV1) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* ignore */ }
+    }
+    if (plan.writeV2) {
+      try {
+        writeFileSync(join(realBase, MEMORY_SEED_MARKER_V2), stamp, { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+      } catch { /* ignore */ }
+    }
   } catch { /* ignore */ }
 }
+
+const LEGACY_MEMORY_FILES: readonly MemoryFileName[] = ['SOUL.md', 'USER.md', 'MEMORY.md'] as const
 
 function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
   if (!cwd || !existsSync(cwd)) return ''
@@ -66,7 +83,7 @@ function readMemoryBlock(cwd: string, mode: 'main' | 'side_ondemand'): string {
     return ''
   }
   const sections: string[] = []
-  for (const name of MEMORY_FILES) {
+  for (const name of LEGACY_MEMORY_FILES) {
     const candidate = join(realBase, name)
     try {
       if (!existsSync(candidate)) continue

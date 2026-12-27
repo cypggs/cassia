@@ -600,7 +600,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
   agent.approvalGuardReady = false
   agent.approvalGuardBroken = false
   if (agent.opts.sharedSandbox && memoryEnabled) {
-    seedMemoryTemplatesIfNeeded(agent.cwd)
+    // 旧路径播种保持 Stage 3-5 三文件；新流水线才补种 IDENTITY/AGENTS
+    seedMemoryTemplatesIfNeeded(agent.cwd, !promptPipeline)
   }
 
   // 扩展加载顺序严格：approval-guard 排第一（最先拦截 tool_call，在拿文件锁和执行之前）
