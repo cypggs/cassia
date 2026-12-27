@@ -46,30 +46,30 @@ const L1_FILES = {
 const emit = (s, ev, payload = {}) => new Promise((r) => s.emit(ev, payload, r))
 
 async function runTurn(s, sessionId, text, timeoutMs = 420_000) {
-  const events = []
+  const seen = []
+  let settled = false
+  let failed = null
   let done
-  let failed
-  const finished = new Promise((r, j) => {
-    done = r
-    failed = j
-  })
-  const onEvent = ({ event: e }) => {
-    if (e.sessionId !== sessionId) return
-    events.push(e)
-    if (e.type === 'agent_status' && e.status === 'done') done()
-    if (e.type === 'turn_failed') failed(new Error('turn_failed'))
+  const finished = new Promise((r) => (done = r))
+  const onEvent = ({ sessionId: sid, event: e }) => {
+    if (sid !== sessionId) return
+    if (e.type === 'chat' && e.sender === 'assistant') seen.push(e.content)
+    if (e.type === 'statusUpdate' && e.agentStatus !== 'running') {
+      settled = true
+      if (e.agentStatus === 'failed') failed = e.description ?? e.brief ?? 'failed'
+      setTimeout(done, 500)
+    }
   }
   s.on('event', onEvent)
-  // send_message 无 ack： fire-and-forget（与各 e2e 套件一致），随后等事件闭环
+  // send_message 无 ack：fire-and-forget（与各 e2e 套件一致），随后等事件闭环
   s.emit('send_message', { sessionId, text })
-  const timer = setTimeout(() => failed(new Error('turn timeout')), timeoutMs)
-  try {
-    await finished
-  } finally {
-    clearTimeout(timer)
-    s.off('event', onEvent)
-  }
-  return events
+  const timer = setTimeout(() => done(), timeoutMs)
+  await finished
+  clearTimeout(timer)
+  s.off('event', onEvent)
+  if (!settled) throw new Error(`turn timeout after ${timeoutMs}ms`)
+  if (failed) throw new Error(`turn failed: ${failed}`)
+  return seen.join('\n')
 }
 
 async function snapshotHome(s, sessionId) {
