@@ -280,7 +280,7 @@ if [[ -d $INSTALL_DIR/.git ]]; then
     && git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" \
     || git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote add origin "$REPO_URL"
   git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" fetch origin "$BRANCH" --prune
-  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" checkout -f -B "$BRANCH" "origin/$BRANCH"
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" checkout -f -B "$BRANCH" FETCH_HEAD
 elif [[ -e $INSTALL_DIR ]]; then
   mv "$INSTALL_DIR" "$INSTALL_DIR.bak-$(date +%s)"
   git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
