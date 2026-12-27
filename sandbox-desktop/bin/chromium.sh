@@ -16,6 +16,15 @@ H="${GEOM#*x}"; H="${H%%x*}"
 
 /opt/cassia-desktop/bin/wait-x.sh true
 
+# 清掉残留的 Chromium profile 锁（SingletonLock/Socket/Cookie）。
+# 镜像快照、卷迁移或崩溃重启会带上旧锁（记录的是构建机/前一次容器的
+# hostname+pid），Chromium 首启会弹「The profile appears to be in use by
+# another Chromium process ... on another computer (...)」阻塞对话框，
+# 等人工点「Unlock Profile and Relaunch」。supervisord 保证同一台沙箱里
+# 只有一个 chromium 实例，启动前删锁 = 自动完成 Unlock，无需人工干预。
+PROFILE_DIR=/home/user/.chromium
+rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonSocket" "$PROFILE_DIR/SingletonCookie"
+
 exec /usr/bin/chromium \
   --no-sandbox \
   --test-type \

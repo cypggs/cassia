@@ -65,6 +65,7 @@ SOCKET_URL=https://cassiatest.cypggs.com node scripts/e2e-local-sandbox.mjs
 - 聊天历史、Spaces 和定时任务仍用同一数据库。磁盘文件、附件、记忆文件、浏览器状态和进程不会跨环境复制。依赖旧文件的自动任务需要单独核对。切回云端会停止本地容器，保留 `cassia-home` 卷。只在本地运行期间，控制面休眠会断开会话，桌面保持运行。
 - `cassia-sandbox.service` 使用独立账号、只读根文件系统和持久化 home，限制 2 核、3 GiB、512 个进程。宿主机代码目录、密钥目录和容器管理套接字均未挂入。home 卷没有独立硬盘限额，需监控可用空间。
 - 只发布 `127.0.0.1` 的 18330（runtime）、49983（envd）、15901（VNC）。仅允许 root 和控制面账号连接。独立 nftables 表限制沙箱账号向宿主机、私网和链路本地地址发起连接。若重载防火墙清空规则，重启沙箱并核对 `sudo nft list table inet cassia_sandbox`。模型请求仍需出网。控制面与 runtime 的令牌由安装脚本生成，保存在仅 root 可读的 `/etc/cassia-sandbox/runtime.env`。
+- **首启浏览器弹「profile in use by another computer」**（旧镜像残留 Chromium SingletonLock，等人工点 Unlock Profile and Relaunch）：已在 `sandbox-desktop/bin/chromium.sh` 启动前自动清除 SingletonLock/SingletonSocket/SingletonCookie，本地镜像 ≥ 2026-12-27 重建版与后续 AGS/E2B 镜像构建均包含。回归测试见 `sandbox-ags/test.sh` 末尾「stale-lock first boot」。
 
 ## 广州测试站实测 · 2026-12-27
 
