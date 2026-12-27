@@ -279,8 +279,8 @@ if [[ -d $INSTALL_DIR/.git ]]; then
   git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote get-url origin >/dev/null 2>&1 \
     && git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" \
     || git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote add origin "$REPO_URL"
-  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" fetch origin "$BRANCH" --prune
-  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" checkout -f -B "$BRANCH" FETCH_HEAD
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" fetch --no-tags --force origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" < /dev/null
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" checkout -f -B "$BRANCH" FETCH_HEAD < /dev/null
 elif [[ -e $INSTALL_DIR ]]; then
   mv "$INSTALL_DIR" "$INSTALL_DIR.bak-$(date +%s)"
   git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
@@ -324,7 +324,7 @@ rm -f "$tmp_env"
 chown -R "$APP_USER:$APP_GROUP" "$INSTALL_DIR"
 
 ENV_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
-run_as_app() { runuser -u "$APP_USER" -- env HOME="$APP_HOME" PATH="$ENV_PATH" bash -c "cd '$INSTALL_DIR' && $*"; }
+run_as_app() { runuser -u "$APP_USER" -- env HOME="$APP_HOME" PATH="$ENV_PATH" bash -c "cd '$INSTALL_DIR' && $*" < /dev/null; }
 
 log '安装依赖（pnpm install）…'
 run_as_app 'pnpm install --frozen-lockfile'
