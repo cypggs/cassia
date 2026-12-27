@@ -121,3 +121,8 @@ L0 宪法 ──→ L1 五文件 ──→ 能力目录 ──→ L2 动态层�
 - 剩余债：prompt_get 依赖 runtime 在线（离线时查看器回退"摘要来自缓存"）；
   L2 暂无跨轮记忆检索（记忆文件即检索，向量后置）；能力目录为平台能力清单，
   pi skills 目录（--no-skills 现状）未接入。
+- **health 暴露口径**：`promptPipeline:true` 等特性位只在 socket 控制面内部
+  health（`http://127.0.0.1:4000/healthz`，systemd 内部使用）可见；公网
+  `https://cassia.cypggs.com/healthz` 走 Caddy → Next.js，返回 404 页属预期
+  （web 层无此路由）。复现特性口径请 SSH 到生产机查内部 health，或看
+  `server_features` 推送（socket.io 连接即下发）。
