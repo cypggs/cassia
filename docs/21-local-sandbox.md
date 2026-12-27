@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/cypggs/cassia/main/deploy/install.s
 sudo APP_USER="$USER" bash deploy/install.sh
 ```
 
-脚本支持 `APP_USER`、`INSTALL_DIR`、`PUBLIC_URL`、`DOMAIN`、`HTTP_PORT`、`WEB_PORT`、`SOCKET_PORT`、`SKIP_CADDY`、`SBX_HOME` 等环境变量覆盖。其中 `SBX_HOME` 可指定沙箱账号 `cassia-sbx` 的 home 位置（例如 `/data/cassia-sbx`），适合系统盘较小、需要把镜像层与 `cassia-home` 卷放到数据盘的机器（如 instabox）。
+脚本支持 `APP_USER`、`INSTALL_DIR`、`PUBLIC_URL`、`DOMAIN`、`HTTP_PORT`、`WEB_PORT`、`SOCKET_PORT`、`SKIP_CADDY`、`SBX_HOME` 等环境变量覆盖。其中 `SBX_HOME` 可指定沙箱账号 `cassia-sbx` 的 home 位置（例如 `/data/cassia-sbx`），适合系统盘较小、需要把镜像层与 `cassia-home` 卷放到数据盘的机器（如 instabox）。镜像导入的临时解包目录也在 `$SBX_HOME/.tmp`，不会挤占 `/var/tmp` 所在系统盘；但首次用 Docker 在本机构建镜像时构建缓存仍在 Docker 数据目录（通常在 `/`），系统盘建议预留 6 GB 以上空闲，或用 `docker save` 归档后通过 `SANDBOX_IMAGE_ARCHIVE` 导入。
 
 ## 手动分步安装
 

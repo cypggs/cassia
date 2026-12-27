@@ -40,7 +40,7 @@ die()  { printf '\033[1;31m[cassia-install] 错误：%s\033[0m\n' "$*" >&2; exit
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die '请用 root 运行：sudo bash deploy/install.sh（或 curl ... | sudo bash）'
 # 若从仓库目录内直接执行，先复制到 /tmp 再跑，避免脚本自己 git checkout 覆盖正在读取的文件。
-if [[ -z ${CASSIA_INSTALL_REEXEC:-} && -f ${BASH_SOURCE[0]} ]]; then
+if [[ -z ${CASSIA_INSTALL_REEXEC:-} && -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]:-} ]]; then
   _self=$(readlink -f "${BASH_SOURCE[0]}")
   _tmp=$(mktemp /tmp/cassia-install-XXXXXX.sh)
   cp "$_self" "$_tmp" && chmod 700 "$_tmp"
