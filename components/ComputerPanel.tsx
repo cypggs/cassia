@@ -49,6 +49,8 @@ export interface LogsOps {
 export interface PromptOps {
   promptPipelineEnabled?: boolean
   loadPromptAssembly: (sessionId: string) => Promise<PromptAssemblyViewModel | null>
+  upgradeSandbox?: (sessionId: string) => Promise<{ ok: boolean; error?: string } | null>
+  rollbackSandbox?: (sessionId: string) => Promise<{ ok: boolean; error?: string } | null>
   listMemoryVersions: (name: MemoryFileName) => Promise<{ ok: boolean; versions?: MemoryVersionMeta[]; error?: string }>
   readMemoryVersion: (name: MemoryFileName, versionId: string) => Promise<{ ok: boolean; content?: string; error?: string }>
   rollbackMemoryVersion: (name: MemoryFileName, versionId: string) => Promise<{ ok: boolean; error?: string }>
@@ -103,6 +105,8 @@ export function ComputerPanel({
   loadLogs,
   promptPipelineEnabled,
   loadPromptAssembly,
+  upgradeSandbox,
+  rollbackSandbox,
   listMemoryVersions,
   readMemoryVersion,
   rollbackMemoryVersion,
@@ -273,6 +277,8 @@ export function ComputerPanel({
               sessionId={sessionId}
               pipelineEnabled={promptPipelineEnabled}
               onLoad={loadPromptAssembly}
+              onUpgrade={upgradeSandbox}
+              onRollback={rollbackSandbox}
             />
           </div>
         )}

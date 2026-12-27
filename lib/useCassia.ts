@@ -817,6 +817,33 @@ export function useCassia() {
     [],
   )
 
+  // ── Stage 7：存量沙箱一键升级 / 回滚（Prompt 查看器旧 runtime 提示的入口） ──
+  const upgradeSandbox = useCallback(
+    (sid: string): Promise<{ ok: boolean; error?: string } | null> => {
+      const s = socketRef.current
+      if (!s || !sid) return Promise.resolve(null)
+      return new Promise((resolve) => {
+        s.emit('sandbox_upgrade', { sessionId: sid }, (res: { ok: boolean; error?: string }) =>
+          resolve(res ?? { ok: false, error: t('error.network') }),
+        )
+      })
+    },
+    [t],
+  )
+
+  const rollbackSandbox = useCallback(
+    (sid: string): Promise<{ ok: boolean; error?: string } | null> => {
+      const s = socketRef.current
+      if (!s || !sid) return Promise.resolve(null)
+      return new Promise((resolve) => {
+        s.emit('sandbox_rollback', { sessionId: sid }, (res: { ok: boolean; error?: string }) =>
+          resolve(res ?? { ok: false, error: t('error.network') }),
+        )
+      })
+    },
+    [t],
+  )
+
   // ── Stage 6：L1 文件版本历史与回滚 ───────────────────────────────────
   const listMemoryVersions = useCallback(
     (name: MemoryFileName): Promise<{ ok: boolean; versions?: MemoryFileVersionMeta[]; error?: string }> => {
@@ -1088,7 +1115,7 @@ export function useCassia() {
     newSession, openSession, send, steer, abort, upload,
     decideApproval, refreshApprovals,
     loadMemoryFiles, saveMemoryFile, deleteMemoryFile, resetMemoryFile,
-    loadPromptAssembly, listMemoryVersions, readMemoryVersion, rollbackMemoryVersion,
+    loadPromptAssembly, upgradeSandbox, rollbackSandbox, listMemoryVersions, readMemoryVersion, rollbackMemoryVersion,
     loadSpaces, openSpace, closeSpace, refreshActiveSpace, createSpace, deleteSpace, submitSpaceAction, patchSpaceData,
     loadSchedules, createSchedule, updateSchedule, deleteSchedule, runScheduleNow,
     renameSession, togglePin, archiveSession, deleteSession,
