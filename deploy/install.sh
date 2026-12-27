@@ -270,16 +270,17 @@ fi
 # ── 3. 拉取代码、写 .env.production、构建前端 ──────────────────────
 log "同步代码到 $INSTALL_DIR（$BRANCH）…"
 if [[ -d $INSTALL_DIR/.git ]]; then
-  if ! git -C "$INSTALL_DIR" diff --quiet 2>/dev/null; then
+  GIT_SAFE=(-c "safe.directory=$INSTALL_DIR")
+  if ! git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" diff --quiet 2>/dev/null; then
     backup="/root/cassia-local-changes-$(date +%Y%m%d%H%M%S).patch"
-    git -C "$INSTALL_DIR" diff > "$backup" || true
+    git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" diff > "$backup" || true
     warn "已有本地改动已备份到 $backup"
   fi
-  git -C "$INSTALL_DIR" remote get-url origin >/dev/null 2>&1 \
-    && git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" \
-    || git -C "$INSTALL_DIR" remote add origin "$REPO_URL"
-  git -C "$INSTALL_DIR" fetch origin "$BRANCH" --prune
-  git -C "$INSTALL_DIR" checkout -f -B "$BRANCH" "origin/$BRANCH"
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote get-url origin >/dev/null 2>&1 \
+    && git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" \
+    || git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" remote add origin "$REPO_URL"
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" fetch origin "$BRANCH" --prune
+  git "${GIT_SAFE[@]}" -C "$INSTALL_DIR" checkout -f -B "$BRANCH" "origin/$BRANCH"
 elif [[ -e $INSTALL_DIR ]]; then
   mv "$INSTALL_DIR" "$INSTALL_DIR.bak-$(date +%s)"
   git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
