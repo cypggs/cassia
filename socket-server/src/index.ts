@@ -73,6 +73,7 @@ import {
   isSpacesEnabled,
   isSteerControlPlane,
   userSandboxKey,
+  type UserSandboxRecord,
 } from './store.js'
 import { createCommercial, type Commercial } from './commercial/index.js'
 import { compactHistory } from './compact.js'
@@ -101,6 +102,12 @@ const SPACES_ENABLED = isSpacesEnabled()
 const SCHEDULER_ENABLED = isSchedulerEnabled()
 const BROWSER_GUARD = isBrowserGuard()
 const PROMPT_PIPELINE_ENABLED = isPromptPipeline()
+/** Stage 7：当前沙箱镜像标识（AGS 镜像 tag）。新建沙箱落库 image_tag，存量/异 tag = 旧 runtime 可升级；未配 = 按镜像判旧关闭 */
+const CURRENT_IMAGE_TAG = process.env.SANDBOX_IMAGE_TAG?.trim() || undefined
+/** Stage 7：存量沙箱一键升级总开关（SANDBOX_UPGRADE=0 关闭，立即停入口） */
+const SANDBOX_UPGRADE_ENABLED = !['0', 'false', 'off', 'no'].includes(
+  (process.env.SANDBOX_UPGRADE ?? '1').toLowerCase(),
+)
 const APPROVAL_TIMEOUT_MS = Math.max(
   3_000,
   Number(process.env.APPROVAL_TIMEOUT_MS ?? DEFAULT_APPROVAL_TIMEOUT_MS),
@@ -382,6 +389,8 @@ const http = createServer((req, res) => {
         spaces: SPACES_ENABLED,
         scheduler: SCHEDULER_ENABLED,
         promptPipeline: PROMPT_PIPELINE_ENABLED,
+        sandboxUpgrade: SANDBOX_UPGRADE_ENABLED,
+        currentImageTag: CURRENT_IMAGE_TAG,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
       }))
     })
@@ -1387,6 +1396,7 @@ async function ensureUserSandbox(
       userId: realUserId,
       status: 'starting',
       template: process.env.AGENT_RUNTIME_URL ? 'local' : (process.env.E2B_TEMPLATE ?? 'cassia-lite'),
+      imageTag: CURRENT_IMAGE_TAG,
       now,
     })
 
@@ -1433,6 +1443,185 @@ async function ensureUserSandbox(
   try {
     const userLive = await task
     return { userLive, freshlyActive: true }
+  } finally {
+    userProvisioning.delete(userKey)
+  }
+}
+
+// ── Stage 7：存量沙箱一键升级 / 回滚（CAS-286） ─────────────────────────
+
+/**
+ * 旧 runtime 判定（镜像粒度）。
+ *   - 未配 SANDBOX_IMAGE_TAG：判定关闭（恒 false），避免新建沙箱被误标旧；
+ *   - 配了：image_tag 为 NULL（Stage 7 之前的存量行）或 ≠ 当前值 = 旧，可升级。
+ */
+function isLegacyImageTag(rec: UserSandboxRecord | undefined): boolean {
+  if (!CURRENT_IMAGE_TAG || !rec) return false
+  return rec.imageTag !== CURRENT_IMAGE_TAG
+}
+
+/** 把 src 沙箱用户可见文件（含 L1 五文件，隐藏目录跳过）逐份复制到 dst，返回份数 */
+async function copySandboxFiles(src: RuntimeHandle, dst: RuntimeHandle): Promise<number> {
+  const files = await src.listFiles()
+  let copied = 0
+  for (const f of files) {
+    const data = await src.readFile(f.path)
+    await dst.writeFile(f.path, data)
+    copied++
+  }
+  return copied
+}
+
+/**
+ * 换绑用户共享沙箱（升级或回滚），全程不丢用户数据：
+ *   1. 源沙箱（运行中/休眠先唤醒）只读列出 + 读取文件；
+ *   2. 目标沙箱新建（upgrade，当前镜像）或接回（rollback，legacy_sandbox_id 指向的暂停实例）；
+ *   3. 逐份复制 → 换绑内存 handle 与各 session bridge → 落库（旧 id 存 legacy_sandbox_id，暂停保留不删）；
+ *   4. 任何一步失败：杀掉/丢弃目标沙箱，源沙箱与用户绑定原样不动。
+ * 串行化：整段包进 userProvisioning（与 ensureUserSandbox 互斥）。
+ */
+async function swapUserSandbox(input: {
+  userKey: string
+  userId: string | undefined
+  triggerSessionId: string
+  direction: 'upgrade' | 'rollback'
+}): Promise<{ ok: boolean; error?: string; fromSandboxId?: string; toSandboxId?: string; filesCopied?: number }> {
+  const { userKey, userId, triggerSessionId, direction } = input
+  const fail = (error: string) => ({ ok: false as const, error })
+  if (!SHARED_SANDBOX) return fail('共享沙箱模式未开启，无升级对象')
+  if (!SANDBOX_UPGRADE_ENABLED) return fail('沙箱升级功能已关闭（SANDBOX_UPGRADE=0）')
+  if (process.env.AGENT_RUNTIME_URL) return fail('本机 runtime 模式不支持沙箱升级')
+
+  const inflight = userProvisioning.get(userKey)
+  if (inflight) return fail('沙箱正在准备中，稍后再试')
+
+  const task = (async () => {
+    const u = userSandboxes.get(userKey)
+    if (!u) return fail('计算环境未运行：先在会话里发一条消息唤醒，再升级')
+    if (u.runningSessions.size > 0 || u.backgroundWorkers.size > 0) {
+      return fail('有任务正在运行，等它完成后再升级')
+    }
+    const rec = await store.getUserSandbox(userId)
+    const fromHandle = u.handle
+    const fromId = fromHandle.sandboxId
+
+    let toHandle: RuntimeHandle
+    if (direction === 'upgrade') {
+      if (!isLegacyImageTag(rec)) return fail('当前计算环境已是最新版本，无需升级')
+      emit(triggerSessionId, systemEvent('正在用最新镜像准备新的计算环境（保留你的全部文件）…'))
+      try {
+        toHandle = await provision({
+          model: MODEL,
+          sessionId: triggerSessionId,
+          sharedSandbox: true,
+          userId,
+        })
+      } catch (e) {
+        return fail(`新环境创建失败：${e instanceof Error ? e.message : String(e)}`)
+      }
+    } else {
+      const legacyId = rec?.legacySandboxId
+      if (!legacyId) return fail('没有可回滚的旧计算环境')
+      emit(triggerSessionId, systemEvent('正在恢复升级前的计算环境…'))
+      try {
+        toHandle = await reconnect(legacyId, triggerSessionId, MODEL, {
+          sharedSandbox: true,
+          template: rec?.template ?? u.template,
+        })
+      } catch (e) {
+        return fail(`旧环境恢复失败：${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+
+    // 源沙箱必须可读：休眠（AGS 已暂停）先唤醒，失败即中止（目标沙箱已建则回收）
+    try {
+      if (u.dormant) {
+        await fromHandle.resume()
+        u.dormant = false
+      }
+      const healthUrl = fromHandle.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '/healthz')
+      const hr = await fetch(healthUrl, {
+        headers: fromHandle.headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => undefined)
+      if (!hr?.ok) throw new Error('源沙箱健康检查未通过')
+    } catch (e) {
+      if (direction === 'upgrade') await toHandle.kill().catch(() => {})
+      return fail(`源沙箱暂不可读（${e instanceof Error ? e.message : String(e)}），未做任何改动`)
+    }
+
+    emit(triggerSessionId, systemEvent('正在迁移你的文件到新环境…'))
+    let filesCopied: number
+    try {
+      filesCopied = await copySandboxFiles(fromHandle, toHandle)
+    } catch (e) {
+      if (direction === 'upgrade') await toHandle.kill().catch(() => {})
+      return fail(`文件迁移失败（${e instanceof Error ? e.message : String(e)}），原环境未做任何改动`)
+    }
+
+    // 结算旧沙箱本轮时长（计费不断档），随后换绑
+    await flushUserRuntime(u, 'stopped')
+    const now = Date.now()
+    const prevHandle = u.handle
+    u.handle = toHandle
+    u.template = toHandle.template
+    u.createdAt = now
+    u.runtimeFlushedAt = now
+    u.lastActive = now
+    u.disconnectedAt = u.clientSockets.size === 0 ? now : undefined
+    for (const sid of u.sessions) {
+      const sr = sessionRuntimes.get(sid)
+      if (sr && sr.sandbox === u) {
+        sr.bridge?.close()
+        sr.bridge = null
+      }
+    }
+    u.screen?.close()
+    u.screen = undefined
+    ensureUserScreen(u)
+    try {
+      await store.upsertUserSandbox({
+        userId,
+        sandboxId: toHandle.sandboxId,
+        status: 'running',
+        template: toHandle.template,
+        // 升级 → 打上当前镜像标识；回滚 → 旧沙箱无当前镜像标识，清空回「旧」语义
+        imageTag: direction === 'upgrade' ? (CURRENT_IMAGE_TAG ?? null) : null,
+        legacySandboxId: prevHandle.sandboxId,
+        upgradedAt: now,
+        resetActiveSince: true,
+        now,
+      })
+    } catch (e) {
+      // 落库失败：尽力把内存换绑撤回原句柄
+      u.handle = prevHandle
+      for (const sid of u.sessions) {
+        const sr = sessionRuntimes.get(sid)
+        if (sr && sr.sandbox === u && !sr.bridge) sr.bridge = null
+      }
+      return fail(`绑定更新失败（${e instanceof Error ? e.message : String(e)}），已恢复原状`)
+    }
+
+    // 旧沙箱暂停保留（回滚目标），不杀
+    void prevHandle.pause?.().catch(() =>
+      console.warn(`[user:${userKey}] 旧沙箱 ${prevHandle.sandboxId} 暂停失败，实例仍受超时限制`),
+    )
+
+    const targets = new Set([...u.sessions, ...joinedSessionsForUser(userKey), triggerSessionId])
+    announceSharedRunning(u, targets)
+    for (const sid of targets) {
+      emit(sid, systemEvent(direction === 'upgrade'
+        ? `计算环境已升级到最新版本，${filesCopied} 个文件已迁移，一切如初`
+        : `已回滚到升级前的计算环境，${filesCopied} 个文件已迁回`))
+    }
+    console.log(`[user:${userKey}] sandbox ${direction}: ${fromId} -> ${toHandle.sandboxId}, files=${filesCopied}`)
+    return { ok: true, fromSandboxId: fromId, toSandboxId: toHandle.sandboxId, filesCopied }
+  })()
+
+  userProvisioning.set(userKey, task)
+  try {
+    return await task
   } finally {
     userProvisioning.delete(userKey)
   }
@@ -2768,6 +2957,20 @@ io.on('connection', (socket) => {
       })
       if (!snap.ok || !snap.report) {
         const cached = lastPromptAssembly.get(sessionId)
+        // Stage 7：prompt_get 超时且用户沙箱是旧镜像 = 旧 runtime 无此能力，
+        // 给 UI 明确「可升级」信号，替代含糊的超时提示。
+        if (snap.error?.includes('超时')) {
+          const rec = await store.getUserSandbox(userId)
+          if (isLegacyImageTag(rec)) {
+            return ack?.({
+              ok: false,
+              code: 'LEGACY_RUNTIME',
+              error: '当前计算环境的 runtime 版本较旧，不支持 Prompt 查看器。可以一键升级到最新环境，文件与记忆全部保留。',
+              upgradeAvailable: SANDBOX_UPGRADE_ENABLED,
+              ...(cached ? { report: cached, cached: true } : {}),
+            })
+          }
+        }
         return ack?.({
           ok: false,
           error: snap.error ?? '组装结果不可用',
@@ -2777,6 +2980,43 @@ io.on('connection', (socket) => {
       lastPromptAssembly.set(sessionId, snap.report)
       // runtime 已脱敏一次，控制面再脱敏一次双保险
       ack?.({ ok: true, report: snap.report, text: sanitizeForDisplay(snap.text ?? '') })
+    },
+  )
+
+  // ── Stage 7：存量沙箱一键升级 / 回滚（CAS-286） ────────────────────
+  socket.on(
+    'sandbox_upgrade',
+    async (p: { sessionId?: string }, ack?: (r: unknown) => void) => {
+      const sessionId = String(p?.sessionId ?? '')
+      if (!sessionId || !(await commercial.owns(userId, sessionId))) {
+        return ack?.({ ok: false, error: '会话不存在' })
+      }
+      const owner = await store.sessionOwner(sessionId)
+      const result = await swapUserSandbox({
+        userKey: userSandboxKey(owner),
+        userId: owner ?? undefined,
+        triggerSessionId: sessionId,
+        direction: 'upgrade',
+      })
+      ack?.(result)
+    },
+  )
+
+  socket.on(
+    'sandbox_rollback',
+    async (p: { sessionId?: string }, ack?: (r: unknown) => void) => {
+      const sessionId = String(p?.sessionId ?? '')
+      if (!sessionId || !(await commercial.owns(userId, sessionId))) {
+        return ack?.({ ok: false, error: '会话不存在' })
+      }
+      const owner = await store.sessionOwner(sessionId)
+      const result = await swapUserSandbox({
+        userKey: userSandboxKey(owner),
+        userId: owner ?? undefined,
+        triggerSessionId: sessionId,
+        direction: 'rollback',
+      })
+      ack?.(result)
     },
   )
 
