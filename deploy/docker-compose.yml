@@ -50,7 +50,8 @@ services:
       dockerfile: Dockerfile
     env_file: ../.env
     environment:
-      # 服务器模式必须走 E2B：即便 .env 里留着本地开发的 AGENT_RUNTIME_URL 也强制清空
+      # Compose 面向云端 E2B 沙箱（local 模式请用 deploy/install.sh 走宿主机 systemd）
+      SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-cloud}
       AGENT_RUNTIME_URL: ""
       DB_PATH: /data/cassia.db
     volumes:
@@ -90,16 +91,8 @@ configs:
     # http://公网IP = 纯 HTTP 也能跑
     content: |
       ${CADDY_ADDRESS:?设置 CADDY_ADDRESS：your-domain.com（自动 HTTPS）或 http://公网IP} {
-        handle /socket.io/* {
-          reverse_proxy socket:4000
-        }
-        handle /sessions/* {
-          reverse_proxy socket:4000
-        }
-        handle /deploy {
-          reverse_proxy socket:4000
-        }
-        handle /switch-template {
+        @cassiaSocket path /socket.io/* /sessions/* /spaces /spaces/* /schedules /schedules/* /deploy /switch-template
+        handle @cassiaSocket {
           reverse_proxy socket:4000
         }
         handle {

@@ -38,6 +38,7 @@ import {
   isSharedSandbox,
   parseSearchTerms,
   storedSandboxId,
+  sandboxRowKey,
   userSandboxKey,
   type CreateScheduledTaskInput,
   type CreateSpaceInput,
@@ -439,7 +440,7 @@ export class SqliteStore implements Store {
     const now = Date.now()
 
     for (const g of groups) {
-      const key = userSandboxKey(g.user_id)
+      const key = sandboxRowKey(g.user_id)
       const existing = this.db
         .prepare('SELECT id FROM user_sandboxes WHERE id = ?')
         .get(key) as unknown as { id: string } | undefined
@@ -575,7 +576,7 @@ export class SqliteStore implements Store {
   }
 
   private ensureUserSandboxRowSync(userId?: string | null, now = Date.now()): string {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     const realUserId = userId?.trim() || null
     this.db
       .prepare(
@@ -1006,7 +1007,7 @@ export class SqliteStore implements Store {
   // ── 一用户一沙箱（user_sandboxes） ──
 
   async getUserSandbox(userId?: string | null): Promise<UserSandboxRecord | undefined> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     const row = this.db
       .prepare('SELECT * FROM user_sandboxes WHERE id = ?')
       .get(key) as unknown as UserSandboxRow | undefined
@@ -1015,7 +1016,7 @@ export class SqliteStore implements Store {
 
   async upsertUserSandbox(input: UpsertUserSandboxInput): Promise<UserSandboxRecord> {
     const now = input.now ?? Date.now()
-    const key = userSandboxKey(input.userId)
+    const key = sandboxRowKey(input.userId)
     const realUserId = input.userId?.trim() || null
 
     this.db.exec('BEGIN IMMEDIATE')
@@ -1083,7 +1084,7 @@ export class SqliteStore implements Store {
   }
 
   async touchUserSandbox(userId?: string | null, now = Date.now()): Promise<void> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     this.db.prepare('UPDATE user_sandboxes SET last_active_at = ? WHERE id = ?').run(now, key)
   }
 
@@ -1092,7 +1093,7 @@ export class SqliteStore implements Store {
     nextStatus?: SandboxStatus,
     now = Date.now(),
   ): Promise<{ prevTotalMs: number; deltaMs: number; record?: UserSandboxRecord }> {
-    const key = userSandboxKey(userId)
+    const key = sandboxRowKey(userId)
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const row = this.db

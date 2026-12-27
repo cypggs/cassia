@@ -6,6 +6,7 @@ next-env.d.ts
 .env.local
 .env.production
 .env.ags
+.env.secrets
 .DS_Store
 .workspace/
 

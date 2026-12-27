@@ -1,0 +1,31 @@
+[Unit]
+Description=Cassia single-user desktop (rootless Podman)
+Requires=user@@UID@.service
+After=user@@UID@.service network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=cassia-sbx
+WorkingDirectory=~
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+EnvironmentFile=/etc/cassia-sandbox/runtime.env
+Delegate=yes
+ExecStartPre=+/usr/sbin/nft -f /etc/cassia-sandbox/guard.nft
+ExecStart=/usr/bin/podman run --name cassia-desktop --replace --rm --pull=never \
+  --network=slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns=119.29.29.29 --http-proxy=false \
+  -p 127.0.0.1:18330:8330 -p 127.0.0.1:49983:49983 -p 127.0.0.1:15901:5901 \
+  --security-opt=no-new-privileges --cap-drop=all --cap-add=chown,setuid,setgid,dac_override \
+  --memory=3g --memory-swap=3g --cpus=2 --pids-limit=512 --read-only \
+  --volume=cassia-home:/home/user --env=RUNTIME_AUTH_TOKEN --log-driver=none \
+  localhost/cassia-local:installed
+# Wait for both listeners before starting the dependent socket server at boot.
+ExecStartPost=+/usr/bin/curl --noproxy '*' --retry 12 --retry-delay 1 --retry-all-errors -fs --max-time 3 -o /dev/null http://127.0.0.1:18330/healthz
+ExecStartPost=+/usr/bin/curl --noproxy '*' --retry 12 --retry-delay 1 --retry-all-errors -fs --max-time 3 -o /dev/null http://127.0.0.1:49983/health
+ExecStop=/usr/bin/podman stop -t 10 cassia-desktop
+Restart=always
+RestartSec=5
+StandardOutput=null
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

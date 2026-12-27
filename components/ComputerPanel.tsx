@@ -29,7 +29,9 @@ import { PromptView, type PromptAssemblyViewModel } from './PromptPanel'
  * 画面排第一个：看到 Agent 亲手操作浏览器是这个产品最直观的情绪价值。
  */
 
-type Tab = 'screen' | 'terminal' | 'console' | 'files' | 'memory' | 'audit' | 'logs' | 'cost' | 'vault' | 'prompt'
+const primaryTabs = ['screen', 'terminal', 'console', 'files'] as const
+const extraTabs = ['prompt', 'memory', 'audit', 'logs', 'cost', 'vault'] as const
+type Tab = typeof primaryTabs[number] | typeof extraTabs[number]
 
 export interface ConsoleOps {
   subscribeConsole: (onData: (data: string) => void, onExit?: () => void) => () => void
@@ -90,6 +92,7 @@ export function ComputerPanel({
   sandboxShared,
   stickySharedSandbox,
   onClose,
+  onCollapse,
   memoryFilesEnabled,
   approvalGateEnabled,
   memoryFiles,
@@ -123,9 +126,50 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
+  onCollapse(): void
 } & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps & PromptOps) {
   const { t } = useI18n()
-  const [tab, setTab] = useState<Tab>('screen')
+  const [selected, setTab] = useState<Tab>('screen')
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreRef = useRef<HTMLDivElement>(null)
+  const moreButton = useRef<HTMLButtonElement>(null)
+  const enabled = (key: Tab) => {
+    if (key === 'prompt') return promptPipelineEnabled !== false
+    if (key === 'memory') return memoryFilesEnabled !== false
+    if (key === 'audit') return approvalGateEnabled !== false
+    return true
+  }
+  const tab = enabled(selected) ? selected : 'screen'
+  const extraActive = extraTabs.some((key) => key === tab)
+  const pending = enabled('audit') && pendingApprovalCount > 0
+  const moreLabel = extraActive ? t(`tab.${tab}`) : t('tab.more')
+
+  useEffect(() => {
+    if (!moreOpen) return
+    const dismiss = (e: Event) => {
+      if (!moreRef.current?.contains(e.target as Node)) setMoreOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      setMoreOpen(false)
+      moreButton.current?.focus()
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [moreOpen])
+
+  const selectExtra = (key: Tab) => {
+    setTab(key)
+    setMoreOpen(false)
+    moreButton.current?.focus()
+    if (key === 'audit') refreshApprovals(false)
+  }
   const eventSandbox = lastSandboxUpdate(events)
   const isShared = eventSandbox?.shared ?? sandboxShared ?? stickySharedSandbox?.shared ?? false
   // 共享沙箱模式下切换 session 时 events 短暂清空等待 join_session ack，
@@ -133,78 +177,52 @@ export function ComputerPanel({
   const sandbox = eventSandbox ?? (isShared ? stickySharedSandbox ?? undefined : undefined)
 
   return (
-    <div className="panel computer">
+    <div className="panel computer" id="computer-panel">
       <div className="panel-head">
         <div className="tabs">
-          {promptPipelineEnabled !== false && (
+          {primaryTabs.map((key) => (
             <button
-              className={tab === 'prompt' ? 'tab on' : 'tab'}
-              data-tab="prompt"
-              onClick={() => setTab('prompt')}
+              key={key}
+              className={tab === key ? 'tab on' : 'tab'}
+              data-tab={key}
+              aria-pressed={tab === key}
+              onClick={() => setTab(key)}
             >
-              {t('tab.prompt')}
+              {t(`tab.${key}`)}
             </button>
-          )}
-          <button className={tab === 'screen' ? 'tab on' : 'tab'} data-tab="screen" onClick={() => setTab('screen')}>
-            {t('tab.screen')}
-          </button>
-          <button className={tab === 'terminal' ? 'tab on' : 'tab'} data-tab="terminal" onClick={() => setTab('terminal')}>
-            {t('tab.terminal')}
-          </button>
-          <button className={tab === 'console' ? 'tab on' : 'tab'} data-tab="console" onClick={() => setTab('console')}>
-            {t('tab.console')}
-          </button>
-          <button className={tab === 'files' ? 'tab on' : 'tab'} data-tab="files" onClick={() => setTab('files')}>
-            {t('tab.files')}
-          </button>
-          {memoryFilesEnabled !== false && (
-            <button className={tab === 'memory' ? 'tab on' : 'tab'} data-tab="memory" onClick={() => setTab('memory')}>
-              {t('tab.memory')}
-            </button>
-          )}
-          {approvalGateEnabled !== false && (
-            <button
-              className={tab === 'audit' ? 'tab on' : 'tab'}
-              data-tab="audit"
-              onClick={() => {
-                setTab('audit')
-                refreshApprovals(false)
-              }}
-            >
-              {t('tab.audit')}
-              {pendingApprovalCount > 0 && <span className="tab-badge">{pendingApprovalCount}</span>}
-            </button>
-          )}
+          ))}
+        </div>
+        <div className="pc-more" ref={moreRef}>
           <button
-            className={tab === 'logs' ? 'tab on' : 'tab'}
-            data-tab="logs"
-            onClick={() => {
-              setTab('logs')
-              if (sessionId) void loadLogs(sessionId)
-            }}
+            ref={moreButton}
+            className={extraActive || moreOpen ? 'tab pc-more-toggle on' : 'tab pc-more-toggle'}
+            aria-expanded={moreOpen}
+            aria-controls="computer-extras"
+            aria-label={extraActive ? t('tab.more') + ' · ' + moreLabel : moreLabel}
+            title={moreLabel}
+            onClick={() => setMoreOpen((open) => !open)}
           >
-            {t('tab.logs')}
+            <span className="pc-more-label">{moreLabel}</span>
+            <span className="pc-more-icon" aria-hidden="true">•••</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="m3 4.5 3 3 3-3" stroke="currentColor" strokeWidth="1.5" fill="none" />
+            </svg>
+            {pending && <span className="tab-badge">{pendingApprovalCount}</span>}
           </button>
-          <button
-            className={tab === 'cost' ? 'tab on' : 'tab'}
-            data-tab="cost"
-            onClick={() => {
-              setTab('cost')
-              void loadUsageSummary()
-            }}
-          >
-            {t('tab.cost')}
-          </button>
-          <button
-            className={tab === 'vault' ? 'tab on' : 'tab'}
-            data-tab="vault"
-            onClick={() => {
-              setTab('vault')
-              void loadVault()
-            }}
-          >
-            {t('tab.vault')}
-          </button>
+          <div id="computer-extras" className="pc-more-list" hidden={!moreOpen}>
+            {extraTabs.filter(enabled).map((key) => (
+              <button
+                key={key}
+                data-tab={key}
+                aria-pressed={tab === key}
+                onClick={() => selectExtra(key)}
+              >
+                {t(`tab.${key}`)}
+                {key === 'audit' && pending && <span className="tab-badge">{pendingApprovalCount}</span>}
+                {tab === key && <span aria-hidden="true">✓</span>}
+              </button>
+            ))}
+          </div>
         </div>
         {onClose && (
           <button className="pc-close" onClick={onClose} title={t('mobile.close')}>
@@ -223,6 +241,15 @@ export function ComputerPanel({
             </span>
           )}
         </div>
+        <button
+          className="side-toggle pc-toggle"
+          aria-label={t('nav.collapseComputer')}
+          title={t('nav.collapseComputer')}
+          aria-controls="computer-panel"
+          onClick={onCollapse}
+        >
+          »
+        </button>
       </div>
 
       {/*
@@ -1178,7 +1205,7 @@ function CostView({
 }) {
   const { t, locale } = useI18n()
   useEffect(() => {
-    if (active && !summary) onRefresh()
+    if (active) onRefresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active])
 

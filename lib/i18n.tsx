@@ -129,6 +129,7 @@ const dict = {
   'timeline.plan': { en: 'Plan', zh: '任务计划' },
 
   // ── 右侧计算环境 ──
+  'tab.more': { en: 'More', zh: '更多' },
   'tab.screen': { en: 'Screen', zh: '画面' },
   'tab.terminal': { en: 'Terminal', zh: '终端' },
   'tab.console': { en: 'Console', zh: 'Console' },
@@ -303,6 +304,8 @@ const dict = {
   },
   'memory.injectWindow': { en: 'inject cap', zh: '注入上限' },
   'nav.collapse': { en: 'Collapse sidebar', zh: '收起侧边栏' },
+  'nav.collapseComputer': { en: 'Collapse computer panel', zh: '收起电脑面板' },
+  'nav.expandComputer': { en: 'Expand computer panel', zh: '展开电脑面板' },
   'nav.expand': { en: 'Expand sidebar', zh: '展开侧边栏' },
   'mobile.sessions': { en: 'Sessions', zh: '会话列表' },
   'mobile.computer': { en: 'Computer panel', zh: '电脑面板' },

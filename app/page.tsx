@@ -174,6 +174,7 @@ function Workspace({
   // 双击分隔条 removeProperty 即还原。偏好持久化在 localStorage。
   const layoutRef = useRef<HTMLElement | null>(null)
   const [sideCollapsed, setSideCollapsed] = useState(false)
+  const [rightCollapsed, setRightCollapsed] = useState(false)
   // 移动端（≤820px，规则在 globals.css 媒体查询）：单栏布局，
   // 会话列表 = 左抽屉，电脑面板 = 右抽屉，顶栏两个按钮切换
   const [mobileSide, setMobileSide] = useState(false)
@@ -189,10 +190,11 @@ function Workspace({
       if (saved.sideW) el.style.setProperty('--side-w', `${saved.sideW}px`)
       if (saved.rightW) el.style.setProperty('--right-w', `${saved.rightW}px`)
       if (saved.collapsed) setSideCollapsed(true)
+      if (saved.rightCollapsed) setRightCollapsed(true)
     } catch { /* 没存过/存坏了就用默认布局 */ }
   }, [])
 
-  const persistLayout = useCallback(() => {
+  const persistLayout = useCallback((collapsed = sideCollapsed, right = rightCollapsed) => {
     const el = layoutRef.current
     if (!el) return
     const num = (p: string) => parseInt(el.style.getPropertyValue(p)) || undefined
@@ -200,19 +202,27 @@ function Workspace({
       localStorage.setItem('cassia-layout', JSON.stringify({
         sideW: num('--side-w'),
         rightW: num('--right-w'),
-        collapsed: el.classList.contains('side-collapsed'),
+        collapsed,
+        rightCollapsed: right,
       }))
     } catch { /* 隐私模式写不进就拉倒，布局照常工作 */ }
-  }, [])
+  }, [sideCollapsed, rightCollapsed])
 
-  const toggleSide = useCallback(() => {
-    setSideCollapsed((v) => {
-      const next = !v
-      // 折叠/展开改变了中栏宽度 —— 终端要重新 fit
-      requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
-      return next
-    })
-  }, [])
+  const toggleSide = () => {
+    setSideCollapsed(!sideCollapsed)
+    persistLayout(!sideCollapsed, rightCollapsed)
+  }
+
+  const toggleRight = () => {
+    setRightCollapsed(!rightCollapsed)
+    persistLayout(sideCollapsed, !rightCollapsed)
+  }
+
+  // 折叠后保留 xterm 和 VNC 实例，展开时重新测量可用宽度。
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+    return () => cancelAnimationFrame(frame)
+  }, [sideCollapsed, rightCollapsed])
 
   /** 分隔条拖动。which='side' 拖左栏右缘；'right' 拖中栏右缘（即右栏左缘） */
   const startDrag = useCallback((which: 'side' | 'right') => {
@@ -277,7 +287,8 @@ function Workspace({
       if (e.key === 'Home') {
         el.style.removeProperty(prop)
       } else {
-        const panel = el.children[which === 'side' ? 0 : 2]
+        const panel = el.querySelector(which === 'side' ? '.panel.tasks' : '.panel.computer')
+        if (!panel) return
         const cur = Math.round(panel.getBoundingClientRect().width)
         const delta = (e.key === 'ArrowRight') === (which === 'side') ? 16 : -16
         const min = which === 'side' ? 180 : 300
@@ -461,9 +472,13 @@ function Workspace({
   return (
     <main
       ref={layoutRef}
+      onTransitionEnd={(e) => {
+        if (e.propertyName === 'grid-template-columns') window.dispatchEvent(new Event('resize'))
+      }}
       className={
         ['layout',
           sideCollapsed && 'side-collapsed',
+          rightCollapsed && 'right-collapsed',
           mobileSide && 'm-side-open',
           mobilePc && 'm-pc-open',
         ].filter(Boolean).join(' ')
@@ -705,6 +720,7 @@ function Workspace({
         )}
         <button
           className="gutter"
+          hidden={rightCollapsed}
           aria-label="Resize panels"
           role="separator"
           aria-orientation="vertical"
@@ -720,6 +736,7 @@ function Workspace({
         sandboxShared={activeSession?.sandboxShared ?? os.features.sharedSandbox}
         stickySharedSandbox={os.stickySharedSandbox}
         onClose={() => setMobilePc(false)}
+        onCollapse={toggleRight}
         memoryFilesEnabled={os.features.memoryFiles}
         approvalGateEnabled={os.features.approvalGate}
         logs={os.logs}
@@ -750,6 +767,18 @@ function Workspace({
         consoleResize={os.consoleResize}
         consoleClose={os.consoleClose}
       />
+
+      {rightCollapsed && (
+        <button
+          className="side-expand pc-expand"
+          title={t('nav.expandComputer')}
+          aria-label={t('nav.expandComputer')}
+          aria-controls="computer-panel"
+          onClick={toggleRight}
+        >
+          «
+        </button>
+      )}
 
       {checkoutToast && <div className="toast">{t('recharge.successToast')}</div>}
       {loadErrorToast && <div className="toast">{t('error.loadSession')}</div>}

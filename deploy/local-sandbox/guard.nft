@@ -1,0 +1,15 @@
+# slirp4netns opens outbound sockets as the dedicated service account.
+# Replace only this table, atomically. Keep replies to control-plane connections.
+table inet cassia_sandbox
+flush table inet cassia_sandbox
+table inet cassia_sandbox {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    ip daddr 127.0.0.1 tcp dport { 15901, 18330, 49983 } meta skuid != { 0, @APP_UID@ } reject
+    meta skuid != @UID@ return
+    ct direction reply return
+    fib daddr type local reject
+    meta nfproto ipv6 reject
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } reject
+  }
+}

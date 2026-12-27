@@ -39,6 +39,7 @@ import type {
   SessionSummary,
   UsageReportEvent,
 } from '@cassia/shared'
+import { sandboxProvider, LOCAL_ID } from './sandbox-provider.js'
 import { AgsScreen, isAgs, preserveAgsSandbox, serveAgsScreens } from './ags.js'
 import {
   RuntimeBridge,
@@ -87,13 +88,19 @@ import { decryptSecret, encryptSecret } from './vault-crypto.js'
  *     每个 session 独立 RuntimeBridge + pi 进程 + 对话上下文 + Console PTY。
  *   - SHARED_SANDBOX=0（回滚）：一 session 一沙箱，保持原逻辑不变。
  *
- * E2B 画面直连。AGS 的端口和管理 API 共用令牌，仅此模式中转 VNC。
+ * E2B 画面直连。AGS 的端口和管理 API 共用令牌，和单机容器均中转 VNC。
  */
 
 const PORT = Number(process.env.SOCKET_PORT ?? 4000)
 const MODEL = resolveModel()
 const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 const SHARED_SANDBOX = isSharedSandbox()
+const PROVIDER = sandboxProvider()
+const LOCAL_DESKTOP = PROVIDER === 'local'
+if (LOCAL_DESKTOP && (!SHARED_SANDBOX || !process.env.RUNTIME_AUTH_TOKEN)) {
+  throw new Error('本地容器需要 SHARED_SANDBOX=1 和 RUNTIME_AUTH_TOKEN')
+}
+const TEMPLATE = LOCAL_DESKTOP ? LOCAL_ID : PROVIDER === 'dev' ? 'local' : (process.env.E2B_TEMPLATE ?? 'cassia-lite')
 const MAIN_SIDE_CHAT = isMainSideChat()
 const STEER_CONTROL_PLANE = isSteerControlPlane()
 const APPROVAL_GATE = isApprovalGate()
@@ -105,7 +112,7 @@ const PROMPT_PIPELINE_ENABLED = isPromptPipeline()
 /** Stage 7：当前沙箱镜像标识（AGS 镜像 tag）。新建沙箱落库 image_tag，存量/异 tag = 旧 runtime 可升级；未配 = 按镜像判旧关闭 */
 const CURRENT_IMAGE_TAG = process.env.SANDBOX_IMAGE_TAG?.trim() || undefined
 /** Stage 7：存量沙箱一键升级总开关（SANDBOX_UPGRADE=0 关闭，立即停入口） */
-const SANDBOX_UPGRADE_ENABLED = !['0', 'false', 'off', 'no'].includes(
+const SANDBOX_UPGRADE_ENABLED = !LOCAL_DESKTOP && !['0', 'false', 'off', 'no'].includes(
   (process.env.SANDBOX_UPGRADE ?? '1').toLowerCase(),
 )
 const APPROVAL_TIMEOUT_MS = Math.max(
@@ -201,6 +208,7 @@ interface SessionRuntime {
 
 const userSandboxes = new Map<string, UserSandboxLive>()
 const userProvisioning = new Map<string, Promise<UserSandboxLive>>()
+const userSwaps = new Set<string>()
 const sessionRuntimes = new Map<string, SessionRuntime>()
 /** 精确维护在线 socket 与用户/会话房间的映射（共享模式断连宽限用） */
 const socketUser = new Map<string, string>()
@@ -389,6 +397,7 @@ const http = createServer((req, res) => {
         spaces: SPACES_ENABLED,
         scheduler: SCHEDULER_ENABLED,
         promptPipeline: PROMPT_PIPELINE_ENABLED,
+        sandboxProvider: PROVIDER,
         sandboxUpgrade: SANDBOX_UPGRADE_ENABLED,
         currentImageTag: CURRENT_IMAGE_TAG,
         activeUserSandboxes: SHARED_SANDBOX ? userSandboxes.size : undefined,
@@ -708,7 +717,7 @@ const stage4 = new Stage4Manager({
 })
 stage4.startScheduler()
 
-if (isAgs()) {
+if (isAgs() || LOCAL_DESKTOP) {
   serveAgsScreens(http, (scopeId) => {
     if (SHARED_SANDBOX) {
       for (const u of userSandboxes.values()) {
@@ -1295,6 +1304,7 @@ async function ensureUserSandbox(
   owner: string | null | undefined,
   triggerSessionId: string,
 ): Promise<{ userLive: UserSandboxLive; freshlyActive: boolean }> {
+  if (userSwaps.has(userKey)) throw new Error('沙箱正在切换，稍后再试')
   const existing = userSandboxes.get(userKey)
   if (existing && !existing.dormant) {
     return { userLive: existing, freshlyActive: false }
@@ -1332,7 +1342,7 @@ async function ensureUserSandbox(
         announceSharedRunning(existing, targets)
         return existing
       } catch (e) {
-        if (preserveAgsSandbox(e)) throw e
+        if (LOCAL_DESKTOP || preserveAgsSandbox(e)) throw e
         console.warn(`[user:${userKey}] 共享沙箱唤醒失败，改为新建:`, e instanceof Error ? e.message : e)
         await existing.handle.kill().catch(() => {})
         userSandboxes.delete(userKey)
@@ -1384,7 +1394,7 @@ async function ensureUserSandbox(
           announceSharedRunning(u, targets)
           return u
         } catch (e) {
-          if (preserveAgsSandbox(e)) throw e
+          if (LOCAL_DESKTOP || preserveAgsSandbox(e)) throw e
           console.warn(`[user:${userKey}] 接回共享沙箱 ${remembered.sandboxId} 失败，改为新建:`, e instanceof Error ? e.message : e)
         }
       }
@@ -1395,7 +1405,7 @@ async function ensureUserSandbox(
     await store.upsertUserSandbox({
       userId: realUserId,
       status: 'starting',
-      template: process.env.AGENT_RUNTIME_URL ? 'local' : (process.env.E2B_TEMPLATE ?? 'cassia-lite'),
+      template: TEMPLATE,
       imageTag: CURRENT_IMAGE_TAG,
       now,
     })
@@ -1456,7 +1466,7 @@ async function ensureUserSandbox(
  *   - 配了：image_tag 为 NULL（Stage 7 之前的存量行）或 ≠ 当前值 = 旧，可升级。
  */
 function isLegacyImageTag(rec: UserSandboxRecord | undefined): boolean {
-  if (!CURRENT_IMAGE_TAG || !rec) return false
+  if (LOCAL_DESKTOP || !CURRENT_IMAGE_TAG || !rec) return false
   return rec.imageTag !== CURRENT_IMAGE_TAG
 }
 
@@ -1478,7 +1488,7 @@ async function copySandboxFiles(src: RuntimeHandle, dst: RuntimeHandle): Promise
  *   2. 目标沙箱新建（upgrade，当前镜像）或接回（rollback，legacy_sandbox_id 指向的暂停实例）；
  *   3. 逐份复制 → 换绑内存 handle 与各 session bridge → 落库（旧 id 存 legacy_sandbox_id，暂停保留不删）；
  *   4. 任何一步失败：杀掉/丢弃目标沙箱，源沙箱与用户绑定原样不动。
- * 串行化：整段包进 userProvisioning（与 ensureUserSandbox 互斥）。
+ * 串行化：userSwaps 与 userProvisioning 互斥，换绑结果不能作为运行中的沙箱返回。
  */
 async function swapUserSandbox(input: {
   userKey: string
@@ -1493,7 +1503,7 @@ async function swapUserSandbox(input: {
   if (process.env.AGENT_RUNTIME_URL) return fail('本机 runtime 模式不支持沙箱升级')
 
   const inflight = userProvisioning.get(userKey)
-  if (inflight) return fail('沙箱正在准备中，稍后再试')
+  if (inflight || userSwaps.has(userKey)) return fail('沙箱正在准备中，稍后再试')
 
   const task = (async () => {
     const u = userSandboxes.get(userKey)
@@ -1619,11 +1629,11 @@ async function swapUserSandbox(input: {
     return { ok: true, fromSandboxId: fromId, toSandboxId: toHandle.sandboxId, filesCopied }
   })()
 
-  userProvisioning.set(userKey, task)
+  userSwaps.add(userKey)
   try {
     return await task
   } finally {
-    userProvisioning.delete(userKey)
+    userSwaps.delete(userKey)
   }
 }
 
@@ -2920,6 +2930,8 @@ io.on('connection', (socket) => {
         report?: BridgePromptAssemblyReport
         text?: string
         cached?: boolean
+        code?: 'LEGACY_RUNTIME'
+        upgradeAvailable?: boolean
         error?: string
       }) => void,
     ) => {
@@ -3120,7 +3132,7 @@ io.on('connection', (socket) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
     try {
       const { bridge } = await ensureRuntime(p.sessionId)
-      if (!bridge || !(await waitAndSend(() => bridge.consoleStart(Number(p.cols) || 80, Number(p.rows) || 24)))) {
+      if (!bridge || !(await waitAndSend(bridge, () => bridge.consoleStart(Number(p.cols) || 80, Number(p.rows) || 24)))) {
         throw new Error('console_start 发送失败（bridge 未就绪）')
       }
       if (SHARED_SANDBOX) {
@@ -3507,6 +3519,7 @@ async function deliverMessage(
     }
     const { bridge } = rt.value
     const sent = await waitAndSend(
+      bridge,
       () => {
         if (isCancelled()) return false
         return bridge?.prompt(promptText) ?? false
@@ -3626,6 +3639,7 @@ function waitDormant(sessionId: string, ms: number): Promise<boolean> {
 }
 
 async function waitAndSend(
+  bridge: RuntimeBridge | null,
   send: () => boolean,
   tries = 30,
   isCancelled?: () => boolean,
@@ -3634,7 +3648,16 @@ async function waitAndSend(
     if (isCancelled?.()) return false
     if (send()) return true
     if (isCancelled?.()) return false
-    await new Promise((r) => setTimeout(r, 500))
+    // A loopback handshake usually finishes in milliseconds. Retry as soon as attach is sent.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, 500)
+      function done() {
+        clearTimeout(timer)
+        bridge?.off('open', done)
+        resolve()
+      }
+      if (LOCAL_DESKTOP) bridge?.once('open', done)
+    })
   }
   return false
 }
@@ -3644,11 +3667,8 @@ http.listen(PORT, () => {
     `socket-server on :${PORT}  model=${MODEL}  sharedSandbox=${SHARED_SANDBOX ? 'on' : 'off'}  mainSideChat=${MAIN_SIDE_CHAT ? 'on' : 'off'}  steer=${STEER_CONTROL_PLANE ? 'on' : 'off'}  approval=${APPROVAL_GATE ? 'on' : 'off'}  memory=${MEMORY_FILES_ENABLED ? 'on' : 'off'}  spaces=${SPACES_ENABLED ? 'on' : 'off'}  scheduler=${SCHEDULER_ENABLED ? 'on' : 'off'}  pipeline=${PROMPT_PIPELINE_ENABLED ? 'on' : 'off'}`,
   )
   commercial.logStartup()
-  console.log(
-    process.env.AGENT_RUNTIME_URL
-      ? `runtime: local (${process.env.AGENT_RUNTIME_URL})`
-      : `runtime: e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
-  )
+  const runtime = PROVIDER === 'cloud' ? `e2b (template=${TEMPLATE})` : PROVIDER
+  console.log('runtime:', runtime)
   if (Object.keys(pickApiKeys()).length === 0)
     console.warn('⚠️  没有任何 provider key（DEEPSEEK_API_KEY 等）—— 沙箱里的 pi 将无法工作。用 set -a && source .env && set +a 起服务。')
   const fmtHours = (ms: number) => (ms ? `~${Math.round(ms / 3600_0) / 100}h` : 'off')
@@ -3666,8 +3686,8 @@ http.listen(PORT, () => {
     scheduler: SCHEDULER_ENABLED ? 'on' : 'off',
     browserGuard: BROWSER_GUARD ? 'on' : 'off',
     autoTitle: AUTO_TITLE ? 'on' : 'off',
-    runtime: process.env.AGENT_RUNTIME_URL ? 'local' : `e2b (template=${process.env.E2B_TEMPLATE ?? 'cassia-lite'})`,
-    domain: process.env.AGENT_RUNTIME_URL ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
+    runtime,
+    domain: PROVIDER !== 'cloud' ? undefined : process.env.E2B_DOMAIN || 'e2b.app',
     idle: fmtHours(IDLE_MS),
     stuck: fmtHours(STUCK_RUN_MS),
     hardTimeout: fmtHours(HARD_TIMEOUT_MS),
