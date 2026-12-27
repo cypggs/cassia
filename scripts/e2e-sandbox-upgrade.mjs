@@ -48,16 +48,21 @@ const emit = (s, ev, payload = {}) => new Promise((r) => s.emit(ev, payload, r))
 async function runTurn(s, sessionId, text, timeoutMs = 240_000) {
   const events = []
   let done
-  const finished = new Promise((r) => (done = r))
+  let failed
+  const finished = new Promise((r, j) => {
+    done = r
+    failed = j
+  })
   const onEvent = ({ event: e }) => {
     if (e.sessionId !== sessionId) return
     events.push(e)
     if (e.type === 'agent_status' && e.status === 'done') done()
-    if (e.type === 'turn_failed') done(new Error('turn_failed'))
+    if (e.type === 'turn_failed') failed(new Error('turn_failed'))
   }
   s.on('event', onEvent)
-  await emit(s, 'send_message', { sessionId, text })
-  const timer = setTimeout(() => done(new Error('turn timeout')), timeoutMs)
+  // send_message 无 ack： fire-and-forget（与各 e2e 套件一致），随后等事件闭环
+  s.emit('send_message', { sessionId, text })
+  const timer = setTimeout(() => failed(new Error('turn timeout')), timeoutMs)
   try {
     await finished
   } finally {
