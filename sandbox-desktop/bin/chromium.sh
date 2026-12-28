@@ -4,9 +4,8 @@
 # 点击、跳转、滚动都直接显示在画面上 —— 这正是「Agent 拥有一台电脑」
 # 该有的观感。headless 跑一个、画面上再放一个是两台电脑，那就假了。
 #
-# --test-type 是为了压掉那条黄色警告条「您正在使用不受支持的命令行标记
-# --no-sandbox」。--disable-infobars 对它无效。这条不是洁癖：那个横幅会
-# 一直挂在用户看到的画面顶上，还带个关闭按钮，看着像是出了什么错。
+# --test-type 仅在回退 --no-sandbox 时附加，用来压掉黄色警告条「您正在使用不受支持
+# 的命令行标记 --no-sandbox」（--disable-infobars 对它无效）。
 set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:1}"
@@ -25,13 +24,26 @@ H="${GEOM#*x}"; H="${H%%x*}"
 PROFILE_DIR=/home/user/.chromium
 rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonSocket" "$PROFILE_DIR/SingletonCookie"
 
+# 启动期探测当前内核/容器是否允许 Chromium 原生 userns+chroot renderer 沙箱：
+# - 支持 unprivileged userns + pid/net ns + chroot（如带 --cap-add=sys_chroot 的
+#   rootless Podman）时，直接启用原生沙箱，不再传 --no-sandbox / --test-type；
+# - 若宿主禁用了 userns 或 seccomp 拦截 chroot（如普通 docker run / 受限 microVM），
+#   自动回退 --no-sandbox --test-type，保证浏览器始终可启动。
+# - 可设 CASSIA_CHROMIUM_NO_SANDBOX=1 显式强制回退。
+SANDBOX_FLAGS=()
+if [[ "${CASSIA_CHROMIUM_NO_SANDBOX:-0}" == "1" ]] \
+   || ! unshare -Ur --pid --fork --net chroot / true >/dev/null 2>&1; then
+  echo "[chromium] native userns sandbox unavailable; falling back to --no-sandbox" >&2
+  SANDBOX_FLAGS=(--no-sandbox --test-type)
+else
+  echo "[chromium] native userns sandbox enabled" >&2
+fi
+
 exec /usr/bin/chromium \
-  --no-sandbox \
-  --test-type \
+  "${SANDBOX_FLAGS[@]}" \
   --disable-dev-shm-usage \
   --disable-gpu \
   --remote-debugging-port=9222 \
-  --remote-allow-origins=* \
   --user-data-dir=/home/user/.chromium \
   --window-position=0,0 \
   --window-size="${W},${H}" \

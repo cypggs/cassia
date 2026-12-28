@@ -6,8 +6,8 @@
  * 每个用例用唯一 URL 隔离；凭据文件用真实 home 路径造/删。
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import ext from '../../agent-runtime/pi-extension/browser-guard.js'
@@ -71,7 +71,7 @@ test('接线：同 URL 5 分钟内限频，不重复 blocked', async () => {
 
 test('接线全路径：有凭据 → auto_relogin(info) → relogin 尝试 → 墙仍在×2 → blocked(relogin_failed)', async () => {
   const host = 't3-full.example'
-  withCred(host, async () => {
+  await withCred(host, async () => {
     const { api, ctx, handlers, notifies } = mockPi()
     ext(api as never)
     const onResult = handlers.get('tool_result')!
@@ -97,4 +97,27 @@ test('接线全路径：有凭据 → auto_relogin(info) → relogin 尝试 → 
     assert.equal(blocked.length, 1)
     assert.equal(blocked[0].reason, 'relogin_failed')
   })
+})
+
+test('接线：临时保险箱目录（CASSIA_VAULT_DIR/<host>）同样被识别为已保存凭据', async () => {
+  const host = 't4-tmpvault.example'
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-bg-vault-'))
+  const prev = process.env.CASSIA_VAULT_DIR
+  process.env.CASSIA_VAULT_DIR = dir
+  writeFileSync(join(dir, host), 'LOGIN_USER=u\nLOGIN_PASS=p\n', { mode: 0o600 })
+  try {
+    const { api, ctx, handlers, notifies } = mockPi()
+    ext(api as never)
+    const onResult = handlers.get('tool_result')!
+    onResult(toolResult(`打开 https://${host}/login 看到 Sign in to continue`), ctx)
+    await flush()
+    assert.equal(notifies.length, 1)
+    const payload = JSON.parse(notifies[0].message)
+    assert.equal(payload.phase, 'auto_relogin')
+    assert.equal(payload.credSaved, true)
+  } finally {
+    if (prev === undefined) delete process.env.CASSIA_VAULT_DIR
+    else process.env.CASSIA_VAULT_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

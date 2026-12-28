@@ -20,6 +20,7 @@ import type { Sandbox } from 'e2b'
 import { agsHeaders, isAgs } from './ags.js'
 import { buildSandboxModelsJson, resolveModel } from './models.js'
 import { userSandboxKey } from './store.js'
+import { SANDBOX_VAULT_DIR } from './vault-lifecycle.js'
 
 export interface RuntimeHandle {
   /** AGS 管理凭证只用于服务端到沙箱的请求 */
@@ -57,6 +58,10 @@ export interface RuntimeHandle {
     command: string,
     opts?: { timeoutMs?: number },
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>
+  /** 凭据保险箱受控注入/清理：写到临时目录（容器内为 tmpfs），目录 700 / 文件 600 */
+  writeVaultSecret?(name: string, plain: string): Promise<string>
+  deleteVaultSecret?(name: string): Promise<void>
+  clearVaultSecrets?(): Promise<void>
 }
 
 export interface ProvisionOptions {
@@ -174,6 +179,24 @@ export async function provision(opts: ProvisionOptions): Promise<RuntimeHandle> 
       async execCommand() {
         // A local runtime URL does not imply a sandbox on the control-plane host.
         throw new Error('轮询和复核脚本需要隔离沙箱，本机模式不执行脚本')
+      },
+      async writeVaultSecret(name, plain) {
+        const fs = await import('node:fs/promises')
+        const dir = localPath(root, scopeDir, '.cassia-vault')
+        const file = `${dir}/${name}`
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+        await fs.chmod(dir, 0o700)
+        await fs.writeFile(file, `${plain}\n`, { encoding: 'utf8', mode: 0o600 })
+        await fs.chmod(file, 0o600)
+        return file
+      },
+      async deleteVaultSecret(name) {
+        const fs = await import('node:fs/promises')
+        await fs.rm(localPath(root, scopeDir, `.cassia-vault/${name}`), { force: true }).catch(() => {})
+      },
+      async clearVaultSecrets() {
+        const fs = await import('node:fs/promises')
+        await fs.rm(localPath(root, scopeDir, '.cassia-vault'), { recursive: true, force: true }).catch(() => {})
       },
     }
   }
@@ -349,7 +372,20 @@ function sandboxHandle(
 
 // Cloud resumes can rotate the envd access token, so read the current client on every call.
 function sandboxIO(client: () => Sandbox, sessionId: string, sharedSandbox: boolean):
-  Pick<RuntimeHandle, 'writeFile' | 'readFile' | 'readTextFile' | 'deleteFile' | 'fileExists' | 'listFiles' | 'uploadsSize' | 'execCommand'> {
+  Pick<
+    RuntimeHandle,
+    | 'writeFile'
+    | 'readFile'
+    | 'readTextFile'
+    | 'deleteFile'
+    | 'fileExists'
+    | 'listFiles'
+    | 'uploadsSize'
+    | 'execCommand'
+    | 'writeVaultSecret'
+    | 'deleteVaultSecret'
+    | 'clearVaultSecrets'
+  > {
   const rootDir = sharedSandbox ? E2B_SHARED_HOME : `${E2B_WORKSPACE}/${sessionId}`
   return {
     async writeFile(rel, data) {
@@ -454,6 +490,26 @@ function sandboxIO(client: () => Sandbox, sessionId: string, sharedSandbox: bool
           exitCode: typeof r.exitCode === 'number' ? r.exitCode : 1,
         }
       }
+    },
+    async writeVaultSecret(name, plain) {
+      const sbx = client()
+      const targetPath = `${SANDBOX_VAULT_DIR}/${name}`
+      const quoted = `'${targetPath.replace(/'/g, "'\\''")}'`
+      await sbx.commands.run(
+        `mkdir -p -m 700 '${SANDBOX_VAULT_DIR}' && chmod 700 '${SANDBOX_VAULT_DIR}'`,
+        { user: 'user', cwd: rootDir, timeoutMs: 10_000 },
+      )
+      await sbx.files.write(targetPath, toUploadPayload(Buffer.from(`${plain}\n`, 'utf8')), { user: 'user' })
+      await sbx.commands.run(`chmod 600 -- ${quoted}`, { user: 'user', cwd: rootDir, timeoutMs: 10_000 })
+      return targetPath
+    },
+    async deleteVaultSecret(name) {
+      await client().files.remove(`${SANDBOX_VAULT_DIR}/${name}`, { user: 'user' }).catch(() => {})
+    },
+    async clearVaultSecrets() {
+      await client()
+        .commands.run(`rm -rf '${SANDBOX_VAULT_DIR}'`, { user: 'user', cwd: rootDir, timeoutMs: 10_000 })
+        .catch(() => {})
     },
   }
 }

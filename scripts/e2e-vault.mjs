@@ -10,7 +10,7 @@
  */
 import { WebSocketServer } from 'ws'
 import { io } from 'socket.io-client'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 const SECRET_VALUE = 'sk-cassia-vault-e2e-7f3a9b1c'
@@ -47,10 +47,12 @@ wss.on('connection', (ws) => {
       if (result.ok !== true) FAIL(`注入失败: ${result.error}`)
       if (JSON.stringify(result).includes(SECRET_VALUE)) FAIL('响应里泄了明文！')
       step('注入响应只含路径，无明文 ✓')
-      const file = `${LOCAL_ROOT}/.cassia-vault/${SECRET_NAME}`
+      const file = result.path || `${LOCAL_ROOT}/.cassia-vault/${SECRET_NAME}`
       const content = readFileSync(file, 'utf8').trim()
       if (content !== SECRET_VALUE) FAIL(`沙箱文件内容不对: ${content}`)
-      step('沙箱文件内容正确 ✓')
+      const mode = statSync(file).mode & 0o777
+      if (mode !== 0o600) FAIL(`沙箱凭据文件权限不对: 0${mode.toString(8)} (期望 0600)`)
+      step('沙箱文件内容与 600 权限正确 ✓')
       finish()
     }
   })

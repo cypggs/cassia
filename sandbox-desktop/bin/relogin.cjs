@@ -42,19 +42,34 @@ async function main() {
   const host = target.hostname
 
   let creds = {}
-  const credPath = join(homedir(), '.cassia-vault', `${host}.env`)
-  try {
-    const raw = readFileSync(credPath, 'utf8')
+  const envDir = process.env.CASSIA_VAULT_DIR
+  const candidates = [
+    ...(envDir ? [join(envDir, `${host}.env`), join(envDir, host)] : []),
+    join('/tmp/cassia-vault', `${host}.env`),
+    join('/tmp/cassia-vault', host),
+    join(homedir(), '.cassia-vault', `${host}.env`),
+    join(homedir(), '.cassia-vault', host),
+  ]
+  let credPath = candidates[0]
+  let raw = null
+  for (const p of candidates) {
+    try {
+      raw = readFileSync(p, 'utf8')
+      credPath = p
+      break
+    } catch { /* try next candidate */ }
+  }
+  if (raw !== null) {
     for (const line of raw.split('\n')) {
       const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/)
       if (m) creds[m[1]] = m[2]
     }
-  } catch {
+  } else {
     console.error(
       JSON.stringify({
         ok: false,
         reason: 'no_saved_credential',
-        note: `未找到 ${host} 的已保存凭据（${credPath}）。请让用户在保险箱保存名为 ${host} 的凭据（内容 LOGIN_USER / LOGIN_PASS 两行），或画面接管登录。`,
+        note: `未找到 ${host} 的已保存凭据（已查找 ${candidates.join(', ')}）。请让用户在保险箱保存名为 ${host} 的凭据（内容 LOGIN_USER / LOGIN_PASS 两行）并 vault_inject 注入，或画面接管登录。`,
       }),
     )
     process.exit(3)

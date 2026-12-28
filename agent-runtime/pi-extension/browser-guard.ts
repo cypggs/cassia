@@ -69,8 +69,19 @@ export function planLoginWallAction(credSaved: boolean, reloginAttempted: boolea
   return { kind: 'silent' }
 }
 
-function credPathForHost(host: string): string {
-  return join(homedir(), '.cassia-vault', `${host}.env`)
+function credPathsForHost(host: string): string[] {
+  const envDir = process.env.CASSIA_VAULT_DIR
+  return [
+    ...(envDir ? [join(envDir, `${host}.env`), join(envDir, host)] : []),
+    join('/tmp/cassia-vault', `${host}.env`),
+    join('/tmp/cassia-vault', host),
+    join(homedir(), '.cassia-vault', `${host}.env`),
+    join(homedir(), '.cassia-vault', host),
+  ]
+}
+
+function hasSavedCredForHost(host: string): boolean {
+  return credPathsForHost(host).some((p) => existsSync(p))
 }
 
 const wallStates = new Map<string, WallState>()
@@ -130,7 +141,7 @@ export default function (pi: ExtensionAPI): void {
       try {
         host = new URL(hit.url).hostname
       } catch { /* 保留原样 */ }
-      const credSaved = existsSync(credPathForHost(host))
+      const credSaved = hasSavedCredForHost(host)
       const action = planLoginWallAction(credSaved, sawReloginAttempt, st)
       if (action.kind === 'silent') return
       // 重复 blocked 限频（5 分钟窗口）；auto_relogin 天然只发一次（状态翻转）

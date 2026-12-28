@@ -18,6 +18,19 @@ docker exec "$cid" bash -ec '
   exit 1'
 socket-server/node_modules/.bin/tsx socket-server/test/ags-smoke.ts --local
 
+# 安全回归（P0）：x11vnc 5900 仅监听回环（127.0.0.1 / ::1，绝不监听 0.0.0.0 / ::），
+# 且 Chromium 不再传 --remote-allow-origins=*。
+docker exec -i "$cid" bash -e <<'CHECK'
+  awk '$4 == "0A" && $2 ~ /:170C$/ { print $2 }' /proc/net/tcp | grep -qx "0100007F:170C"
+  if awk '$4 == "0A" && $2 ~ /:170C$/ && $2 != "00000000000000000000000001000000:170C" { found=1 } END { exit !found }' /proc/net/tcp6 2>/dev/null; then
+    echo "x11vnc unexpectedly listening on non-loopback IPv6 5900" >&2; exit 1
+  fi
+  if ps -eo args | grep -F -- "--remote-allow-origins=*" | grep -v grep >/dev/null; then
+    echo "chromium unexpectedly has --remote-allow-origins=*" >&2; exit 1
+  fi
+  echo "security check: x11vnc loopback-only (5900) and CDP origin hardened"
+CHECK
+
 # 回归：镜像快照/卷里残留的 Chromium profile 锁（其他 hostname+pid）不该再
 # 弹「profile in use by another computer」阻塞框等人工 Unlock ——
 # chromium.sh 启动前会清 Singleton 三件套。带陈旧锁首启，CDP 能起来即通过。
