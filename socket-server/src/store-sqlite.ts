@@ -1,3 +1,4 @@
+import { collectRecentHandoffs } from './chat-assist.js'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
@@ -727,6 +728,17 @@ export class SqliteStore implements Store {
           'ON CONFLICT(id) DO UPDATE SET ts = excluded.ts, payload = excluded.payload',
       )
       .run(event.id, sessionId, event.timestamp, JSON.stringify(event))
+  }
+
+  async recentHandoffs(sessionId: string) {
+    // 逆向使用 idx_events_session，保持与 eventsSince 相同的同毫秒排序。
+    const rows = this.db
+      .prepare('SELECT payload FROM events WHERE session_id = ? ORDER BY ts DESC, rowid DESC')
+      .iterate(sessionId)
+    function* newestFirst() {
+      for (const row of rows) yield JSON.parse(row.payload as string) as AgentEvent
+    }
+    return collectRecentHandoffs(newestFirst())
   }
 
   /** 游标续传：返回 lastMessageId 之后的事件；游标未知则返回全部 */

@@ -497,3 +497,34 @@ test('chat-assist handles auto-title, summary fallback, and unseen main handoff 
   assert.ok(wrapped.includes('新结论 CODE-777'))
   assert.ok(wrapped.includes('帮我跟进刚才的结论'))
 })
+
+test('主聊逆序按需读取与全量回放一致，正确处理同毫秒顺序、隔离和用户边界', async t => {
+  const db = new SqliteStore(':memory:')
+  t.after(() => db.close())
+  const main = await db.ensureMainSession('a')
+  const other = await db.ensureMainSession('b')
+  let id = 0
+  const add = (kind: 'user' | 'assistant' | 'scheduled', ts = 10, sid = main.id) => {
+    db.append(sid, {
+      type: 'chat', id: String(++id), timestamp: ts, messageType: 'text', content: String(id),
+      sender: kind === 'scheduled' ? 'assistant' : kind,
+      ...(kind === 'scheduled' ? { origin: { kind: 'scheduled' } as const } : {}),
+    })
+  }
+  const verify = async (expected: string[]) => {
+    const actual = await db.recentHandoffs(main.id)
+    assert.deepEqual(actual.map(e => e.id), expected)
+    assert.deepEqual(actual, collectUnseenMainHandoffs(await db.eventsSince(main.id)))
+  }
+  await verify([])
+  for (let i = 0; i < 8; i++) add('scheduled')
+  add('user', 9)
+  add('user', 11, other.id)
+  await verify(['4', '5', '6', '7', '8'])
+  add('user')
+  await verify([])
+  add('scheduled')
+  add('assistant')
+  db.append(main.id, { type: 'statusUpdate', id: 'done', timestamp: 11, agentStatus: 'stopped' })
+  await verify(['12'])
+})

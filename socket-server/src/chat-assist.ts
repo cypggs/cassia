@@ -263,14 +263,22 @@ export async function summarizeSideChatForMain(
  * 以便用户下次在主聊天发言时自动喂给 main 的 pi 上下文（避免 main 对刚发回的结论失忆）。
  */
 export function collectUnseenMainHandoffs(events: AgentEvent[]): ChatEvent[] {
+  function* newestFirst() {
+    for (let i = events.length - 1; i >= 0; i--) yield events[i]
+  }
+  return collectRecentHandoffs(newestFirst())
+}
+
+/** 最新事件在前。按需消费，读到普通用户消息或第五条汇报时立即停止。 */
+export function collectRecentHandoffs(events: Iterable<AgentEvent>): ChatEvent[] {
   const handoffs: ChatEvent[] = []
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i]
+  for (const e of events) {
     if (e.type !== 'chat') continue
     if (e.sender === 'user' && !e.origin) break
     if (e.origin) handoffs.push(e)
+    if (handoffs.length === 5) break
   }
-  return handoffs.reverse().slice(-5)
+  return handoffs.reverse()
 }
 
 export function withMainHandoffContext(text: string, handoffs: ChatEvent[]): string {

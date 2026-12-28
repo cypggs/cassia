@@ -1,6 +1,7 @@
 import { sandboxProvider } from './sandbox-provider.js'
 import type {
   AgentEvent,
+  ChatEvent,
   ApprovalAuditRecord,
   ApprovalDecisionResult,
   ApprovalOutcome,
@@ -394,6 +395,8 @@ export interface CoreStore {
   /** userId 传了只列自己的;undefined(开放模式)列全部；默认不含已归档 */
   listSessions(userId?: string, opts?: ListSessionsOptions): Promise<SessionSummary[]>
   append(sessionId: string, event: AgentEvent): void
+  /** 支持按索引逆向流式读取的存储可避免主聊每次发言加载全部历史。 */
+  recentHandoffs?(sessionId: string): Promise<ChatEvent[]>
   /** 游标续传:返回 lastMessageId 之后的事件;游标未知则返回全部 */
   eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]>
   renameSession(id: string, title: string): Promise<void>

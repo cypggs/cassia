@@ -436,6 +436,8 @@ export interface SendToMainResult {
 
 /** 控制面运行时特性开关（前端据此无重建适配回滚） */
 export interface ServerFeatures {
+  /** Test-site evolution summaries and topic suggestions. */
+  evolution?: boolean
   sharedSandbox: boolean
   mainSideChat: boolean
   /** Stage 3：统一事件队列 + 作业注册表 + 插话状态条 */

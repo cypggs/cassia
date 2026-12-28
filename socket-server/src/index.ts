@@ -1,3 +1,4 @@
+import { TurnObserver, evolutionReply } from './evolution.js'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -135,6 +136,8 @@ const RUNTIME_AUTH_TOKEN =
   process.env.RUNTIME_AUTH_TOKEN || crypto.randomUUID()
 
 const store = await createStore()
+const evolutionDir = process.env.CASSIA_EVOLUTION_DIR
+const turnObserver = evolutionDir ? new TurnObserver() : undefined
 // 重启时把遗留的挂起审批单按 fail-closed 标记为超时拒绝
 await store.expirePendingApprovals().catch((e) =>
   console.warn('[approval] 启动清理过期审批失败:', e instanceof Error ? e.message : e),
@@ -399,6 +402,8 @@ const http = createServer((req, res) => {
       res.end(JSON.stringify({
         ok: true,
         sessions: list.length,
+        release: process.env.CASSIA_RELEASE,
+        evolution: !!evolutionDir,
         sharedSandbox: SHARED_SANDBOX,
         mainSideChat: MAIN_SIDE_CHAT,
         steerControlPlane: STEER_CONTROL_PLANE,
@@ -742,6 +747,8 @@ if (isAgs() || LOCAL_DESKTOP) {
 io.use((socket, next) => commercial.authMiddleware(socket, next))
 
 function emit(sessionId: string, event: AgentEvent): void {
+  const latency = turnObserver?.observe(sessionId, event)
+  if (latency !== undefined) console.log('[evolution] first_text_ms=' + latency)
   store.append(sessionId, event)
   io.to(sessionId).emit('event', { sessionId, event })
 }
@@ -754,6 +761,9 @@ function emitSessionUpdated(userId: string | undefined, session: SessionSummary)
 
 function emitJobSnapshot(sessionId: string, job: JobSnapshot | null): void {
   if (!STEER_CONTROL_PLANE || !job) return
+  if (evolutionDir && job.endedAt) {
+    console.log('[evolution] outcome=' + job.status + ' steers=' + job.steerCount)
+  }
   io.to(sessionId).emit('event', {
     sessionId,
     event: {
@@ -2119,6 +2129,7 @@ io.on('connection', (socket) => {
   }
 
   const features: ServerFeatures = {
+    evolution: !!evolutionDir,
     sharedSandbox: SHARED_SANDBOX,
     mainSideChat: MAIN_SIDE_CHAT,
     steerControlPlane: STEER_CONTROL_PLANE,
@@ -2446,6 +2457,18 @@ io.on('connection', (socket) => {
   socket.on('send_message', async (p: { sessionId: string; text: string; attachments?: Attachment[] }) => {
     if (!(await commercial.owns(userId, p.sessionId))) return
     if (!(await commercial.hasCredits(userId, p.sessionId))) return
+    if (evolutionDir && typeof p.text === 'string' && /^\/(进化|evolve)(?:\s|$)/u.test(p.text.trim()) && !p.attachments?.length) {
+      if (!(await store.getSession(p.sessionId))) return
+      const content = await evolutionReply(evolutionDir, p.text.trim())
+      // Do not persist commands or consume pending handoffs, and only reply to the requester.
+      for (const sender of ['user', 'assistant'] as const) {
+        socket.emit('event', { sessionId: p.sessionId, event: {
+          id: nid(), timestamp: Date.now(), type: 'chat', sender, messageType: 'text',
+          content: sender === 'user' ? p.text.trim().slice(0, 120) : content, noPersistent: true,
+        } })
+      }
+      return
+    }
     const enqueuedEpoch = abortTracker.epoch(p.sessionId)
     if (!STEER_CONTROL_PLANE) {
       await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
@@ -3507,7 +3530,9 @@ async function deliverMessage(
   const handoffs =
     precomputedHandoffs ??
     (echoChat && MAIN_SIDE_CHAT && session.kind === 'main'
-      ? collectUnseenMainHandoffs(await store.eventsSince(sessionId))
+      ? store.recentHandoffs
+        ? await store.recentHandoffs(sessionId)
+        : collectUnseenMainHandoffs(await store.eventsSince(sessionId))
       : [])
   if (abortTracker.isAborted(sessionId, cancelEpoch)) return
 
