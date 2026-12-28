@@ -15,6 +15,14 @@ Server.prototype.listen = function (port, ...rest) {
 }
 JS
 clean=(env -i "PATH=$PWD/agent-runtime/node_modules/.bin:$PATH" "HOME=$dir" "WORKSPACE=$dir/ws" "NODE_OPTIONS=--require=$dir/local.cjs" PI_MODEL=ci-invalid-provider/invalid-model)
+if [[ ${1:-} == --replay ]]; then
+  mkdir -p "$dir/.pi/agent"
+  node --import ./socket-server/node_modules/tsx/dist/loader.mjs --input-type=module -e "
+    import { buildSandboxModelsJson } from './socket-server/src/models.ts'
+    console.log(buildSandboxModelsJson('anthropic/local-replay',{ ANTHROPIC_BASE_URL: 'http://127.0.0.1:18433' }))
+  " > "$dir/.pi/agent/models.json"
+  clean+=(PI_MODEL=anthropic/local-replay ANTHROPIC_API_KEY=local-replay-only AUX_LLM_DISABLED=1)
+fi
 "${clean[@]}" PORT=18431 PI_WATCHDOG_MS=10000 node --import ./agent-runtime/node_modules/tsx/dist/loader.mjs agent-runtime/src/index.ts >"$dir/runtime.log" 2>&1 &
 runtime=$!
 "${clean[@]}" DB_PATH="$dir/db" CASSIA_EVOLUTION_DIR="$dir/report" SOCKET_PORT=18432 AGENT_RUNTIME_URL=http://127.0.0.1:18431 node --import ./socket-server/node_modules/tsx/dist/loader.mjs socket-server/src/index.ts >"$dir/socket.log" 2>&1 &
@@ -25,4 +33,11 @@ for i in {1..80}; do
 done
 kill -0 "$socket" "$runtime" || { tail "$dir/"*.log; exit 1; }
 node scripts/evolution/check-chat.mjs http://127.0.0.1:18432
+if [[ ${1:-} == --replay ]]; then
+  node scripts/evolution/replay.mjs || { tail "$dir/"*.log; exit 1; }
+  grep -F '[evolution]' "$dir/socket.log"
+  test "$(grep -c '^\[evolution\] first_text_ms=' "$dir/socket.log")" = 2
+  test "$(grep -c '^\[evolution\] outcome=completed steers=0' "$dir/socket.log")" = 2
+  exit 0
+fi
 SOCKET_URL=http://127.0.0.1:18432 node scripts/e2e-smoke.mjs || { tail "$dir/"*.log; exit 1; }

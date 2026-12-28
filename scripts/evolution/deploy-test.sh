@@ -9,6 +9,7 @@ node_modules/.bin/tsc --noEmit --incremental false
 (cd socket-server && node_modules/.bin/tsc --noEmit && node_modules/.bin/tsx --test test/*.test.ts)
 socket-server/node_modules/.bin/tsx scripts/prompt-eval.mjs
 bash scripts/evolution/test-local.sh
+bash scripts/evolution/test-local.sh --replay
 test "$(git rev-parse HEAD)" = "$rev"
 test -z "$(git status --porcelain)"
 git push "$host:cassia" "$rev:refs/heads/evolution/$rev"
