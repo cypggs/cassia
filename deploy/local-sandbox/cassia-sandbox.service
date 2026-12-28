@@ -11,10 +11,12 @@ Environment=XDG_RUNTIME_DIR=/run/user/@UID@
 EnvironmentFile=/etc/cassia-sandbox/runtime.env
 Delegate=yes
 ExecStartPre=+/usr/sbin/nft -f /etc/cassia-sandbox/guard.nft
+# sys_chroot unlocks chroot(2) in Podman's default OCI seccomp filter so the
+# unprivileged desktop user (CapEff=0) can use Chromium's native userns sandbox.
 ExecStart=/usr/bin/podman run --name cassia-desktop --replace --rm --pull=never \
   --network=slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns=119.29.29.29 --http-proxy=false \
   -p 127.0.0.1:18330:8330 -p 127.0.0.1:49983:49983 -p 127.0.0.1:15901:5901 \
-  --security-opt=no-new-privileges --cap-drop=all --cap-add=chown,setuid,setgid,dac_override \
+  --security-opt=no-new-privileges --cap-drop=all --cap-add=chown,setuid,setgid,dac_override,sys_chroot \
   --memory=3g --memory-swap=3g --cpus=2 --pids-limit=512 --read-only \
   --volume=cassia-home:/home/user --env=RUNTIME_AUTH_TOKEN --log-driver=none \
   localhost/cassia-local:installed

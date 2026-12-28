@@ -79,6 +79,7 @@ import {
 import { createCommercial, type Commercial } from './commercial/index.js'
 import { compactHistory } from './compact.js'
 import { decryptSecret, encryptSecret } from './vault-crypto.js'
+import { parseVaultInjectTtlMs, VaultLifecycle } from './vault-lifecycle.js'
 
 /**
  * 控制面。三件事：会话 CRUD、事件流广播、沙箱生命周期。
@@ -336,17 +337,21 @@ function joinedSessionsForUser(userKey: string): Set<string> {
 
 /** 凭据保险箱开关（CAS-281 Stage 5）。设 VAULT_ENABLED=0 关闭（数据表无损保留）。 */
 const VAULT_ENABLED = !['0', 'false', 'off', 'no'].includes((process.env.VAULT_ENABLED ?? '1').toLowerCase())
+const VAULT_INJECT_TTL_MS = parseVaultInjectTtlMs(process.env.VAULT_INJECT_TTL_MS)
+const vaultLifecycle = new VaultLifecycle(VAULT_INJECT_TTL_MS)
 const SECRET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/
 const SECRET_MAX_BYTES = 16 * 1024
 
-/** 校验并返回规范化保险箱条目名；不合法返回 null */
+/** 校验并返回规范化保险箱条目名；不合法（含 `.`/`..`）返回 null */
 function sanitizeSecretName(raw: unknown): string | null {
   const name = String(raw ?? '').trim()
-  return SECRET_NAME_RE.test(name) ? name : null
+  if (!SECRET_NAME_RE.test(name) || name === '.' || name === '..') return null
+  return name
 }
 
 /**
- * 凭据注入（agent 经 tool_rpc 触发）：解密 → 直写用户沙箱 home 的 .cassia-vault/<name>。
+ * 凭据注入（agent 经 tool_rpc 触发）：解密 → 写入沙箱临时目录（容器内 `/tmp/cassia-vault/<name>`，
+ * 700/600 权限、不落持久卷），并按 TTL（默认 15 分钟）及沙箱休眠/删除自动清理。
  * 明文只活在这一个函数调用里 —— 不进返回值、不进事件流、不进日志。
  */
 async function injectSecretToSandbox(
@@ -359,15 +364,20 @@ async function injectSecretToSandbox(
   const plain = decryptSecret(rec.ciphertext)
   try {
     const { handle } = await ensureRuntime(sessionId)
-    const rel = `.cassia-vault/${name}`
-    await handle.writeFile(rel, Buffer.from(`${plain}\n`, 'utf8'))
-    // 返回注入路径（沙箱内绝对路径，方便 agent 直接引用）
-    const abs = process.env.AGENT_RUNTIME_URL
-      ? `${process.env.WORKSPACE ?? ''}/${SHARED_SANDBOX ? `shared/${userSandboxKey(userId)}` : sessionId}/${rel}`
+    const scope = SHARED_SANDBOX ? userSandboxKey(userId) : sessionId
+    const fallbackAbs = process.env.AGENT_RUNTIME_URL
+      ? `${process.env.WORKSPACE ?? ''}/${SHARED_SANDBOX ? `shared/${userSandboxKey(userId)}` : sessionId}/.cassia-vault/${name}`
       : SHARED_SANDBOX
-        ? `/home/user/${rel}`
-        : `/home/user/workspace/${sessionId}/${rel}`
-    return { ok: true, path: abs, hint: '用 bash 读取该文件获取凭据值；不要把值写进回复或代码里' }
+        ? `/home/user/.cassia-vault/${name}`
+        : `/home/user/workspace/${sessionId}/.cassia-vault/${name}`
+    const { path, ttlSeconds } = await vaultLifecycle.inject(scope, handle, name, plain, fallbackAbs)
+    const ttlHint = ttlSeconds > 0 ? `；该临时文件将在 ${ttlSeconds}s 后或沙箱休眠时自动清理` : ''
+    return {
+      ok: true,
+      path,
+      ttlSeconds,
+      hint: `用 bash 读取该文件获取凭据值；不要把值写进回复或代码里${ttlHint}`,
+    }
   } finally {
     // 尽力缩小明文在内存的存活窗口（Node 无法强制清零，语义上到此为止）
     void plain
@@ -1729,6 +1739,7 @@ async function markUserDormant(u: UserSandboxLive): Promise<void> {
   u.consoleSessions.clear()
   u.screen?.close()
   u.screen = undefined
+  await vaultLifecycle.clearScope(u.userKey, u.handle)
   void u.handle.pause?.().catch(() =>
     console.warn(`[user:${u.userKey}] 腾讯云暂停失败，实例仍受超时限制`),
   )
@@ -1894,7 +1905,9 @@ function markLegacyDormant(sessionId: string, l: LegacyLive): void {
   l.bridge = null
   l.screen?.close()
   l.screen = undefined
-  void l.handle.pause?.().catch(() => console.warn(`[${sessionId}] 腾讯云暂停失败，实例仍受超时限制`))
+  void vaultLifecycle.clearScope(sessionId, l.handle).finally(() => {
+    void l.handle.pause?.().catch(() => console.warn(`[${sessionId}] 腾讯云暂停失败，实例仍受超时限制`))
+  })
   console.log(`[${sessionId}] 休眠 sandbox=${l.handle.sandboxId}`)
   dormantWaiters.get(sessionId)?.forEach((fn) => fn())
   dormantWaiters.delete(sessionId)
@@ -2311,6 +2324,7 @@ io.on('connection', (socket) => {
         l.bridge?.close()
         l.screen?.close()
         legacyLive.delete(p.sessionId)
+        await vaultLifecycle.clearScope(p.sessionId, l.handle)
         await l.handle.kill().catch(() => {})
       }
     }
@@ -3225,7 +3239,20 @@ io.on('connection', (socket) => {
     if (!VAULT_ENABLED) return ack?.({ ok: false, error: '保险箱未启用' })
     const name = sanitizeSecretName(p?.name)
     if (!name) return ack?.({ ok: false })
-    ack?.({ ok: await store.deleteSecret(userId ?? null, name) })
+    const ok = await store.deleteSecret(userId ?? null, name)
+    if (SHARED_SANDBOX) {
+      const key = userSandboxKey(userId)
+      const u = userSandboxes.get(key)
+      await vaultLifecycle.revoke(key, u && !u.dormant ? u.handle : undefined, name)
+    } else {
+      for (const [sid, l] of legacyLive) {
+        const owner = await store.sessionOwner(sid).catch(() => undefined)
+        if (owner !== undefined && (owner ?? null) === (userId ?? null)) {
+          await vaultLifecycle.revoke(sid, l.dormant ? undefined : l.handle, name)
+        }
+      }
+    }
+    ack?.({ ok })
   })
 
   // ── Stage 5：成本看板 —— 按 user 汇总 usage_records 与积分流水 ──────

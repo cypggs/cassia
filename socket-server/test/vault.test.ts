@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { decryptSecret, encryptSecret } from '../src/vault-crypto.js'
+import { parseVaultInjectTtlMs, VaultLifecycle, type VaultTarget } from '../src/vault-lifecycle.js'
 import { PgStore } from '../src/store-pg.js'
 import { SqliteStore } from '../src/store-sqlite.js'
 
@@ -94,4 +95,90 @@ test('PgStore 实现 CommercialStore/CoreStore 的保险箱接口（结构对齐
   for (const m of ['listSecrets', 'putSecret', 'getSecret', 'deleteSecret']) {
     assert.equal(typeof proto[m], 'function', `PgStore 缺 ${m}`)
   }
+})
+
+function fsVaultTarget(dir: string): VaultTarget {
+  return {
+    async writeVaultSecret(name, plain) {
+      const fs = await import('node:fs/promises')
+      const vaultDir = join(dir, 'vault')
+      const file = join(vaultDir, name)
+      await fs.mkdir(vaultDir, { recursive: true, mode: 0o700 })
+      await fs.chmod(vaultDir, 0o700)
+      await fs.writeFile(file, `${plain}\n`, { encoding: 'utf8', mode: 0o600 })
+      await fs.chmod(file, 0o600)
+      return file
+    },
+    async deleteVaultSecret(name) {
+      const fs = await import('node:fs/promises')
+      await fs.rm(join(dir, 'vault', name), { force: true })
+    },
+    async clearVaultSecrets() {
+      const fs = await import('node:fs/promises')
+      await fs.rm(join(dir, 'vault'), { recursive: true, force: true })
+    },
+    async writeFile() {},
+    async deleteFile() { return false },
+  }
+}
+
+test('VaultLifecycle：700/600 落盘、TTL 到期自动删除、重注刷新计时', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-vl-'))
+  try {
+    const target = fsVaultTarget(dir)
+    const lc = new VaultLifecycle(60)
+    const r1 = await lc.inject('u1', target, 'API_KEY', 'secret-1')
+    assert.equal(r1.path, join(dir, 'vault', 'API_KEY'))
+    assert.equal(r1.ttlSeconds, 1)
+    assert.equal(readFileSync(r1.path, 'utf8').trim(), 'secret-1')
+    assert.equal(statSync(join(dir, 'vault')).mode & 0o777, 0o700)
+    assert.equal(statSync(r1.path).mode & 0o777, 0o600)
+    assert.equal(lc.pendingCount('u1'), 1)
+
+    // 35ms 后重注应刷新 TTL
+    await new Promise((r) => setTimeout(r, 35))
+    await lc.inject('u1', target, 'API_KEY', 'secret-2')
+    await new Promise((r) => setTimeout(r, 35))
+    assert.equal(existsSync(r1.path), true)
+    assert.equal(readFileSync(r1.path, 'utf8').trim(), 'secret-2')
+
+    // 再过 50ms 超过新 TTL，文件自动清除
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(existsSync(r1.path), false)
+    assert.equal(lc.pendingCount('u1'), 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('VaultLifecycle：revoke 立即删除单个凭据，clearScope 清空整个作用域', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-vl-'))
+  try {
+    const target = fsVaultTarget(dir)
+    const lc = new VaultLifecycle(60_000)
+    const a = await lc.inject('u1', target, 'A', 'val-a')
+    const b = await lc.inject('u1', target, 'B', 'val-b')
+    assert.equal(lc.pendingCount('u1'), 2)
+
+    await lc.revoke('u1', target, 'A')
+    assert.equal(existsSync(a.path), false)
+    assert.equal(existsSync(b.path), true)
+    assert.equal(lc.pendingCount('u1'), 1)
+
+    await lc.clearScope('u1', target)
+    assert.equal(existsSync(b.path), false)
+    assert.equal(existsSync(join(dir, 'vault')), false)
+    assert.equal(lc.pendingCount('u1'), 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseVaultInjectTtlMs：空/非法回默认 15 分钟，0 关闭定时清理', () => {
+  assert.equal(parseVaultInjectTtlMs(undefined), 15 * 60 * 1000)
+  assert.equal(parseVaultInjectTtlMs(''), 15 * 60 * 1000)
+  assert.equal(parseVaultInjectTtlMs('-5'), 15 * 60 * 1000)
+  assert.equal(parseVaultInjectTtlMs('abc'), 15 * 60 * 1000)
+  assert.equal(parseVaultInjectTtlMs('0'), 0)
+  assert.equal(parseVaultInjectTtlMs('30000'), 30000)
 })
