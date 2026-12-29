@@ -2249,3 +2249,9 @@ html .computer .memory-actions button.send {
 .tool-group summary:hover { border-color: var(--accent); }
 .tool-group-actions { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
 .tool-group .row.tool { margin: 5px 0 0 12px; }
+
+.timeline-earlier {
+  align-self: center; background: transparent; color: var(--dim); padding: 6px 12px;
+  font-size: 12px; border: 1px solid var(--line); border-radius: 18px; cursor: pointer;
+}
+.timeline-earlier:hover { color: var(--accent); border-color: var(--accent); }

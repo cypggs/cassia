@@ -1,6 +1,6 @@
 'use client'
 
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
@@ -27,6 +27,8 @@ import { ApprovalCard } from './ApprovalCard'
  * 同一个 actionId 的多条事件折叠成一行，状态原地变化，
  * 否则一个跑 30 秒的命令会刷出几十条重复气泡。
  */
+const PAGE_SIZE = 64
+
 export function Timeline({
   events,
   sessionId,
@@ -60,9 +62,53 @@ export function Timeline({
   }
 
   const rows = collapse(events)
+  const grouped = groupTools(rows)
   const stats = replyStats(rows)
   const live = lastLiveStatus(events)
   const plan = lastPlan(events)
+
+  // Keep the full event list for statistics, search and the computer panel.
+  // Freeze the leading offset once, so incoming text never evicts a read row.
+  const [page, setPage] = useState<{ session: string | null; offset: number }>()
+  const pending = grouped.findIndex(e => !Array.isArray(e) && e.type === 'approvalUpdate' && e.status === 'pending')
+  const maxOffset = Math.max(0, Math.min(grouped.length - PAGE_SIZE, pending < 0 ? Infinity : pending))
+  const offset = highlightEventId ? 0 : page?.session === sessionId ? Math.min(maxOffset, page.offset) : maxOffset
+  const anchor = useRef<{ node: Element; top: number } | null>(null)
+  useLayoutEffect(() => {
+    if (grouped.length && (page?.session !== sessionId || page.offset !== offset)) {
+      setPage({ session: sessionId, offset })
+    }
+    const saved = anchor.current
+    if (saved && saved.node.isConnected && rootRef.current?.parentElement) {
+      rootRef.current.parentElement.scrollTop += saved.node.getBoundingClientRect().top - saved.top
+    }
+    anchor.current = null
+  }, [sessionId, offset, grouped.length, page])
+
+  const showEarlier = useCallback((all = false) => {
+    if (!offset) return
+    const node = rootRef.current?.querySelector('.timeline-earlier')?.nextElementSibling
+    if (node) anchor.current = { node, top: node.getBoundingClientRect().top }
+    setPage({ session: sessionId, offset: all ? 0 : Math.max(0, offset - PAGE_SIZE) })
+  }, [offset, sessionId])
+
+  useEffect(() => {
+    if (!offset) return
+    const panel = rootRef.current?.parentElement
+    if (!panel) return
+    const onScroll = () => {
+      if (panel.scrollTop < 96 && !following.current) showEarlier()
+    }
+    const onFind = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') showEarlier(true)
+    }
+    panel.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('keydown', onFind, true)
+    return () => {
+      panel.removeEventListener('scroll', onScroll)
+      window.removeEventListener('keydown', onFind, true)
+    }
+  }, [offset, showEarlier])
 
   // Remember the reader's position before the next chunk increases scrollHeight.
   useLayoutEffect(() => {
@@ -107,7 +153,12 @@ export function Timeline({
         </div>
       )}
 
-      {groupTools(rows).map((e) => {
+      {offset > 0 && (
+        <button className="timeline-earlier" type="button" onClick={() => showEarlier()}>
+          ↑ {lang === 'zh' ? '查看更早的消息' : 'Show earlier messages'}
+        </button>
+      )}
+      {grouped.slice(offset).map((e) => {
         if (Array.isArray(e)) {
           const actions = [...new Set(e.map(step => step.message.action))].join(' · ')
           return (

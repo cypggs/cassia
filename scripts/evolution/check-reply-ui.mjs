@@ -19,6 +19,8 @@ const history = [{ ...chat, id: 'u', sender: 'user', timestamp: 100, content: '�
 let lists = 0
 let finishJoin
 io.on('connection', socket => {
+  socket.on('search_messages', (_, ack) => ack([{ sessionId: session.id, sessionKind: 'main',
+    sessionTitle: '主聊天', eventId: 'past-0', timestamp: 1, snippet: '旧记录' }]))
   socket.on('list_sessions', (_, ack) => { lists++; ack([session]) })
   socket.on('join_session', ({ sessionId }, ack) => {
     if (sessionId === 'late') {
@@ -106,6 +108,37 @@ try {
       finishJoin = undefined
       await page.waitForTimeout(180)
       assert.equal(await page.locator('[data-event-id="stale"]').count(), 0)
+    }
+    if (!process.env.MEASURE_BASELINE) {
+      const older = Array.from({length: 200}, (_, i) => ({ ...history[0], id: 'past-' + i,
+        timestamp: i - 200, content: '旧记录 ' + i }))
+      history.unshift(...older)
+      await page.reload()
+      await page.locator('.timeline-earlier').waitFor()
+      await page.waitForTimeout(200)
+      assert.equal(await page.locator('.timeline [data-event-id]').count(), 61)
+      assert.ok(Math.abs(await gap()) < 3)
+      const firstVisible = await page.locator('.timeline [data-event-id]').first().getAttribute('data-event-id')
+      const node = page.locator('[data-event-id="' + firstVisible + '"]')
+      const before = await node.evaluate(n => {
+        n.closest('.timeline').parentElement.scrollTop = 50
+        return n.getBoundingClientRect().top
+      })
+      await page.locator('[data-event-id="past-90"]').waitFor()
+      const after = await node.evaluate(n => n.getBoundingClientRect().top)
+      assert.ok(Math.abs(after - before) < 3, JSON.stringify({ before, after }))
+      await page.keyboard.press('Control+f')
+      await page.locator('[data-event-id="past-0"]').waitFor()
+      assert.equal(await page.locator('.timeline [data-event-id]').count(), 202)
+      if (width === 1360) {
+        await page.reload()
+        await page.locator('.timeline-earlier').waitFor()
+        await page.locator('.side-search-input').fill('旧记录')
+        await page.locator('.search-hit').click()
+        await page.locator('[data-event-id="past-0"].hit-highlight').waitFor()
+      }
+      history.splice(0, older.length)
+      console.log('PASS large history window, preserved reading anchor and full search', {before, after})
     }
     assert.deepEqual(errors, [])
     await page.close()
