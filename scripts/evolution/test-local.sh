@@ -42,7 +42,7 @@ for i in {1..80}; do
   sleep .25
 done
 kill -0 "$socket" "$runtime" || { tail "$dir/"*.log; exit 1; }
-node scripts/evolution/check-runtime-auth.mjs "$dir/host/CASSIA_SIGNING_KEY"
+node scripts/evolution/check-runtime-auth.mjs "$dir/host/CASSIA_SIGNING_KEY" "${1:-}"
 node scripts/evolution/check-chat.mjs http://127.0.0.1:18432
 if [[ ${1:-} == --replay ]]; then
   node scripts/evolution/replay.mjs || { tail "$dir/"*.log; exit 1; }

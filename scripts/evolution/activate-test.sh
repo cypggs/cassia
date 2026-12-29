@@ -25,11 +25,11 @@ files=$(git diff --name-only "$secure" "$rev")
 bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/local-sandbox/select\.sh|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = f0f729f856aa03370b477997c92feead2fdbe6aa
+test "$(git rev-parse "$rev:agent-runtime/src")" = 6f5d5df021c6485999e89bd58809e38c46179c94
 test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = 88acdca5c638845eba055b4c48fa7f0c449392bb
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
-01880ea9b1bf1ec4983e32cb0607ca0db5d9a1ff9ed43a5ade8cf1efd6f8e0a2  index.js
+91776c98241374b93daf447058f884c34b02200b84ba37004d6cedf84f9157cd  index.js
 6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
 cb27b66f5a0d43d843e14fb654e204f274e22c054be96e1532c94b6234a855d4  ../pi-extension/persistent-shell.ts
 710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js

@@ -29,4 +29,31 @@ try {
     assert.equal((await closed)[0], 4401)
   }
   console.log('PASS runtime requires fresh per-session controller proof')
+  if (process.argv[3] === '--replay') {
+    // Reattach to a warm Pi without replaying the user prompt or restarting it.
+    const sessionId = 'insights-warm-attach'
+    async function attach() {
+      const {ws,challenge} = await connect()
+      const frames = []
+      await new Promise((resolve,reject)=>{
+        ws.on('message', raw=>{
+          const msg = JSON.parse(raw.toString())
+          if (msg.type === 'prompt_assembly') frames.push(msg.report)
+          if (msg.type === 'attach_ready') msg.ok ? resolve() : reject(Error('attach failed'))
+        })
+        ws.send(JSON.stringify({type:'attach',sessionId,proof:proof(challenge,sessionId),
+          sharedSandbox:true,sessionKind:'side',insights:true,promptPipeline:true}))
+      })
+      return { ws, frames }
+    }
+    const first = await attach()
+    assert.ok(first.frames[0]?.totalTokens > 0)
+    const next = await attach()
+    assert.equal(next.frames.length,1)
+    assert.equal(next.frames[0].assembledAt,first.frames[0].assembledAt)
+    next.ws.send(JSON.stringify({type:'session_close'}))
+    first.ws.close()
+    next.ws.close()
+    console.log('PASS warm reconnect preserves prompt assembly counters')
+  }
 } finally { clearTimeout(timer) }

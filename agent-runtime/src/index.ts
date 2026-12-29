@@ -331,6 +331,11 @@ function attachClient(sessionId: string, opts: AttachOpts, ws: WebSocket): Agent
       error: 'approval_guard_not_ready',
     })
   } else if (existing.ready && !existing.reviving) {
+    // A replacement controller has an empty prompt cache. A warm Pi will not
+    // emit another ready event, so replay the assembly report to this client.
+    if (existing.lastAssemblyReport) {
+      sendFrame(ws, { type: 'prompt_assembly', report: existing.lastAssemblyReport })
+    }
     sendFrame(ws, {
       type: 'attach_ready',
       sessionId,
