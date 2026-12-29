@@ -247,6 +247,7 @@
   color: var(--ok);
 }
 .ci-table {
+  container-type: inline-size;
   overflow: auto;
 }
 .ci table {
@@ -438,6 +439,52 @@
 }
 .ci-table tbody tr:nth-child(3) {
   border-top: 2px solid var(--line);
+}
+.ci-table td small {
+  display: none;
+}
+@container (max-width: 660px) {
+  .ci-table table,
+  .ci-table tbody {
+    display: block;
+    white-space: normal;
+  }
+  .ci-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .ci-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    border-top: 1px solid var(--line);
+    padding: 12px 0;
+  }
+  .ci-table td {
+    text-align: left;
+    border: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+  .ci-table td:first-child {
+    grid-column: span 2;
+    position: static;
+    font-weight: 600;
+  }
+  .ci-table td:nth-child(2) {
+    color: var(--dim);
+    text-align: right;
+  }
+  .ci-table td small {
+    display: block;
+    font-size: 11px;
+  }
+  .ci-table td:nth-child(2) small {
+    display: inline;
+  }
 }
 @media (max-width: 580px) {
   .ci-filters {

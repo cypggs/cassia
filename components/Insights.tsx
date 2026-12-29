@@ -157,6 +157,14 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const list = filtered.filter((r) => !issue || r.issues.includes(issue))
   const s = stats(filtered)
   const runs = compare(filtered)
+  const columns = [
+    'P50',
+    'P95',
+    l('首动作', 'First'),
+    l('失败', 'Failed'),
+    l('验收通过', 'Verified'),
+    l('平均用量', 'Avg tokens'),
+  ]
   const delta = runs.A.p50 != null && runs.B.p50 != null ? runs.B.p50 - runs.A.p50 : null
   const tokenDelta =
     runs.A.metered && runs.B.metered
@@ -352,17 +360,10 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                     <table>
                       <thead>
                         <tr>
-                          {[
-                            l('分组', 'Group'),
-                            'N',
-                            'P50',
-                            'P95',
-                            l('首动作', 'First'),
-                            l('失败', 'Failed'),
-                            l('验收通过', 'Verified'),
-                            l('平均用量', 'Avg tokens'),
-                          ].map((x) => (
-                            <th key={x}>{x}</th>
+                          {[l('分组', 'Group'), 'N', ...columns].map((x) => (
+                            <th key={x} scope="col">
+                              {x}
+                            </th>
                           ))}
                         </tr>
                       </thead>
@@ -374,13 +375,23 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                                 {i >= 2 ? l('版本 ', 'Build ') : ''}
                                 {x.version.slice(0, 10)}
                               </td>
-                              <td>{x.n}</td>
-                              <td>{ms(x.p50)}</td>
-                              <td>{ms(x.p95)}</td>
-                              <td>{ms(x.firstP50)}</td>
-                              <td>{x.failed}</td>
-                              <td>{ratio(x.passed, x.judged)}</td>
-                              <td>{x.metered ? count(Math.round(x.tokens / x.metered)) : '—'}</td>
+                              <td>
+                                <small aria-hidden="true">N = </small>
+                                {x.n}
+                              </td>
+                              {[
+                                ms(x.p50),
+                                ms(x.p95),
+                                ms(x.firstP50),
+                                x.failed,
+                                ratio(x.passed, x.judged),
+                                x.metered ? count(Math.round(x.tokens / x.metered)) : '—',
+                              ].map((value, j) => (
+                                <td key={columns[j]}>
+                                  <small aria-hidden="true">{columns[j]}</small>
+                                  {value}
+                                </td>
+                              ))}
                             </tr>
                           ),
                         )}
