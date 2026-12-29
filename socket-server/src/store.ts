@@ -25,6 +25,17 @@ import type {
 import type { CommercialStore } from './commercial/store.js'
 
 /**
+ * Resume queries include the cursor itself so an empty result means "unknown".
+ * Only assistant text can be updated in place during disconnect. Refresh its
+ * snapshot by ID, but never replay an already consumed terminal delta.
+ */
+export function resumeEvents(inclusive: AgentEvent[]): AgentEvent[] {
+  const cursor = inclusive[0]
+  if (cursor?.type === 'chat' && cursor.sender === 'assistant' && !cursor.origin) return inclusive
+  return inclusive.slice(1)
+}
+
+/**
  * 开放模式（无登录用户）下，所有会话共享这一个逻辑 user_sandboxes.id。
  * 鉴权模式下 id = InsForge userId（UUID）。
  */
@@ -397,7 +408,7 @@ export interface CoreStore {
   append(sessionId: string, event: AgentEvent): void
   /** 支持按索引逆向流式读取的存储可避免主聊每次发言加载全部历史。 */
   recentHandoffs?(sessionId: string): Promise<ChatEvent[]>
-  /** 游标续传:返回 lastMessageId 之后的事件;游标未知则返回全部 */
+  /** 游标续传，助手流式文本会带回游标本身，未知游标返回全部 */
   eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]>
   renameSession(id: string, title: string): Promise<void>
   /** 置顶/取消置顶。置顶用时间戳而不是布尔 —— 同一批置顶的也要有先后 */

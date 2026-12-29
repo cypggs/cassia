@@ -32,6 +32,7 @@ import {
   DEFAULT_SIDE_TITLE,
   escapeLike,
   isActivityEvent,
+  resumeEvents,
   isMainSideChat,
   isSharedSandbox,
   parseSearchTerms,
@@ -295,7 +296,7 @@ export class PgStore implements Store {
     )
   }
 
-  /** 游标续传：返回 lastMessageId 之后的事件；游标未知则返回全部 */
+  /** 含游标查询，避免最新游标被当成未知而全量重放 */
   async eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]> {
     if (!lastMessageId) {
       const { rows } = await this.pool.query(
@@ -305,19 +306,13 @@ export class PgStore implements Store {
       return rows.map((r) => r.payload as AgentEvent)
     }
     const { rows } = await this.pool.query(
-      `SELECT payload FROM events WHERE session_id = $1 AND (ts, seq) > (
+      `SELECT payload FROM events WHERE session_id = $1 AND (ts, seq) >= (
          SELECT ts, seq FROM events WHERE id = $2 AND session_id = $1
        ) ORDER BY ts, seq`,
       [sessionId, lastMessageId],
     )
-    if (rows.length === 0) {
-      const total = await this.pool.query(
-        'SELECT COUNT(*)::int AS n FROM events WHERE session_id = $1',
-        [sessionId],
-      )
-      if (total.rows[0].n > 0) return this.eventsSince(sessionId)
-    }
-    return rows.map((r) => r.payload as AgentEvent)
+    if (!rows.length) return this.eventsSince(sessionId)
+    return resumeEvents(rows.map(r => r.payload as AgentEvent))
   }
 
   // ── 凭据保险箱（CAS-281 Stage 5） ──────────────────────────────────

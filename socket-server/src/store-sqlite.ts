@@ -35,6 +35,7 @@ import {
   DEFAULT_SIDE_TITLE,
   escapeLike,
   isActivityEvent,
+  resumeEvents,
   isMainSideChat,
   isSharedSandbox,
   parseSearchTerms,
@@ -741,7 +742,7 @@ export class SqliteStore implements Store {
     return collectRecentHandoffs(newestFirst())
   }
 
-  /** 游标续传：返回 lastMessageId 之后的事件；游标未知则返回全部 */
+  /** 含游标查询，避免最新游标被当成未知而全量重放 */
   async eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]> {
     let rows: EventRow[]
     if (!lastMessageId) {
@@ -751,19 +752,15 @@ export class SqliteStore implements Store {
     } else {
       rows = this.db
         .prepare(
-          `SELECT payload FROM events WHERE session_id = ? AND (ts, rowid) > (
+          `SELECT payload FROM events WHERE session_id = ? AND (ts, rowid) >= (
              SELECT ts, rowid FROM events WHERE id = ? AND session_id = ?
            ) ORDER BY ts, rowid`,
         )
         .all(sessionId, lastMessageId, sessionId) as unknown as EventRow[]
-      if (rows.length === 0) {
-        const total = this.db
-          .prepare('SELECT COUNT(*) AS n FROM events WHERE session_id = ?')
-          .get(sessionId) as unknown as { n: number }
-        if (total.n > 0) return this.eventsSince(sessionId)
-      }
+      if (!rows.length) return this.eventsSince(sessionId)
+      return resumeEvents(rows.map(r => JSON.parse(r.payload) as AgentEvent))
     }
-    return rows.map((r) => JSON.parse(r.payload) as AgentEvent)
+    return rows.map(r => JSON.parse(r.payload) as AgentEvent)
   }
 
   // ── 凭据保险箱（CAS-281 Stage 5） ──────────────────────────────────

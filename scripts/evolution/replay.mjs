@@ -71,6 +71,12 @@ try {
       console.log('PASS delayed response: notice shown then cleared, no persistent status')
     } else assert.deepEqual(notices, [])
   }
+  const history = await s.timeout(5000).emitWithAck('join_session', { sessionId })
+  const lastMessageId = history.events.filter(e => !e.noPersistent).at(-1).id
+  const diff = await s.timeout(5000).emitWithAck('join_session', { sessionId, lastMessageId })
+  const historyRows = diff.events.filter(e => !e.noPersistent)
+  console.log('Resume at last event:', historyRows.length, 'persistent rows')
+  assert.equal(historyRows.length, 0)
   assert.equal(requests, 2)
   console.log('PASS two main-chat turns through Pi and loopback model')
 } finally {
