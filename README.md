@@ -203,6 +203,10 @@ export E2B_API_KEY=e2b_...
 - 原生 E2B 画面**浏览器直连**沙箱（`wss://5901-<sandboxId>.e2b.app/websockify`），控制面只搬 KB 级事件；模板名在 `SCREEN_TEMPLATES`（`cassia` / `agentbox`）内才带画面，纯终端模板用 `cassia-lite`。
 - 原生 E2B 超时动作为 `pause` 快照保留，快照有平台保留期，过期被清后下次自动新建空沙箱（会话历史仍在 SQLite）。
 
+## Cassia Insights
+
+侧栏点击 **Insights → 开启采集**，查看新任务的模型请求、工具耗时、上下文、用量及异常。按轮回放，定位原对话，标记结果与 A/B 分组。也可以让 Cassia 调用只读工具 `cassia_insights` 分析最近的任务。默认不采集。开放模式共享记录。详见[指标口径、隐私、部署及验收](docs/23-insights.md)。
+
 ## 模型配置（所有模式通用）
 
 沙箱内 pi 启动时**只传 `--model` 不传 `--provider`**，因此 `PI_MODEL` 强烈建议写成 **`provider/model` 前缀格式**（裸模型 ID 在有 `PI_PROVIDER` 或 `ANTHROPIC_BASE_URL` 时控制面会自动补前缀，见 `socket-server/src/models.ts`，但显式写全最稳）：

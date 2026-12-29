@@ -170,3 +170,30 @@ test('a long-running tool remains visible while the request is still in flight',
   assert.ok(live.ok && live.rows?.[0].issues.includes('slowTool'))
   x.dispose()
 })
+test('idle refresh is lightweight but never hides a new, live, regraded or expired trace', () => {
+  let now = 0
+  const x = new Insights(':memory:', 'mock', 'build', 'dev', true, () => now)
+  const list = (known?: string, days = 1, owner = 'a') => {
+    const res = x.request(owner, { op: 'list', known, days })
+    assert.ok(res.ok)
+    return res
+  }
+  const key = list().revision
+  assert.ok(key)
+  assert.equal(list(key).rows, undefined)
+  assert.deepEqual(list(key, 1, 'b').rows, [])
+  assert.deepEqual(list(key, 7).rows, [])
+  x.begin('a', 's', 'main')
+  const live = list(key)
+  assert.equal(live.revision, undefined)
+  assert.equal(live.rows?.[0].state, 'live')
+  x.finish('s', 'ended')
+  const sealed = list()
+  assert.equal(list(sealed.revision).rows, undefined)
+  x.request('a', { op: 'grade', id: sealed.rows?.[0].id, verdict: 'pass' })
+  const graded = list(sealed.revision)
+  assert.equal(graded.rows?.[0].verdict, 'pass')
+  now += 86400001
+  assert.deepEqual(list(graded.revision).rows, [])
+  x.dispose()
+})

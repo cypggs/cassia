@@ -29,6 +29,11 @@ const time = (n: number) =>
     second: '2-digit',
     hour12: false,
   })
+function share(n: number, total: number) {
+  if (!total) return '—'
+  const pct = (n * 100) / total
+  return pct > 0 && pct < 1 ? '<1%' : +pct.toFixed(1) + '%'
+}
 const ratio = (n: number, d: number) => (d ? n + ' / ' + d : '—')
 
 function useLabels() {
@@ -104,6 +109,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const [daily, setDaily] = useState(false)
   const [highlight, setHighlight] = useState<number>()
   const seq = useRef(0)
+  const revision = useRef<string | undefined>(undefined)
   const ask = useCallback(
     async (p: InsightQuery) => {
       const request = ++seq.current
@@ -113,6 +119,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
         if (!res?.ok) throw Error()
         setError(false)
         setEnabled(res.enabled)
+        if (p.op === 'list') revision.current = res.revision
         if (res.rows) setRows(res.rows)
         if (res.trace) setTrace(res.trace)
         return true
@@ -133,7 +140,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   useEffect(() => {
     if (id && !live) return
     const tick = () => {
-      if (!document.hidden) void refresh()
+      if (!document.hidden) void (id ? refresh() : ask({ op: 'list', days, known: revision.current }))
     }
     const interval = setInterval(tick, live ? 2000 : 15000)
     document.addEventListener('visibilitychange', tick)
@@ -141,7 +148,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
       clearInterval(interval)
       document.removeEventListener('visibilitychange', tick)
     }
-  }, [refresh, live, id])
+  }, [refresh, live, id, ask, days])
   const names = new Map(sessions.map((x) => [x.id, x.title]))
   const title = (r: TraceRow) => names.get(r.session) || word(r.source)
   const siblings = trace ? rows.filter((r) => r.session === trace.session) : []
@@ -150,6 +157,19 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const list = filtered.filter((r) => !issue || r.issues.includes(issue))
   const s = stats(filtered)
   const runs = compare(filtered)
+  const delta = runs.A.p50 != null && runs.B.p50 != null ? runs.B.p50 - runs.A.p50 : null
+  const tokenDelta =
+    runs.A.metered && runs.B.metered
+      ? Math.round(runs.B.tokens / runs.B.metered - runs.A.tokens / runs.A.metered)
+      : null
+  const order = new Map<string, number>()
+  const sessionCounts = new Map<string, number>()
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i],
+      n = (sessionCounts.get(r.session) ?? 0) + 1
+    sessionCounts.set(r.session, n)
+    order.set(r.id, n)
+  }
   const total = Object.values(s.totals).reduce((a, b) => a + b, 0)
   const issues = (Object.keys(s.findings) as Issue[]).sort((a, b) => s.findings[b]! - s.findings[a]!)
   const periods = days === 1 ? 24 : days
@@ -158,11 +178,11 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const buckets: { start: number; p50: number | null; n: number; id?: string; failed?: boolean }[] = daily
     ? Array.from({ length: periods }, (_, i) => {
         const start = now - (periods - i) * step
-        const { p50, n } = stats(filtered.filter((r) => r.start >= start && r.start < start + step))
+        const { p50, durationN: n } = stats(filtered.filter((r) => r.start >= start && r.start < start + step))
         return { start, p50, n }
       })
     : filtered
-        .filter((r) => r.state !== 'live')
+        .filter((r) => r.state !== 'live' && r.state !== 'interrupted')
         .slice(0, 36)
         .reverse()
         .map((r) => ({ start: r.start, p50: r.ms, n: 1, id: r.id, failed: r.state === 'failed' }))
@@ -243,7 +263,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
             )
           ) : (
             <>
-              <div className="ci-line">
+              <div className="ci-line ci-filters">
                 <button className={!tab ? 'pick' : ''} onClick={() => setTab(false)}>
                   {l('执行概览', 'Overview')}
                 </button>
@@ -310,6 +330,24 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                       'Assign A or B in replay. Match tasks, models and criteria. Descriptive only.',
                     )}
                   </p>
+                  {delta != null && (
+                    <div className="ci-selection ci-difference">
+                      <strong>{l('B 相对 A', 'B vs A')}</strong>
+                      <span>
+                        P50 {delta > 0 ? '+' : delta < 0 ? '−' : ''}
+                        {ms(Math.abs(delta))}
+                      </span>
+                      {tokenDelta != null && (
+                        <span>
+                          {l('平均用量', 'Avg tokens')} {tokenDelta > 0 ? '+' : ''}
+                          {count(tokenDelta)}
+                        </span>
+                      )}
+                      <small>
+                        {l('样本', 'Samples')} A {runs.A.durationN} · B {runs.B.durationN}
+                      </small>
+                    </div>
+                  )}
                   <div className="ci-table">
                     <table>
                       <thead>
@@ -332,7 +370,10 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                         {[{ version: 'A', ...runs.A }, { version: 'B', ...runs.B }, ...runs.releases].map(
                           (x, i) => (
                             <tr key={i}>
-                              <td title={x.version}>{x.version.slice(0, 10)}</td>
+                              <td title={x.version}>
+                                {i >= 2 ? l('版本 ', 'Build ') : ''}
+                                {x.version.slice(0, 10)}
+                              </td>
                               <td>{x.n}</td>
                               <td>{ms(x.p50)}</td>
                               <td>{ms(x.p95)}</td>
@@ -434,7 +475,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                           .map((k) => (
                             <span key={k}>
                               <i data-kind={k} />
-                              {word(k)} {Math.round((s.totals[k] * 100) / total)}%
+                              {word(k)} {share(s.totals[k], total)}
                             </span>
                           ))}
                       </div>
@@ -462,7 +503,12 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
               {list.slice(0, limit).map((r) => (
                 <button data-trace={r.id} className="ci-row" key={r.id} onClick={() => go(r.id)}>
                   <div>
-                    <strong>{title(r)}</strong>
+                    <strong>
+                      {(sessionCounts.get(r.session) ?? 0) > 1 && (
+                        <span className="ci-num">#{order.get(r.id)}</span>
+                      )}
+                      {title(r)}
+                    </strong>
                     <small>
                       {time(r.start)} · {word(r.source)} · {r.version.slice(0, 7)}
                     </small>
@@ -559,12 +605,25 @@ function Replay({
   const firstWait = longest?.firstByte == null ? 0 : longest.firstByte - longest.at
   const advice =
     major === 'model'
-      ? firstWait > heavy.ms / 2
+      ? longest?.reasoningMs && longest.reasoningMs > heavy.ms / 2 && longest.reasoningMs >= 1000
         ? l(
-            '首包等待占主导，可对照测试更短的输入或更快的模型。',
-            'Time to first data dominates. Compare smaller inputs or a faster model.',
+            '第 ' +
+              (heavy.i + 1) +
+              ' 步推理耗时 ' +
+              ms(longest.reasoningMs) +
+              '。同类任务可对照较低的推理强度，复核验收结果。',
+            'Step ' +
+              (heavy.i + 1) +
+              ' spent ' +
+              ms(longest.reasoningMs) +
+              ' reasoning. Test lower effort on matched tasks and check quality.',
           )
-        : l('优先检查请求轮次与输出长度。', 'Review request count and output size.')
+        : firstWait > heavy.ms / 2
+          ? l(
+              '首包等待占主导，可对照测试更短的输入或更快的模型。',
+              'Time to first data dominates. Compare smaller inputs or a faster model.',
+            )
+          : l('优先检查请求轮次与输出长度。', 'Review request count and output size.')
       : major === 'approval'
         ? l('先核对人工审批的等待时间。', 'Check time waiting for approval.')
         : major === 'tool'
@@ -651,12 +710,14 @@ function Replay({
                   {i + 1} · {s.name || word(s.lane)} {complete && s.state !== 'ok' ? word(s.state ?? '') : ''}
                 </span>
                 <small>
-                  +{ms(s.at)} {label && ' · ' + label}
+                  <span>+{ms(s.at)}</span>
+                  {label && label.split(' · ').map((part, j) => <span key={j}> · {part}</span>)}
                 </small>
               </div>
               <div className="ci-track">
                 <i
                   data-kind={s.lane}
+                  data-failed={complete && s.state === 'error'}
                   style={{
                     left: (100 * s.at) / (r.ms || 1) + '%',
                     width: (100 * (stop - s.at)) / (r.ms || 1) + '%',
@@ -673,6 +734,22 @@ function Replay({
           <strong>
             #{r.steps.indexOf(detail) + 1} · {detail.name || word(detail.lane)}
           </strong>
+          {detail.lane === 'context' && (
+            <span>
+              {l('提示词估算', 'Est. prompt')} {count(r.context?.tokens)} · {l('层数', 'Layers')}{' '}
+              {count(r.context?.layers)}
+            </span>
+          )}
+          {detail.lane === 'reply' && (
+            <span>
+              {l('首次可见文本', 'First visible text')} +{ms(detail.at)}
+            </span>
+          )}
+          {detail.lane !== 'model' && detail.end != null && detail.end <= end && (
+            <span>
+              +{ms(detail.at)} → +{ms(detail.end)} · {ms(detail.end - detail.at)}
+            </span>
+          )}
           {detail.lane === 'model' && detail.end != null && detail.end <= end && (
             <>
               <span>
@@ -698,7 +775,7 @@ function Replay({
       {r.ms > 0 && !r.dropped && (
         <p className="ci-evidence">
           <strong>
-            {word(major)} · {ms(r.times[major])} · {Math.round((100 * r.times[major]) / r.ms)}%
+            {word(major)} · {ms(r.times[major])} · {share(r.times[major], r.ms)}
           </strong>{' '}
           {advice}
         </p>
@@ -740,16 +817,18 @@ function Replay({
             </button>
           ))}
           <div className="ci-push" />
-          <small>{l('实验分组', 'Cohort')}</small>
-          {(['A', 'B'] as const).map((c) => (
-            <button
-              key={c}
-              className={r.cohort === c ? 'pick' : ''}
-              onClick={() => ask({ op: 'grade', id: r.id, cohort: r.cohort === c ? '' : c })}
-            >
-              {c}
-            </button>
-          ))}
+          <div className="ci-line ci-cohort">
+            <small>{l('实验分组', 'Cohort')}</small>
+            {(['A', 'B'] as const).map((c) => (
+              <button
+                key={c}
+                className={r.cohort === c ? 'pick' : ''}
+                onClick={() => ask({ op: 'grade', id: r.id, cohort: r.cohort === c ? '' : c })}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
         </div>
       )}
       <footer>Trace · {r.id}</footer>

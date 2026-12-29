@@ -115,6 +115,9 @@ function overview({ steps, ...row }: InsightTrace): TraceRow {
 export class Insights {
   private active = new Map<string, Turn>()
   private prefs = new Map<string, boolean>()
+  // Keep only an opaque revision, never a second copy of trace rows. A live
+  // turn, a change of owner/window or an aging sample forces a fresh response.
+  private idle = new Map<string, { revision: string; days: number; until: number }>()
   private db: DatabaseSync
   private cleanup: NodeJS.Timeout
   private lastWarning = 0
@@ -374,6 +377,7 @@ export class Insights {
   }
 
   private save(t: Turn, now: number) {
+    this.idle.delete(t.owner)
     const r = snapshot(t, now)
     // On restart a missing terminal event is explicitly unknown, never a success.
     const row = overview(r)
@@ -394,6 +398,7 @@ export class Insights {
   }
 
   forget(owner: string, sid: string) {
+    this.idle.delete(owner)
     if (this.active.get(sid)?.owner === owner) this.active.delete(sid)
     this.safe(() => this.db.prepare('DELETE FROM traces WHERE owner=? AND sid=?').run(owner, sid))
   }
@@ -428,16 +433,30 @@ export class Insights {
     return (
       this.safe<InsightResponse>(() => {
         if (p.op === 'list') {
-          const rows = this.history(owner, p.days, typeof p.session === 'string' ? p.session : undefined)
-          return { ok: true, enabled: this.enabled(owner), rows }
+          const days = p.days === 1 || p.days === 7 ? p.days : 30
+          const session = typeof p.session === 'string' ? p.session : undefined
+          const tag = this.idle.get(owner)
+          const enabled = this.enabled(owner)
+          const valid = tag && tag.days === days && this.clock() <= tag.until
+          if (!session && valid && p.known === tag.revision) {
+            return { ok: true, enabled, revision: tag.revision }
+          }
+          const rows = this.history(owner, days, session)
+          if (session || rows.some((r) => r.state === 'live')) return { ok: true, enabled, rows }
+          const revision = valid ? tag.revision : nid()
+          const oldest = rows.at(-1)
+          this.idle.set(owner, { revision, days, until: oldest ? oldest.start + days * DAY : Infinity })
+          return { ok: true, enabled, rows, revision }
         }
         if (p.op === 'enable' && typeof p.enabled === 'boolean') {
           this.db.prepare('INSERT OR REPLACE INTO prefs VALUES (?,?)').run(owner, Number(p.enabled))
+          this.idle.delete(owner)
           this.prefs.set(owner, p.enabled)
           if (!p.enabled) {
             for (const [sid, t] of this.active) if (t.owner === owner) this.finish(sid, 'interrupted')
           }
         } else if (p.op === 'clear') {
+          this.idle.delete(owner)
           this.db.prepare('DELETE FROM traces WHERE owner=?').run(owner)
           for (const [sid, t] of this.active) if (t.owner === owner) this.active.delete(sid)
         } else if (p.op === 'trace' || p.op === 'grade') {
@@ -449,6 +468,7 @@ export class Insights {
               trace.verdict = p.verdict
             else if (p.cohort === 'A' || p.cohort === 'B' || p.cohort === '') trace.cohort = p.cohort
             else return { ok: false }
+            this.idle.delete(owner)
             trace.issues = findings(trace, trace.steps)
             this.db
               .prepare('UPDATE traces SET summary=? WHERE owner=? AND id=?')

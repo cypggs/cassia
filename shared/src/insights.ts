@@ -60,14 +60,14 @@ export type TraceRow = {
 }
 export type InsightTrace = TraceRow & { steps: Step[] }
 export type InsightQuery =
-  | { op: 'list'; days?: number; session?: string }
+  | { op: 'list'; days?: number; session?: string; known?: string }
   | { op: 'trace'; id: string }
   | { op: 'enable'; enabled: boolean }
   | { op: 'clear' }
   | { op: 'grade'; id: string; verdict?: Verdict; cohort?: Cohort }
 export type InsightResponse =
   | { ok: false }
-  | { ok: true; enabled: boolean; rows?: TraceRow[]; trace?: InsightTrace }
+  | { ok: true; enabled: boolean; revision?: string; rows?: TraceRow[]; trace?: InsightTrace }
 
 export const lanes: Lane[] = ['approval', 'agent', 'tool', 'model', 'sandbox', 'queue']
 export const lanesWithOther: (Lane | 'other')[] = [...lanes, 'other']
@@ -125,7 +125,10 @@ export function tokens(r: TraceRow) {
 
 export function stats(rows: TraceRow[]) {
   const done = rows.filter((r) => r.state !== 'live')
-  const durations = done.map((r) => r.ms).sort((a, b) => a - b)
+  const durations = done
+    .filter((r) => r.state !== 'interrupted')
+    .map((r) => r.ms)
+    .sort((a, b) => a - b)
   const starts = done.flatMap((r) => r.firstAction ?? []).sort((a, b) => a - b)
   const quantile = (a: number[], q: number) => a[Math.ceil(a.length * q) - 1] ?? null
   const judged = done.filter((r) => r.verdict !== 'unknown')
@@ -141,6 +144,7 @@ export function stats(rows: TraceRow[]) {
     failed: done.filter((r) => ['failed', 'interrupted'].includes(r.state)).length,
     judged: judged.length,
     passed: judged.filter((r) => r.verdict === 'pass').length,
+    durationN: durations.length,
     p50: quantile(durations, 0.5),
     p95: quantile(durations, 0.95),
     firstP50: quantile(starts, 0.5),

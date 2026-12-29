@@ -338,7 +338,7 @@
   font-weight: 500;
 }
 .ci-trend i[data-failed='true'],
-.ci-step [data-state='error'] + i {
+.ci-track i[data-failed='true'] {
   background: var(--err);
 }
 .ci-selection,
@@ -408,5 +408,80 @@
   }
   .ci input {
     min-width: 38px;
+  }
+}
+
+.ci-num {
+  font: 12px var(--mono);
+  color: var(--dim);
+  margin-right: 8px;
+}
+.ci-step small span {
+  display: inline-block;
+  white-space: nowrap;
+  font-weight: 400;
+}
+.ci-cohort {
+  flex-wrap: nowrap;
+}
+.ci-difference {
+  margin: 12px 0;
+}
+.ci-difference strong {
+  color: var(--accent);
+}
+.ci-table :is(td, th):first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  background: var(--panel);
+}
+.ci-table tbody tr:nth-child(3) {
+  border-top: 2px solid var(--line);
+}
+@media (max-width: 580px) {
+  .ci-filters {
+    display: grid;
+    grid-template-columns: max-content max-content minmax(0, 1fr) max-content;
+    gap: 5px;
+  }
+  .ci-filters .ci-push {
+    display: none;
+  }
+  .ci-filters select {
+    max-width: 100%;
+    min-width: 0;
+    width: 100%;
+    font-size: 12px;
+  }
+  .ci .ci-filters button {
+    font-size: 12px;
+  }
+  .ci-metrics > div:last-child {
+    grid-column: span 2;
+  }
+  .ci-metrics > div:last-child small {
+    text-wrap: balance;
+  }
+  .ci-cohort {
+    width: 100%;
+  }
+  .ci .ci-cohort small {
+    width: 60px;
+  }
+  .ci .ci-metrics small {
+    font-size: 11px;
+  }
+  .ci .ci-step {
+    grid-template-columns: 39% minmax(0, 1fr) 61px;
+  }
+  .ci .ci-step small span {
+    font-size: 10px;
+  }
+  .ci .ci-cohort {
+    padding-bottom: 4px;
+  }
+  .ci .ci-row div strong {
+    font-size: 12px;
   }
 }
