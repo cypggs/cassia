@@ -137,7 +137,6 @@ const RUNTIME_AUTH_TOKEN =
 
 const store = await createStore()
 const evolutionDir = process.env.CASSIA_EVOLUTION_DIR
-const turnObserver = evolutionDir ? new TurnObserver() : undefined
 // 重启时把遗留的挂起审批单按 fail-closed 标记为超时拒绝
 await store.expirePendingApprovals().catch((e) =>
   console.warn('[approval] 启动清理过期审批失败:', e instanceof Error ? e.message : e),
@@ -745,6 +744,12 @@ if (isAgs() || LOCAL_DESKTOP) {
 }
 
 io.use((socket, next) => commercial.authMiddleware(socket, next))
+
+const turnObserver = evolutionDir ? new TurnObserver(
+  (sessionId, text) => io.to(sessionId).emit('event', { sessionId, event: systemEvent(text) }),
+  (name, ms) => console.log('[evolution] ' + name + '=' + ms),
+) : undefined
+if (turnObserver) setInterval(() => turnObserver.tick(), 1000).unref()
 
 function emit(sessionId: string, event: AgentEvent): void {
   const latency = turnObserver?.observe(sessionId, event)
@@ -2304,6 +2309,7 @@ io.on('connection', (socket) => {
     if (target.kind === 'main' || target.protected) return ack?.(false)
 
     await cancelSessionPendingApprovals(p.sessionId, userId, 'session_deleted')
+    turnObserver?.cancel(p.sessionId)
     abortTracker.deleteSession(p.sessionId)
     eventQueue.clearSession(p.sessionId)
     jobRegistry.deleteSession(p.sessionId)
@@ -2658,6 +2664,7 @@ io.on('connection', (socket) => {
     if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
 
     // 抢占式取消：在入串行队列之前同步标记取消并唤醒准备阶段（ensureRuntime / waitAndSend / steerAck）
+    turnObserver?.cancel(p.sessionId)
     const activeJobBeforeQueue = jobRegistry.getActive(p.sessionId)
     abortTracker.trigger(p.sessionId, activeJobBeforeQueue?.jobId)
     queuedPreStartSteers.delete(p.sessionId)

@@ -53,10 +53,11 @@ if health.get("evolution"):
         text=True, capture_output=True)
     if p.returncode not in (0, 1) or p.stderr.strip():
         raise RuntimeError("Cannot read journal")
-    samples = sorted(map(int, re.findall(r"^\[evolution\] first_text_ms=(\d+)$", p.stdout, re.M)))
+    for name in ("start_ms", "first_activity_ms", "first_text_ms", "tool_first_activity_ms"):
+        samples = sorted(map(int, re.findall(r"^\[evolution\] " + name + r"=(\d+)$", p.stdout, re.M)))
+        data[name] = {"n": len(samples), **{
+            "p" + str(k): samples[math.ceil(len(samples)*k/100)-1] if samples else None for k in (50,95)}}
     outcomes = re.findall(r"^\[evolution\] outcome=(completed|aborted|failed) steers=(\d+)$", p.stdout, re.M)
-    data["first_text_ms"] = {"n": len(samples), **{
-        "p" + str(k): samples[math.ceil(len(samples)*k/100)-1] if samples else None for k in (50,95)}}
     data["jobs"] = {k: sum(state == k for state,_ in outcomes) for k in ("completed","aborted","failed")}
     data["jobs"]["with_steers"] = sum(int(n) > 0 for _, n in outcomes)
     data["suggestions"] = [topic for topic in ("speed", "completion", "intervention")

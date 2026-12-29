@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { io } from 'socket.io-client'
 
+const slow = process.env.REPLAY_SLOW === '1'
 let requests = 0
 const model = createServer(async (req, res) => {
   assert.equal(req.method, 'POST')
@@ -15,6 +16,7 @@ const model = createServer(async (req, res) => {
   assert.ok(stream)
   const turn = ++requests
   assert.match(JSON.stringify(messages.at(-1)), new RegExp('test-turn-' + turn))
+  if (slow && turn === 2) await new Promise(resolve => setTimeout(resolve, 11500))
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   function send(type, data) {
     res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...data }) + '\n\n')
@@ -41,8 +43,13 @@ try {
   await s.timeout(5000).emitWithAck('join_session', { sessionId })
   for (const n of [1, 2]) {
     let answer
+    const notices = []
     const done = new Promise((resolve, reject) => {
       const onEvent = ({ event }) => {
+        if (event.type === 'liveStatus' && (event.text.includes('无需重复发送') || event.text === '')) {
+          assert.equal(event.noPersistent, true)
+          notices.push(event.text)
+        }
         if (event.type === 'chat' && event.sender === 'assistant') answer = event.content
         if (event.type === 'statusUpdate' && event.agentStatus !== 'running') {
           s.off('event', onEvent)
@@ -55,6 +62,14 @@ try {
     s.emit('send_message', { sessionId, text: 'test-turn-' + n })
     await done
     assert.equal(answer, 'OK ' + n)
+    if (slow && n === 2) {
+      assert.match(notices[0], /任务已启动/)
+      assert.equal(notices[1], '')
+      assert.equal(notices.length, 2)
+      const history = await s.timeout(5000).emitWithAck('join_session', { sessionId })
+      assert.ok(!history.events.some(e => e.type === 'liveStatus'))
+      console.log('PASS delayed response: notice shown then cleared, no persistent status')
+    } else assert.deepEqual(notices, [])
   }
   assert.equal(requests, 2)
   console.log('PASS two main-chat turns through Pi and loopback model')

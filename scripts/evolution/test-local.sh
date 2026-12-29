@@ -36,6 +36,8 @@ node scripts/evolution/check-chat.mjs http://127.0.0.1:18432
 if [[ ${1:-} == --replay ]]; then
   node scripts/evolution/replay.mjs || { tail "$dir/"*.log; exit 1; }
   grep -F '[evolution]' "$dir/socket.log"
+  test "$(grep -c '^\[evolution\] start_ms=' "$dir/socket.log")" = 2
+  test "$(grep -c '^\[evolution\] first_activity_ms=' "$dir/socket.log")" = 2
   test "$(grep -c '^\[evolution\] first_text_ms=' "$dir/socket.log")" = 2
   test "$(grep -c '^\[evolution\] outcome=completed steers=0' "$dir/socket.log")" = 2
   exit 0
