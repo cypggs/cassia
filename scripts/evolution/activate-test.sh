@@ -18,15 +18,23 @@ bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(socket-server/(src|test)/.*
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
-  for path in node_modules socket-server/node_modules socket-server/.workspace; do
-    ln -s "$base/$path" "$release/$path"
+  ln -s "$base/socket-server/.workspace" "$release/socket-server/.workspace"
+  # Link external dependencies individually. Linking node_modules itself
+  # would resolve @cassia/shared to the base checkout's stale event types.
+  for path in node_modules socket-server/node_modules; do
+    mkdir -p "$release/$path/@cassia"
+    for dep in "$base/$path/"* "$base/$path/.bin"; do
+      [[ ${dep##*/} = @cassia ]] || ln -s "$dep" "$release/$path/"
+    done
+    ln -s "$release/shared" "$release/$path/@cassia/shared"
   done
 fi
 cd "$release"
 test "$(git rev-parse HEAD)" = "$rev"
 test -z "$(git status --porcelain -- . ':!node_modules' ':!socket-server/node_modules' ':!socket-server/.workspace')"
-for path in node_modules socket-server/node_modules socket-server/.workspace; do
-  test "$(readlink "$path")" = "$base/$path"
+test "$(readlink socket-server/.workspace)" = "$base/socket-server/.workspace"
+for path in node_modules socket-server/node_modules; do
+  test "$(readlink "$path/@cassia/shared")" = "$release/shared"
 done
 test -f socket-server/.workspace/cassia.db
 test -x socket-server/node_modules/.bin/tsx
