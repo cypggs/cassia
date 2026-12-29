@@ -57,3 +57,11 @@ ssh -o BatchMode=yes ubuntu@cassiatest.cypggs.com python3 - "$cursor" < scripts/
 Pi 1.2 通过 assistantMessageEvent 传递文字增量。首段立即发送，后续合并 80 毫秒内的更新，在下次增量、文字块结束或最终消息时刷新。仅展示文字。若最终请求失败或被截断，保留已有文字并标记未完成。自动重试期间等待最终结果。聊天中同一步骤的连续三次以上成功调用默认收起，运行中、失败及审批保持独立展示。
 
 测试站沙箱运行时单独发布。2026-12-29 的 4e8ddfd 基于测试机原镜像新增编译后的 translate.js 和源映射。旧镜像保留为 localhost/cassia-local:before-4e8ddfd，新镜像为 localhost/cassia-local:evolution-4e8ddfd。控制面发布脚本只接受经过核对的源码和运行时文件指纹，不会切换镜像。后续运行时发布需重新对比源码与已部署编译产物。回退前确认无任务、排程、终端和待处理审批。暂停 cassia-socket，将原镜像重新标记为 cassia-local:installed，重启 cassia-sandbox，核对挂载 cassia-home、只读根、运行时健康和浏览器状态，再启动控制面、复查聊天与恢复。重启沙箱会重置临时桌面进程。不可删除用户数据卷。
+
+## 长历史与验收
+
+聊天初次展示最多 64 个最近的事件或工具组，遇到未处理审批会扩大范围。上翻到顶部会继续展示前一批，也可以点「查看更早的消息」。站内搜索命中和浏览器 Ctrl/Cmd+F 快捷键会展开历史。全部事件仍保留在客户端用于用量、工具与断线恢复。
+
+运行 node scripts/evolution/check-history-ui.mjs 在测试站只读抽样。需要 Chrome 和 playwright-core。每种视口三次，记录收到 Socket.IO 历史响应到第二个动画帧回调的时间、解码后数据大小、首屏节点与展开后行数。此时间是渲染近似值，未包含网络等待。浏览器版本、机器负载与聊天内容均会影响结果。
+
+运行 python3 -B -m unittest discover -s scripts/evolution 验证汇总与需求读取。读取游标失效时先用 0 回看最近一批并与本机已审阅记录核对。不要自动跳过未审阅的消息。
