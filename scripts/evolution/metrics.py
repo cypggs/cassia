@@ -17,6 +17,60 @@ with urllib.request.urlopen("http://127.0.0.1:4000/healthz", timeout=5) as resp:
     health = json.load(resp)
 db = sqlite3.connect((repo / "socket-server/.workspace/cassia.db").as_uri() + "?mode=ro", uri=True)
 db.execute("pragma query_only=on")
+def distribution(samples):
+    values = sorted(samples)
+    return {"n": len(values), **{
+        "p" + str(k): values[math.ceil(len(values)*k/100)-1] if values else None for k in (50,95)}}
+
+
+def stream_stats():
+    # Final text and usage are persisted, but the UI estimates speed from
+    # visible text after the first delta. Match shared/src/reply-stats.ts.
+    # Keep deleted experiment sessions out of this retained-chat measure.
+    rates, firsts, tool_firsts = [], [], []
+    measured, legacy, no_text = 0, 0, 0
+    start = None
+    previous = None
+    has_tool = has_text = False
+    rows = db.execute("""
+        SELECT session_id, ts, json_extract(payload, '$.type'), json_extract(payload, '$.sender'),
+               json_extract(payload, '$.agentStatus'), json_extract(payload, '$.stream.firstAt'),
+               json_extract(payload, '$.stream.firstTokens'), json_extract(payload, '$.stream.tokens')
+        FROM events WHERE ts >= ? AND ts < ?
+          AND json_extract(payload, '$.type') IN ('chat', 'statusUpdate', 'toolUsed')
+          AND json_extract(payload, '$.origin') IS NULL
+          AND coalesce(json_extract(payload, '$.steer'), 0)=0
+        ORDER BY session_id, rowid
+    """, (since*1000, now*1000))
+    for session, ts, kind, sender, status, first, initial, tokens in rows:
+        if session != previous:
+            previous, start = session, None
+        if kind == "chat" and sender == "user":
+            start, has_tool, has_text = ts, False, False
+        elif kind == "toolUsed":
+            has_tool = True
+        elif kind == "statusUpdate" and status in ("stopped", "failed"):
+            if start is not None and not has_text:
+                no_text += 1
+            start = None
+        elif kind == "chat" and sender == "assistant":
+            valid = all(type(v) is int for v in (first, initial, tokens)) and first <= ts and 0 <= initial <= tokens
+            if valid:
+                measured += 1
+                if ts - first >= 500 and tokens > initial:
+                    rates.append(round((tokens - initial) * 1000 / (ts - first), 1))
+                if start is not None and not has_text and first >= start:
+                    (tool_firsts if has_tool else firsts).append(first - start)
+            else:
+                legacy += 1
+            has_text = True
+    return {"sampled_replies": measured, "unsampled_replies": legacy,
+            "estimated_visible_tps": distribution(rates),
+            "first_text_before_tools_ms": distribution(firsts),
+            "first_text_after_tools_ms": distribution(tool_firsts),
+            "ended_without_text": no_text}
+
+
 def counts(query):
     return dict(db.execute(query, (since * 1000, now * 1000)))
 
@@ -40,12 +94,14 @@ data = {
         where ts>=? and ts<? and json_extract(payload,'$.type')='statusUpdate'
         and json_extract(payload,'$.agentStatus') in ('running','failed','stopped') group by 1"""),
     "approval_requests": db.execute("select count(*) from approval_audits where created_at>=? and created_at<?", (since*1000, now*1000)).fetchone()[0],
+    "retained_chat": stream_stats(),
     "site_llm_turns": turns,
     "site_llm_tokens": {"input": inputs, "output": outputs, "cache_read": reads, "cache_write": writes},
     "llm_records_with_zero_cost": zero_cost,
     "site_llm_recorded_usd": micros / 1_000_000,
     "llm_cost_status": "no_samples" if not turns else "unknown" if zero_cost else "recorded",
 }
+db.close()
 if health.get("evolution"):
     # journalctl --grep exits 1 when the selected window is empty.
     p = subprocess.run(["journalctl", "-u", "cassia-socket", "--since", "@" + str(since),
@@ -54,9 +110,8 @@ if health.get("evolution"):
     if p.returncode not in (0, 1) or p.stderr.strip():
         raise RuntimeError("Cannot read journal")
     for name in ("start_ms", "first_activity_ms", "first_text_ms", "tool_first_activity_ms"):
-        samples = sorted(map(int, re.findall(r"^\[evolution\] " + name + r"=(\d+)$", p.stdout, re.M)))
-        data[name] = {"n": len(samples), **{
-            "p" + str(k): samples[math.ceil(len(samples)*k/100)-1] if samples else None for k in (50,95)}}
+        samples = map(int, re.findall(r"^\[evolution\] " + name + r"=(\d+)$", p.stdout, re.M))
+        data[name] = distribution(samples)
     outcomes = re.findall(r"^\[evolution\] outcome=(completed|aborted|failed) steers=(\d+)$", p.stdout, re.M)
     data["jobs"] = {k: sum(state == k for state,_ in outcomes) for k in ("completed","aborted","failed")}
     data["jobs"]["with_steers"] = sum(int(n) > 0 for _, n in outcomes)

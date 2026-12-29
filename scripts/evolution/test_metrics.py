@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 class MetricsTest(unittest.TestCase):
-    def collect(self, records):
+    def collect(self, records, events=()):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
             folder = home / "cassia/socket-server/.workspace"
@@ -20,10 +20,12 @@ class MetricsTest(unittest.TestCase):
             db.executescript("""
                 CREATE TABLE usage_records (created_at, record_type, cost_micros,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens);
-                CREATE TABLE events (ts, payload);
+                CREATE TABLE events (session_id, ts, payload);
                 CREATE TABLE approval_audits (created_at);
             """)
             db.executemany("INSERT INTO usage_records VALUES (?,?,?,?,?,?,?)", records)
+            db.executemany("INSERT INTO events VALUES (?,?,?)",
+                           ((sid, ts, json.dumps(event)) for sid, ts, event in events))
             db.commit()
             db.close()
             output = io.StringIO()
@@ -39,6 +41,26 @@ class MetricsTest(unittest.TestCase):
                              (1000, "sandbox_runtime", 5, 0, 0, 0, 0)])
         self.assertEqual(data["llm_cost_status"], "no_samples")
         self.assertEqual(data["site_llm_turns"], 0)
+
+    def test_stream_and_legacy_are_not_mixed(self):
+        user = dict(type="chat", sender="user")
+        reply = dict(type="chat", sender="assistant")
+        stream = dict(firstAt=1500, firstTokens=3, tokens=62)
+        end = dict(type="statusUpdate", agentStatus="stopped")
+        result = self.collect([], [
+            ("a", 1000, user), ("b", 1100, user), ("b", 1200, dict(type="toolUsed")),
+            ("a", 1300, dict(user, steer=True)), ("b", 1350, dict(reply, origin={"kind": "scheduled"})),
+            ("a", 2500, dict(reply, stream=stream)), ("b", 1600, dict(reply, stream=stream)),
+            ("a", 2700, end), ("b", 2700, end), ("c", 2000, user), ("c", 2010, end),
+            ("d", 2000, user), ("d", 2400, reply), ("d", 2500, end),
+            ("e", 2500, dict(reply, stream=dict(stream, firstAt=2800))),
+        ])["retained_chat"]
+        self.assertEqual(result["estimated_visible_tps"], dict(n=1, p50=59, p95=59))
+        self.assertEqual(result["sampled_replies"], 2)
+        self.assertEqual(result["unsampled_replies"], 2)
+        self.assertEqual(result["first_text_before_tools_ms"]["p50"], 500)
+        self.assertEqual(result["first_text_after_tools_ms"]["p50"], 400)
+        self.assertEqual(result["ended_without_text"], 1)
 
     def test_mixed_pricing_preserves_usage(self):
         data = self.collect([(1000, "llm_turn", 0, 10, 2, 100, 0),

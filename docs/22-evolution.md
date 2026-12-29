@@ -35,6 +35,7 @@ ssh -o BatchMode=yes ubuntu@cassiatest.cypggs.com python3 - "$cursor" < scripts/
 - start_ms 从普通用户消息事件计到首次收到运行状态。first_activity_ms 计到首条回复、工具、审批、计划或说明。tool_first_activity_ms 只看工具先行的样本。这些指标不包含等待提示。
 - 首次活动前等待 10、30、90 秒时短暂提示，无额外模型请求。首个活动、终止、换轮时撤下。可执行 `REPLAY_SLOW=1 bash scripts/evolution/test-local.sh --replay` 验证慢响应和历史。
 - first_text_ms 统计控制面收到普通用户消息事件到首条非空助手文本的时间，排除插话和主动汇报，不包含客户端渲染。发布前没有采集的样本不补零。
+- retained_chat 只按窗口内保留的聊天事件统计，已删除的验收会话不参与。estimated_visible_tps 对至少 500 毫秒且有增量的回复按条统计。首段可见文字延迟按是否已有工具调用分列，起点是普通用户消息，只计算有首段采样的对话。ended_without_text 包括用户叫停、纯工具和失败等情形，仅用作排查线索。日志中的 jobs 和 first_text_ms 仍可包含已删除的验收会话。
 - jobs 是启用后控制面观察到的结束状态。completed 只代表执行结束。判断真实完成还要验证目标文件、页面或业务结果。with_steers 表示有插话的任务数，approval_requests 单独列示。减少干预不能靠关闭必要审批。
 - status_events 是保留在数据库的状态事件数量，删除的会话不在内。没有样本时报告空缺，不能折算成成功率。日志来自 systemd journal，轮转和重启可能影响窗口完整性。
 
