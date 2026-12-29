@@ -1,3 +1,4 @@
+import { ReplySamples } from '../../shared/src/reply-stats.js'
 import { TurnObserver, evolutionReply } from './evolution.js'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -745,6 +746,7 @@ if (isAgs() || LOCAL_DESKTOP) {
 
 io.use((socket, next) => commercial.authMiddleware(socket, next))
 
+const replySamples = new ReplySamples()
 const turnObserver = evolutionDir ? new TurnObserver(
   (sessionId, text) => io.to(sessionId).emit('event', { sessionId, event: systemEvent(text) }),
   (name, ms) => console.log('[evolution] ' + name + '=' + ms),
@@ -752,6 +754,7 @@ const turnObserver = evolutionDir ? new TurnObserver(
 if (turnObserver) setInterval(() => turnObserver.tick(), 1000).unref()
 
 function emit(sessionId: string, event: AgentEvent): void {
+  if (event.type === 'chat') replySamples.observe(event, MODEL)
   const latency = turnObserver?.observe(sessionId, event)
   if (latency !== undefined) console.log('[evolution] first_text_ms=' + latency)
   store.append(sessionId, event)

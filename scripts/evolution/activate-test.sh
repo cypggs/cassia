@@ -13,8 +13,8 @@ flock -n 9
 cd "$base"
 test -z "$(git status --porcelain)"
 git merge-base --is-ancestor HEAD "$rev"
-# Only controller sources, a type-only feature declaration, tests and docs in this release lane.
-bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(socket-server/(src|test)/.*\.ts|shared/src/events\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+# The UI lane is limited to the reviewed chat presentation files.
+bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
@@ -30,6 +30,27 @@ for path in node_modules socket-server/node_modules socket-server/.workspace; do
 done
 test -f socket-server/.workspace/cassia.db
 test -x socket-server/node_modules/.bin/tsx
+web_overlay=/etc/systemd/system/cassia-web.service.d/80-evolution.conf
+web_base=$(systemctl show cassia-web -p WorkingDirectory --value)
+web_rev=$(git -C "$web_base" rev-parse HEAD)
+web_changed=0
+if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts; then
+  web_changed=1
+  git merge-base --is-ancestor "$web_rev" "$rev"
+  export NEXT_PUBLIC_SOCKET_URL=https://cassiatest.cypggs.com
+  export NEXT_TELEMETRY_DISABLED=1
+  support=$(sed -n 's/^NEXT_PUBLIC_SUPPORT_EMAIL=//p' "$base/.env.production")
+  if [[ -n $support ]]; then export NEXT_PUBLIC_SUPPORT_EMAIL="$support"; fi
+  node_modules/.bin/next build
+  node_modules/.bin/next start -H 127.0.0.1 -p 18441 >"$root/preview.log" 2>&1 &
+  preview=$!
+  trap 'kill "$preview" 2>/dev/null || true' EXIT
+  curl --retry 12 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:18441/ -o "$root/preview.html"
+  kill "$preview"
+  wait "$preview" || true
+  trap - EXIT
+  grep -Fq "$(cat .next/BUILD_ID)" "$root/preview.html"
+fi
 # An active task, approval or schedule must not be interrupted by a restart.
 python3 - <<'PY'
 import sqlite3
@@ -48,10 +69,17 @@ if [[ -f "$overlay" ]]; then
   git merge-base --is-ancestor "$previous" "$rev"
 fi
 echo "Previous override saved in $old (empty = no override)"
+web_old=$(mktemp "$root/web-previous.XXXXXXXX")
+if [[ -f $web_overlay ]]; then cp "$web_overlay" "$web_old"; fi
+echo "Previous web override saved in $web_old (empty = no override)"
 rollback() {
   echo "Activation failed, restoring previous controller" >&2
   if [[ -s $old ]]; then sudo -n install -m 644 "$old" "$overlay"; else sudo -n rm -f "$overlay"; fi
+  if [[ $web_changed == 1 ]]; then
+    if [[ -s $web_old ]]; then sudo -n install -m 644 "$web_old" "$web_overlay"; else sudo -n rm -f "$web_overlay"; fi
+  fi
   sudo -n systemctl daemon-reload
+  if [[ $web_changed == 1 ]]; then sudo -n systemctl restart cassia-web; fi
   sudo -n systemctl restart cassia-socket
   curl --retry 12 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:4000/healthz >/dev/null
 }
@@ -70,7 +98,16 @@ sudo -n systemctl restart cassia-socket
 curl --retry 15 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:4000/healthz |
   python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["ok"] and d["release"]==sys.argv[1] and d["evolution"] and d["approvalGate"] and d["sandboxProvider"]=="local" else 1)' "$rev"
 node scripts/evolution/check-chat.mjs http://127.0.0.1:4000
-curl -fsS --max-time 10 https://cassiatest.cypggs.com/ -o /dev/null
+if [[ $web_changed == 1 ]]; then
+  printf '[Service]\nWorkingDirectory=%s\n' "$release" > "$root/web-next.conf"
+  sudo -n install -D -m 644 "$root/web-next.conf" "$web_overlay"
+  sudo -n systemctl daemon-reload
+  sudo -n systemctl restart cassia-web
+  curl --retry 12 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:3000/ -o "$root/active.html"
+  grep -Fq "$(cat .next/BUILD_ID)" "$root/active.html"
+fi
+curl -fsS --max-time 12 https://cassiatest.cypggs.com/ -o "$root/public.html"
+if [[ $web_changed == 1 ]]; then grep -Fq "$(cat .next/BUILD_ID)" "$root/public.html"; fi
 node scripts/evolution/check-chat.mjs https://cassiatest.cypggs.com
 trap - EXIT
 echo "Active test controller $rev"

@@ -2186,3 +2186,38 @@ html .computer .memory-actions button.send {
 .memory-diff .diff-add { color: #3a9e5f; }
 .memory-diff .diff-del { color: #d05050; }
 .memory-diff-legend { font-size: 11px; }
+
+/* Reply metadata stays on one line while counts change. */
+.row.assistant:has(.reply-head) { flex-direction: column; gap: 3px; min-width: 0; }
+.reply-head {
+  display: flex; align-items: flex-start; gap: 8px; max-width: 100%; min-width: 0;
+  font-size: 11.5px; line-height: 22px; color: color-mix(in srgb, var(--dim) 72%, var(--fg));
+  font-variant-numeric: tabular-nums;
+}
+.reply-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 18ch; }
+.reply-stats { min-width: 0; }
+.reply-stats summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; white-space: nowrap; }
+.reply-stats summary::-webkit-details-marker { display: none; }
+.reply-stats[open] summary svg { transform: rotate(180deg); }
+.reply-output { color: var(--fg); }
+.reply-speed {
+  min-width: 8ch; padding: 0 6px; text-align: center; line-height: 18px;
+  background: #087b86; color: #fff; font-size: 11px; font-weight: 600; border-radius: 5px;
+}
+.reply-details {
+  max-width: min(260px, 54vw); margin: 5px 0; padding: 7px 10px; border-radius: 8px;
+  line-height: 1.7; border: 1px solid var(--line); background: var(--panel-2); overflow-wrap: anywhere;
+}
+.reply-copy {
+  display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+  border: 0; background: transparent; padding: 0 4px; color: inherit; cursor: pointer; height: 22px;
+  border-radius: 5px;
+}
+.reply-copy:hover, .reply-copy:focus-visible { color: var(--fg); background: var(--panel-2); }
+
+.reply-speed[data-band='slow'] { background: #ad3152; }
+.reply-speed[data-band='moderate'] { background: #f6cb61; color: #402900; }
+.reply-speed[data-band='normal'] { background: #28784c; }
+.reply-speed[data-band='average'] { background: color-mix(in srgb, var(--dim) 15%, transparent); color: var(--fg); }
+.reply-plain summary { cursor: pointer; color: var(--accent); white-space: normal; }
+.reply-plain pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }

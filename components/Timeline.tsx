@@ -14,6 +14,8 @@ import type {
 } from '@cassia/shared'
 import { downloadSessionFile } from '@/lib/commercial/authToken'
 import { useI18n } from '@/lib/i18n'
+import { ReplyHeader } from './ReplyHeader'
+import { replyStats } from '@/shared/src/reply-stats'
 import { ApprovalCard } from './ApprovalCard'
 
 /**
@@ -50,6 +52,7 @@ export function Timeline({
   const endRef = useRef<HTMLDivElement>(null)
 
   const rows = collapse(events)
+  const stats = replyStats(rows)
   const live = lastLiveStatus(events)
   const plan = lastPlan(events)
 
@@ -98,6 +101,9 @@ export function Timeline({
                 .filter(Boolean)
                 .join(' ')}
             >
+              {e.sender === 'assistant' && !e.origin && !e.noPersistent && (
+                <ReplyHeader stats={stats.get(e.id)} content={e.content} />
+              )}
               <div className="bubble">
                 {e.steer && (
                   <div className="bubble-steer-tag">↳ {t('job.steerTag')}</div>
@@ -220,6 +226,15 @@ function OriginBadge({
  * react-markdown 默认不渲染原始 HTML，注入安全；GFM 补表格/删除线/任务列表。
  */
 const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content: string }) {
+  const { lang } = useI18n()
+  if (content.length > 100_000) {
+    return (
+      <details className="reply-plain">
+        <summary>{lang === 'zh' ? '长回复，展开查看纯文本' : 'Long reply · show plain text'} · {content.length.toLocaleString()}</summary>
+        <pre>{content}</pre>
+      </details>
+    )
+  }
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>

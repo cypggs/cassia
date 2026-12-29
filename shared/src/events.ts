@@ -181,6 +181,8 @@ export interface ChatEvent extends EventBase {
   attachments?: { name: string; path: string; size: number }[]
   /** 跨会话来源标记（如从旁聊一键发回主聊天的摘要卡片） */
   origin?: ChatOrigin
+  /** First visible text sample and running token estimate for this reply. */
+  stream?: { model?: string; firstAt: number; firstTokens: number; tokens: number }
   /** true = 任务运行中的高优先级插话（steer）消息 */
   steer?: boolean
   /** 关联的运行中作业 ID */

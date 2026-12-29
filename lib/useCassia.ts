@@ -34,6 +34,7 @@ import type {
 import { SOCKET_URL, getSocketToken, authHeaders } from './commercial/authToken'
 import type { PromptAssemblyViewModel } from '@/components/PromptPanel'
 import { useWallet } from './commercial/useWallet'
+import { ReplySamples } from '@/shared/src/reply-stats'
 import { useI18n } from './i18n'
 
 export { SOCKET_URL }
@@ -174,6 +175,7 @@ export function useCassia() {
   const [stickySharedSandbox, setStickySharedSandbox] = useState<SandboxUpdateEvent | null>(null)
   /** 当前会话的沙箱日志（logs_update 推送累积；切会话清空重拉） */
   const [logs, setLogs] = useState<LogLine[]>([])
+  const [replySamples] = useState(() => new ReplySamples())
   const lastIdRef = useRef<string | undefined>(undefined)
   /** 会话加载失败计数（join ack null）—— 页面据此弹 toast 提示重试 */
   const [loadError, setLoadError] = useState(0)
@@ -343,6 +345,8 @@ export function useCassia() {
         updateStickySandbox([event])
       }
       if (sid !== currentSessionRef.current) return
+      // Support an older controller until its next idle deployment.
+      if (event.type === 'chat' && !event.stream) replySamples.observe(event)
       applyEvents([event])
     })
     s.on('session_updated', ({ session }: { session: SessionSummary }) => {
