@@ -133,6 +133,7 @@ interface Agent {
   pendingToolRpcs: Map<string, PendingToolRpcEntry>
   /** pi 当前是否处于运行中（agent_start → agent_settled），用于消除 steer 边界竞态 */
   running: boolean
+  measure?: boolean
   /** 会话级日志环形缓冲（pi stderr + runtime 生命周期，回传控制面排障用） */
   logBuffer: SessionLogBuffer
   /** 若 steer 在本轮即将结束的毫秒级窗口到达并滞留在 pi 队列，settled 后自动升格为新 prompt */
@@ -149,6 +150,7 @@ interface AttachOpts {
   userId?: string
   /** 会话语义类型：main（主聊天，注入记忆/人格文件）| side（轻量隔离旁聊） */
   sessionKind?: SessionKind
+  insights?: boolean
   /** Stage 3 feature flags */
   approvalGate?: boolean
   memoryFiles?: boolean
@@ -250,6 +252,7 @@ function runtimeConfigKey(opts: AttachOpts): string {
     schedulerEnabled: opts.schedulerEnabled !== false,
     browserGuard: opts.browserGuard !== false,
     vaultEnabled: opts.vaultEnabled !== false,
+    insights: opts.insights === true,
     promptPipeline: opts.promptPipeline !== false,
     approvalTimeoutMs: opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
     sharedSandbox: !!opts.sharedSandbox,
@@ -618,7 +621,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   }
   extensions.push(...BASE_EXTENSIONS)
   const insights = fileURLToPath(new URL('../pi-extension/insights.ts', import.meta.url))
-  if (!sessionId.startsWith('bg-') && existsSync(insights)) extensions.push(insights)
+  if (agent.opts.insights && existsSync(insights)) extensions.push(insights)
   if (spacesEnabled && existsSync(SPACE_TOOLS_EXTENSION)) {
     extensions.push(SPACE_TOOLS_EXTENSION)
   }
@@ -707,6 +710,9 @@ function spawnPi(sessionId: string, agent: Agent): void {
   agent.pi = pi
   agent.logBuffer.push('runtime', `spawn pi model=${agent.opts.model ?? MODEL} cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} approval=${approvalEnabled ? 'on' : 'off'}`)
 
+  // Observe only timing boundaries and numeric counters. Never copy a thought or tool argument.
+  let thinkingAt: number | undefined
+  let reasoningMs: number | undefined
   pi.on('event', (ev) => {
     if (agent.pi !== pi) return
     if (ev.type === 'extension_error') {
@@ -742,6 +748,31 @@ function spawnPi(sessionId: string, agent: Agent): void {
               } catch { /* ignore */ }
             }
           })
+      }
+    }
+    if (agent.measure) {
+      if (ev.type === 'message_start') {
+        thinkingAt = reasoningMs = undefined
+      } else if (ev.type === 'message_update') {
+        const part = ev.assistantMessageEvent as { type?: string } | undefined
+        if (part?.type === 'thinking_start') thinkingAt = Date.now()
+        if (part?.type === 'thinking_end' && thinkingAt != null) {
+          reasoningMs = (reasoningMs ?? 0) + Math.max(0, Date.now() - thinkingAt)
+          thinkingAt = undefined
+        }
+      } else if (ev.type === 'message_end') {
+        const msg = ev.message as { role?: string; usage?: Record<string, unknown> } | undefined
+        if (msg?.role === 'assistant' && msg.usage) {
+          const n = (v: unknown) => typeof v === 'number' && v >= 0 && Number.isFinite(v) ? v : 0
+          const u = msg.usage
+          broadcastFrame(sessionId, {
+            type: 'inference_metrics',
+            metrics: {
+              input: n(u.input), output: n(u.output), read: n(u.cacheRead), write: n(u.cacheWrite),
+              usd: n((u.cost as { total?: number })?.total) || undefined, reasoningMs,
+            },
+          })
+        }
       }
     }
     if (agent.opts.sharedSandbox) trackSharedFileTool(sessionId, agent, ev)
@@ -1169,6 +1200,7 @@ wss.on('connection', (ws, req) => {
       text?: string
       steerId?: string
       command?: string
+      measure?: boolean
       model?: string
       token?: string
       sharedSandbox?: boolean
@@ -1182,6 +1214,7 @@ wss.on('connection', (ws, req) => {
       schedulerEnabled?: boolean
       browserGuard?: boolean
       vaultEnabled?: boolean
+      insights?: boolean
       promptPipeline?: boolean
       approvalId?: string
       decision?: 'approve' | 'deny'
@@ -1230,6 +1263,7 @@ wss.on('connection', (ws, req) => {
             schedulerEnabled: msg.schedulerEnabled,
             browserGuard: msg.browserGuard,
             vaultEnabled: msg.vaultEnabled,
+            insights: msg.insights,
             promptPipeline: msg.promptPipeline,
           },
           ws,
@@ -1260,6 +1294,7 @@ wss.on('connection', (ws, req) => {
       switch (msg.type) {
         case 'prompt': {
           if (!msg.text) break
+          agent.measure = msg.measure === true
           if (agent.approvalGuardBroken) {
             broadcast(sessionId, {
               id: `guard-blocked-${sessionId}-${Date.now()}`,

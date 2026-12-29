@@ -22,13 +22,15 @@ case "$(git rev-parse "$rev:deploy/local-sandbox/select.sh")" in
   *) exit 1 ;;
 esac
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/local-sandbox/select\.sh|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/local-sandbox/select\.sh|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|pi-extension/insights)\.ts|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = e36fedabe0ec529e54da322bd1699c93fd351cd3
+test "$(git rev-parse "$rev:agent-runtime/src")" = f0f729f856aa03370b477997c92feead2fdbe6aa
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = c3d2ce38681d3dc0dcda04f11a802821dce00f41
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
-35e4b9be5ef7e68c7adfed44b12ed3df220b3c23c62b5555c510783ae6bcd436  index.js
+01880ea9b1bf1ec4983e32cb0607ca0db5d9a1ff9ed43a5ade8cf1efd6f8e0a2  index.js
+6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
 710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js
 df15f2835d1d254f14e0618f0407535d38654beafe56776cfa16e84e3caa30fa  model-relay.js
 8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
@@ -60,7 +62,7 @@ web_overlay=/etc/systemd/system/cassia-web.service.d/80-evolution.conf
 web_base=$(systemctl show cassia-web -p WorkingDirectory --value)
 web_rev=$(git -C "$web_base" rev-parse HEAD)
 web_changed=0
-if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts; then
+if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts; then
   web_changed=1
   git merge-base --is-ancestor "$web_rev" "$rev"
   export NEXT_PUBLIC_SOCKET_URL=https://cassiatest.cypggs.com

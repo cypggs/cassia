@@ -114,10 +114,21 @@ try {
   assert.equal(rows.length,4)
   assert.deepEqual(rows.map(x=>x.state),['ended','failed','ended','ended'])
   assert.equal(rows.reduce((n,r)=>n+r.calls,0),4)
-  assert.equal(rows.reduce((n,r)=>n+r.usage?.output||n,0),
+  assert.equal(rows.reduce((n,r)=>n+(r.usage?.output ?? 0),0),
     history.events.filter(e=>e.type==='usageReport').reduce((n,e)=>n+e.output,0))
   const {trace} = await query({op:'trace',id:rows[1].id})
   assert.ok(trace.issues.includes('modelError'))
+  const success = (await query({op:'trace',id:rows[0].id})).trace
+  const step = success.steps.find(s=>s.lane==='model')
+  assert.ok(step.firstByte >= step.at && step.firstByte <= step.end)
+  assert.equal(step.usage?.input,30)
+  assert.equal(step.usage?.output,2)
+  assert.equal(success.steps.filter(s=>s.lane==='context').length,1)
+  assert.deepEqual(step.usage,success.usage)
+  assert.equal(Object.values(success.times).reduce((a,b)=>a+b),success.ms)
+  assert.equal((await query({op:'enable',enabled:false})).enabled,false)
+  assert.equal((await query({op:'list'})).rows.length,4)
+  assert.equal((await query({op:'enable',enabled:true})).enabled,true)
   assert.doesNotMatch(JSON.stringify({rows,trace}),/private-fixture|test-turn-/)
   console.log('PASS Insights inferred 4 model requests and reconciled Pi output')
   assert.equal(requests, 4)

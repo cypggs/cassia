@@ -12,8 +12,20 @@ export type Step = {
   code?: number
   repeatOf?: number
   runtimeMs?: number
+  usage?: TraceRow['usage']
+  reasoningMs?: number
 }
-export type Issue = 'failed' | 'empty' | 'repeat' | 'retry' | 'stalled' | 'slowStart' | 'toolError' | 'rejected' | 'contextLimit' | 'modelError'
+export type Issue =
+  | 'failed'
+  | 'empty'
+  | 'repeat'
+  | 'retry'
+  | 'stalled'
+  | 'slowStart'
+  | 'toolError'
+  | 'rejected'
+  | 'contextLimit'
+  | 'modelError'
 export type Verdict = 'pass' | 'fail' | 'unknown'
 export type Cohort = 'A' | 'B' | ''
 export type TraceRow = {
@@ -71,9 +83,10 @@ export function partition(steps: Step[], ms: number) {
   }
   edges.sort((a, b) => a[0] - b[0])
   const open = new Map<Lane, number>()
-  let prev = 0, gap = 0
+  let prev = 0,
+    gap = 0
   function tick(at: number) {
-    const active = lanes.find(k => (open.get(k) ?? 0) > 0)
+    const active = lanes.find((k) => (open.get(k) ?? 0) > 0)
     times[active ?? 'other'] += at - prev
     if (!active) gap = Math.max(gap, at - prev)
     prev = at
@@ -90,11 +103,12 @@ export function findings(r: TraceRow, steps: Step[]) {
   const issues: Issue[] = []
   if (r.state === 'failed' || r.state === 'interrupted') issues.push('failed')
   if (r.verdict === 'fail') issues.push('rejected')
-  if (r.state === 'ended' && r.firstText == null && (r.source === 'side' || r.source === 'main')) issues.push('empty')
+  if (r.state === 'ended' && r.firstText == null && (r.source === 'side' || r.source === 'main'))
+    issues.push('empty')
   if (r.retries) issues.push('retry')
   if (r.repeats > r.retries) issues.push('repeat')
   if (r.errors) issues.push('toolError')
-  if (steps.some(s => s.lane === 'model' && s.state === 'error')) issues.push('modelError')
+  if (steps.some((s) => s.lane === 'model' && s.state === 'error')) issues.push('modelError')
   if (!r.dropped && r.gap >= 15000) issues.push('stalled')
   if ((r.firstAction ?? r.ms) >= 10000 && !r.times.approval) issues.push('slowStart')
   if (r.context?.truncated) issues.push('contextLimit')
@@ -107,37 +121,45 @@ export function tokens(r: TraceRow) {
 }
 
 export function stats(rows: TraceRow[]) {
-  const done = rows.filter(r => r.state !== 'live')
-  const durations = done.map(r => r.ms).sort((a,b) => a-b)
-  const starts = done.flatMap(r => r.firstAction ?? []).sort((a,b) => a-b)
+  const done = rows.filter((r) => r.state !== 'live')
+  const durations = done.map((r) => r.ms).sort((a, b) => a - b)
+  const starts = done.flatMap((r) => r.firstAction ?? []).sort((a, b) => a - b)
   const quantile = (a: number[], q: number) => a[Math.ceil(a.length * q) - 1] ?? null
-  const judged = done.filter(r => r.verdict !== 'unknown')
-  const totals = Object.fromEntries(lanesWithOther.map(k => [k, done.reduce((n, r) => n + r.times[k], 0)])) as TraceRow['times']
+  const judged = done.filter((r) => r.verdict !== 'unknown')
+  const totals = Object.fromEntries(
+    lanesWithOther.map((k) => [k, done.reduce((n, r) => n + r.times[k], 0)]),
+  ) as TraceRow['times']
   const findings: Partial<Record<Issue, number>> = {}
   for (const r of rows) for (const i of r.issues) findings[i] = (findings[i] ?? 0) + 1
   return {
-    n: done.length, live: rows.length - done.length,
-    ended: done.filter(r => r.state === 'ended').length,
-    failed: done.filter(r => ['failed','interrupted'].includes(r.state)).length,
-    judged: judged.length, passed: judged.filter(r => r.verdict === 'pass').length,
-    p50: quantile(durations, .5), p95: quantile(durations, .95),
-    firstP50: quantile(starts, .5), firstN: starts.length,
-    tokens: done.reduce((n,r) => n + (tokens(r) ?? 0), 0),
-    metered: done.filter(r => r.usage).length,
-    knownUsd: done.reduce((n,r) => n + (r.usage?.usd ?? 0), 0),
-    priced: done.filter(r => r.usage?.usd != null).length,
-    tools: done.reduce((n,r) => n + r.tools, 0),
-    errors: done.reduce((n,r) => n + r.errors, 0),
-    totals, findings,
+    n: done.length,
+    live: rows.length - done.length,
+    ended: done.filter((r) => r.state === 'ended').length,
+    failed: done.filter((r) => ['failed', 'interrupted'].includes(r.state)).length,
+    judged: judged.length,
+    passed: judged.filter((r) => r.verdict === 'pass').length,
+    p50: quantile(durations, 0.5),
+    p95: quantile(durations, 0.95),
+    firstP50: quantile(starts, 0.5),
+    firstN: starts.length,
+    tokens: done.reduce((n, r) => n + (tokens(r) ?? 0), 0),
+    metered: done.filter((r) => r.usage).length,
+    knownUsd: done.reduce((n, r) => n + (r.usage?.usd ?? 0), 0),
+    priced: done.filter((r) => r.usage?.usd != null).length,
+    tools: done.reduce((n, r) => n + r.tools, 0),
+    errors: done.reduce((n, r) => n + r.errors, 0),
+    totals,
+    findings,
   }
 }
 
 // Group explicitly graded control/treatment samples separately from observational releases.
 export function compare(rows: TraceRow[]) {
   return {
-    A: stats(rows.filter(r => r.cohort === 'A')),
-    B: stats(rows.filter(r => r.cohort === 'B')),
-    releases: Array.from(new Set(rows.map(r => r.version))).slice(0, 12)
-      .map(version => ({ version, ...stats(rows.filter(r => r.version === version)) })),
+    A: stats(rows.filter((r) => r.cohort === 'A')),
+    B: stats(rows.filter((r) => r.cohort === 'B')),
+    releases: Array.from(new Set(rows.map((r) => r.version)))
+      .slice(0, 12)
+      .map((version) => ({ version, ...stats(rows.filter((r) => r.version === version)) })),
   }
 }

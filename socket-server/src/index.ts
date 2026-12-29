@@ -1232,6 +1232,7 @@ function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: S
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
     vaultEnabled: VAULT_ENABLED,
+    insights: !!insights,
     promptPipeline: PROMPT_PIPELINE_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, u.userId)
@@ -1807,6 +1808,7 @@ function openLegacyBridge(
     schedulerEnabled: SCHEDULER_ENABLED,
     browserGuard: BROWSER_GUARD,
     vaultEnabled: VAULT_ENABLED,
+    insights: !!insights,
     promptPipeline: PROMPT_PIPELINE_ENABLED,
   })
   attachStage3BridgeHandlers(sessionId, bridge, ownerUserId)
@@ -1852,7 +1854,6 @@ function announceLegacyRunning(sessionId: string, l: LegacyLive): void {
     shared: false,
     vncUrl: l.screen ? undefined : vncUrl, webRTCUrl,
   }
-  insights?.observe(sessionId,event)
   store.append(sessionId, event)
   io.to(sessionId).emit('event', { sessionId, event: l.screen ? { ...event, vncUrl: l.screen.url } : event })
 }
@@ -3582,7 +3583,7 @@ async function deliverMessage(
       bridge,
       () => {
         if (isCancelled()) return false
-        const ok = bridge?.prompt(promptText) ?? false
+        const ok = bridge?.prompt(promptText, insights?.measuring(sessionId)) ?? false
         if (ok) {
           insights?.ready(sessionId)
           const report = lastPromptAssembly.get(sessionId)

@@ -1190,7 +1190,7 @@ export class Stage4Manager {
         }
         if (promptSent) return
         promptSent = true
-        if (bridge.prompt(prompt)) this.deps.insights?.ready(workerId)
+        if (bridge.prompt(prompt, this.deps.insights?.measuring(workerId))) this.deps.insights?.ready(workerId)
       })
 
       bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {

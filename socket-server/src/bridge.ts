@@ -43,6 +43,7 @@ export interface BridgeOptions {
   /** Stage 5：凭据保险箱工具开关 */
   vaultEnabled?: boolean
   /** Stage 6：宪法分层 + Prompt 组装流水线开关 */
+  insights?: boolean
   promptPipeline?: boolean
 }
 
@@ -175,6 +176,7 @@ export class RuntimeBridge extends EventEmitter {
         schedulerEnabled: this.opts.schedulerEnabled,
         browserGuard: this.opts.browserGuard,
         vaultEnabled: this.opts.vaultEnabled,
+        insights: this.opts.insights,
         promptPipeline: this.opts.promptPipeline,
       }))
       this.startHeartbeat()
@@ -212,6 +214,7 @@ export class RuntimeBridge extends EventEmitter {
         tool?: string
         args?: Record<string, unknown>
         report?: unknown
+        metrics?: unknown
         text?: string
       }
       try {
@@ -228,6 +231,10 @@ export class RuntimeBridge extends EventEmitter {
       }
       if (msg.type === 'model_request' || msg.type === 'model_cancel') {
         void relay.receive(msg as ModelRequest)
+        return
+      }
+      if (msg.type === 'inference_metrics') {
+        this.emit('inference_metrics', msg.metrics)
         return
       }
       if (msg.type === 'event' && msg.event) {
@@ -341,8 +348,8 @@ export class RuntimeBridge extends EventEmitter {
     return true
   }
 
-  prompt(text: string): boolean {
-    const sent = this.send({ type: 'prompt', text })
+  prompt(text: string, measure = false): boolean {
+    const sent = this.send({ type: 'prompt', text, measure })
     if (sent) this.relay?.begin()
     return sent
   }

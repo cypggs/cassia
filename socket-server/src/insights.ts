@@ -3,34 +3,73 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { nid, type AgentEvent, type ToolUsedEvent } from '@cassia/shared'
-import { compare, findings, partition, stats, type InsightResponse, type InsightTrace,
-  type Step, type TraceRow } from '../../shared/src/insights.js'
+import {
+  compare,
+  findings,
+  partition,
+  stats,
+  type InsightResponse,
+  type InsightTrace,
+  type Step,
+  type TraceRow,
+} from '../../shared/src/insights.js'
 import type { BridgePromptAssemblyReport, RuntimeBridge } from './bridge.js'
 
 const DAY = 86400000
 const MAX_STEPS = 512
-const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0
-const toolNames = new Set(['bash','edit','write','read','ls','find','grep','web_search','web_fetch',
-  'space_create','space_update','space_get','space_list','space_save_result','schedule_create','schedule_list',
-  'schedule_update','schedule_delete','cassia_insights','subagent','delegate','agent','browser','search','other'])
+const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0)
+const toolNames = new Set([
+  'bash',
+  'edit',
+  'write',
+  'read',
+  'ls',
+  'find',
+  'grep',
+  'web_search',
+  'web_fetch',
+  'space_create',
+  'space_update',
+  'space_get',
+  'space_list',
+  'space_save_result',
+  'schedule_create',
+  'schedule_list',
+  'schedule_update',
+  'schedule_delete',
+  'cassia_insights',
+  'subagent',
+  'delegate',
+  'agent',
+  'browser',
+  'search',
+  'other',
+])
 
 function toolInfo(e: ToolUsedEvent) {
   const d = e.detail
   let raw: string = e.tool
   let arg: unknown = e.message?.param
-  if (d && 'terminal' in d) { raw = 'bash'; arg = d.terminal.command }
+  if (d && 'terminal' in d) {
+    raw = 'bash'
+    arg = d.terminal.command
+  }
   if (d && 'textEditor' in d) {
     const t = d.textEditor
     raw = t.action === 'view' ? 'read' : t.action === 'create' ? 'write' : 'edit'
-    arg = [t.path,t.content,t.oldContent]
+    arg = [t.path, t.content, t.oldContent]
   }
   if (d && 'other' in d) {
     raw = d.other.action
-    arg = (d.other.payload as {args?: unknown})?.args ?? arg
+    arg = (d.other.payload as { args?: unknown })?.args ?? arg
   }
   // Short-lived correlation within this turn only. Neither args nor their hash leave memory.
-  const fingerprint = arg == null ? undefined :
-    createHash('sha256').update(JSON.stringify([raw,arg])).digest('base64')
+  const fingerprint =
+    arg == null
+      ? undefined
+      : createHash('sha256')
+          .update(JSON.stringify([raw, arg]))
+          .digest('base64')
   return { name: toolNames.has(raw) ? raw : 'other', fingerprint }
 }
 
@@ -40,9 +79,14 @@ type Turn = {
   open: Map<string, Step>
   seen: Map<string, number>
   usageIds: Set<string>
+  modelStep?: Step
+  assembledAt?: number
 }
 function add(t: Turn, s: Step, key?: string) {
-  if (t.data.steps.length >= MAX_STEPS) { t.data.dropped++; return }
+  if (t.data.steps.length >= MAX_STEPS) {
+    t.data.dropped++
+    return
+  }
   t.data.steps.push(s)
   if (key) t.open.set(key, s)
   return s
@@ -64,17 +108,25 @@ function snapshot(t: Turn, now: number) {
   return r
 }
 
-function overview({steps, ...row}: InsightTrace): TraceRow { return row }
+function overview({ steps, ...row }: InsightTrace): TraceRow {
+  return row
+}
 
 export class Insights {
-  private active = new Map<string,Turn>()
-  private prefs = new Map<string,boolean>()
+  private active = new Map<string, Turn>()
+  private prefs = new Map<string, boolean>()
   private db: DatabaseSync
   private cleanup: NodeJS.Timeout
   private lastWarning = 0
-  constructor(path: string, private model: string, private version: string, private sandbox: string,
-    private initial = false, private clock = Date.now) {
-    if (path !== ':memory:') mkdirSync(dirname(path), {recursive: true})
+  constructor(
+    path: string,
+    private model: string,
+    private version: string,
+    private sandbox: string,
+    private initial = false,
+    private clock = Date.now,
+  ) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
     if (path !== ':memory:') chmodSync(path, 0o600)
     this.db.exec(`PRAGMA journal_mode=WAL;
@@ -86,72 +138,130 @@ export class Insights {
       CREATE INDEX IF NOT EXISTS recent ON traces(owner,start DESC);
       CREATE INDEX IF NOT EXISTS by_session ON traces(owner,sid,start DESC);`)
     for (const p of this.db.prepare('SELECT * FROM prefs').all()) this.prefs.set(String(p.owner), !!p.enabled)
-    const prune = () => this.safe(() => this.db.prepare('DELETE FROM traces WHERE start < ?').run(this.clock()-30*DAY))
+    const prune = () =>
+      this.safe(() => this.db.prepare('DELETE FROM traces WHERE start < ?').run(this.clock() - 30 * DAY))
     prune()
     this.cleanup = setInterval(prune, 3600000)
     this.cleanup.unref()
   }
 
-  dispose() { clearInterval(this.cleanup); this.db.close() }
+  dispose() {
+    clearInterval(this.cleanup)
+    this.db.close()
+  }
 
   // A telemetry failure must never abort a model call, tool run or user message.
   private safe<T>(fn: () => T): T | undefined {
-    try { return fn() } catch {
+    try {
+      return fn()
+    } catch {
       if (Date.now() - this.lastWarning > 60000) {
         this.lastWarning = Date.now()
         console.warn('[insights] sample or query unavailable')
       }
     }
   }
-  private enabled(owner: string) { return this.prefs.get(owner) ?? this.initial }
+  private enabled(owner: string) {
+    return this.prefs.get(owner) ?? this.initial
+  }
 
-  begin(owner: string, sid: string, source: TraceRow['source'], event?: string, queuedAt?: number, handoffs = 0) {
+  begin(
+    owner: string,
+    sid: string,
+    source: TraceRow['source'],
+    event?: string,
+    queuedAt?: number,
+    handoffs = 0,
+  ) {
     if (!this.enabled(owner)) return
     this.safe(() => {
       this.finish(sid, 'interrupted')
       const now = this.clock()
       const start = Math.min(now, queuedAt ?? now)
       const data: InsightTrace = {
-        id: nid(), session: sid, source, event, start, ms: 0, state: 'live', verdict: 'unknown', cohort: '',
-        model: this.model, version: this.version, sandbox: this.sandbox, handoffs,
-        calls: 0, tools: 0, errors: 0, repeats: 0, retries: 0, steers: 0, dropped: 0,
-        steps: [], issues: [], ...partition([], 0),
+        id: nid(),
+        session: sid,
+        source,
+        event,
+        start,
+        ms: 0,
+        state: 'live',
+        verdict: 'unknown',
+        cohort: '',
+        model: this.model,
+        version: this.version,
+        sandbox: this.sandbox,
+        handoffs,
+        calls: 0,
+        tools: 0,
+        errors: 0,
+        repeats: 0,
+        retries: 0,
+        steers: 0,
+        dropped: 0,
+        steps: [],
+        issues: [],
+        ...partition([], 0),
       }
       const t: Turn = { owner, data, seen: new Map(), open: new Map(), usageIds: new Set() }
       this.active.set(sid, t)
-      if (now > start) add(t, { lane: 'queue', at: 0, end: now-start, state: 'ok' })
-      add(t, { lane: 'sandbox', at: now-start }, 'sandbox')
+      if (now > start) add(t, { lane: 'queue', at: 0, end: now - start, state: 'ok' })
+      add(t, { lane: 'sandbox', at: now - start }, 'sandbox')
       this.save(t, now)
     })
   }
 
+  measuring(sid: string) {
+    return this.active.has(sid)
+  }
+
   ready(sid: string) {
     const t = this.active.get(sid)
-    if (t) close(t, 'sandbox', this.clock()-t.data.start)
+    if (t) close(t, 'sandbox', this.clock() - t.data.start)
   }
 
   bind(sid: string, bridge: RuntimeBridge) {
     bridge.on('inference', (e: Inference) => this.inference(sid, e))
-    bridge.on('prompt_assembly', (p: BridgePromptAssemblyReport) => this.context(sid,p))
+    bridge.on('inference_metrics', (m: Record<string, unknown>) => {
+      const s = this.active.get(sid)?.modelStep
+      if (!s || s.usage || !m || typeof m !== 'object') return
+      s.usage = {
+        input: num(m.input),
+        output: num(m.output),
+        read: num(m.read),
+        write: num(m.write),
+        usd: num(m.usd) || undefined,
+      }
+      if (typeof m.reasoningMs === 'number') s.reasoningMs = num(m.reasoningMs)
+    })
+    bridge.on('prompt_assembly', (p: BridgePromptAssemblyReport) => this.context(sid, p))
   }
 
   context(sid: string, p: BridgePromptAssemblyReport) {
     const t = this.active.get(sid)
-    if (t && p) this.safe(() => {
-      t.data.context = { tokens: num(p.totalTokens), layers:p.layers.length, cached: p.cacheHit === true,
-        truncated:p.layers.filter(l => l.truncated).length, ms:num(p.elapsedMs) }
-      add(t, { lane:'context', at: this.clock()-t.data.start, runtimeMs:num(p.elapsedMs) })
-    })
+    if (t && p)
+      this.safe(() => {
+        if (t.data.context && t.assembledAt === p.assembledAt) return
+        t.assembledAt = p.assembledAt
+        t.data.context = {
+          tokens: num(p.totalTokens),
+          layers: p.layers.length,
+          cached: p.cacheHit === true,
+          truncated: p.layers.filter((l) => l.truncated).length,
+          ms: num(p.elapsedMs),
+        }
+        add(t, { lane: 'context', at: this.clock() - t.data.start, runtimeMs: num(p.elapsedMs) })
+      })
   }
 
   inference(sid: string, e: Inference) {
     const t = this.active.get(sid)
     if (!t) return
-    const at = this.clock()-t.data.start
-    const key = 'm'+e.id
+    const at = this.clock() - t.data.start
+    const key = 'm' + e.id
     if (e.phase === 'start') {
       t.data.calls++
-      add(t, { lane: 'model', at, messages: e.messages }, key)
+      t.modelStep = add(t, { lane: 'model', at, messages: e.messages }, key)
     } else if (e.phase === 'data') {
       const s = t.open.get(key)
       if (s) s.firstByte ??= at
@@ -165,42 +275,60 @@ export class Insights {
     const t = this.active.get(sid)
     if (!t) return
     this.safe(() => {
-      const r = t.data, at = this.clock()-r.start
+      const r = t.data,
+        at = this.clock() - r.start
       switch (e.type) {
         case 'chat':
-          if (e.sender === 'assistant' && !e.origin && !e.noPersistent && e.content?.trim() && r.firstText == null) {
+          if (
+            e.sender === 'assistant' &&
+            !e.origin &&
+            !e.noPersistent &&
+            r.firstText == null &&
+            e.content?.trim()
+          ) {
             r.firstText = at
             r.firstAction ??= at
-            add(t,{ lane:'reply', at })
+            add(t, { lane: 'reply', at })
           } else if (e.steer && e.sender === 'user') {
             r.steers++
-            add(t,{ lane:'steer', at })
+            add(t, { lane: 'steer', at })
           }
           break
         case 'approvalUpdate': {
-          const key = 'a'+e.approvalId
+          const key = 'a' + e.approvalId
           if (e.status !== 'pending') close(t, key, at, e.status === 'approved' ? 'ok' : 'error')
-          else if (!t.open.has(key)) add(t, {lane:'approval',at}, key)
+          else if (!t.open.has(key)) add(t, { lane: 'approval', at }, key)
           break
         }
         case 'toolUsed': {
-          const key = 't'+e.actionId
+          const key = 't' + e.actionId
           if (e.status === 'running') {
             if (t.open.has(key)) return
-            if (r.steps.length >= MAX_STEPS) { r.dropped++; return }
+            if (r.steps.length >= MAX_STEPS) {
+              r.dropped++
+              return
+            }
             const { name, fingerprint } = toolInfo(e)
             const prev = fingerprint ? t.seen.get(fingerprint) : undefined
             if (prev != null) {
               r.repeats++
               if (r.steps[prev].state === 'error') r.retries++
             }
-            if (fingerprint) t.seen.set(fingerprint,r.steps.length)
+            if (fingerprint) t.seen.set(fingerprint, r.steps.length)
             r.firstAction ??= at
             r.tools++
-            add(t, {lane:['agent','delegate','subagent'].includes(name) ? 'agent' : 'tool',
-              at, name, repeatOf:prev},key)
+            add(
+              t,
+              {
+                lane: ['agent', 'delegate', 'subagent'].includes(name) ? 'agent' : 'tool',
+                at,
+                name,
+                repeatOf: prev,
+              },
+              key,
+            )
           } else {
-            const s = close(t,key,at,e.status === 'error' ? 'error' : 'ok')
+            const s = close(t, key, at, e.status === 'error' ? 'error' : 'ok')
             if (s && e.durationMs != null) s.runtimeMs = num(e.durationMs)
             if (s && e.status === 'error') r.errors++
           }
@@ -211,130 +339,185 @@ export class Insights {
           t.usageIds.add(e.id)
           const u = r.usage
           r.usage = {
-            input:(u?.input ?? 0)+num(e.input), output:(u?.output ?? 0)+num(e.output),
-            read:(u?.read ?? 0)+num(e.cacheRead), write:(u?.write ?? 0)+num(e.cacheWrite),
-            usd: num(e.costUsd) && (!u || u.usd != null) ? (u?.usd ?? 0)+num(e.costUsd) : undefined,
+            input: (u?.input ?? 0) + num(e.input),
+            output: (u?.output ?? 0) + num(e.output),
+            read: (u?.read ?? 0) + num(e.cacheRead),
+            write: (u?.write ?? 0) + num(e.cacheWrite),
+            usd: num(e.costUsd) && (!u || u.usd != null) ? (u?.usd ?? 0) + num(e.costUsd) : undefined,
           }
           break
         }
         case 'statusUpdate':
-          if (e.agentStatus !== 'running') this.finish(sid, e.agentStatus === 'failed' ? 'failed' :
-            e.brief === '任务已停止' ? 'aborted' : e.id.startsWith('revived-') ? 'interrupted' : 'ended')
+          if (e.agentStatus !== 'running')
+            this.finish(
+              sid,
+              e.agentStatus === 'failed'
+                ? 'failed'
+                : e.brief === '任务已停止'
+                  ? 'aborted'
+                  : e.id.startsWith('revived-')
+                    ? 'interrupted'
+                    : 'ended',
+            )
       }
     })
   }
 
-  finish(sid: string, state: Exclude<TraceRow['state'],'live'>) {
+  finish(sid: string, state: Exclude<TraceRow['state'], 'live'>) {
     const t = this.active.get(sid)
     if (!t) return
     this.active.delete(sid)
     const now = this.clock()
     t.data.state = state
-    for (const key of t.open.keys()) close(t,key,now-t.data.start,'cut')
-    this.safe(() => this.save(t,now))
+    for (const key of t.open.keys()) close(t, key, now - t.data.start, 'cut')
+    this.safe(() => this.save(t, now))
   }
 
   private save(t: Turn, now: number) {
-    const r = snapshot(t,now)
+    const r = snapshot(t, now)
     // On restart a missing terminal event is explicitly unknown, never a success.
     const row = overview(r)
-    if (row.state === 'live') { row.state = 'interrupted'; row.issues = ['failed'] }
-    this.db.prepare('INSERT OR REPLACE INTO traces VALUES (?,?,?,?,?,?)')
-      .run(t.owner,r.id,r.session,r.start,JSON.stringify(row),JSON.stringify(r.steps))
-    if (r.state !== 'live') this.db.prepare(`DELETE FROM traces WHERE owner=? AND start <
-      (SELECT start FROM traces WHERE owner=? ORDER BY start DESC LIMIT 1 OFFSET 1999)`).run(t.owner,t.owner)
+    if (row.state === 'live') {
+      row.state = 'interrupted'
+      row.issues = ['failed']
+    }
+    this.db
+      .prepare('INSERT OR REPLACE INTO traces VALUES (?,?,?,?,?,?)')
+      .run(t.owner, r.id, r.session, r.start, JSON.stringify(row), JSON.stringify(r.steps))
+    if (r.state !== 'live')
+      this.db
+        .prepare(
+          `DELETE FROM traces WHERE owner=? AND start <
+      (SELECT start FROM traces WHERE owner=? ORDER BY start DESC LIMIT 1 OFFSET 1999)`,
+        )
+        .run(t.owner, t.owner)
   }
 
   forget(owner: string, sid: string) {
     if (this.active.get(sid)?.owner === owner) this.active.delete(sid)
-    this.safe(() => this.db.prepare('DELETE FROM traces WHERE owner=? AND sid=?').run(owner,sid))
+    this.safe(() => this.db.prepare('DELETE FROM traces WHERE owner=? AND sid=?').run(owner, sid))
   }
-private history(owner: string, days: unknown, session?: string): TraceRow[] {
-    const since = this.clock() - (typeof days === 'number' && [1,7,30].includes(days) ? days : 30)*DAY
-    const sql = 'SELECT summary FROM traces WHERE owner=? AND start>=?' +
-      (session ? ' AND sid=?' : '') + ' ORDER BY start DESC LIMIT 2000'
-    const rows = this.db.prepare(sql).all(owner,since,...(session ? [session] : []))
-    return rows.map(({summary}) => {
+  private history(owner: string, days: unknown, session?: string): TraceRow[] {
+    const since = this.clock() - (typeof days === 'number' && [1, 7, 30].includes(days) ? days : 30) * DAY
+    const sql =
+      'SELECT summary FROM traces WHERE owner=? AND start>=?' +
+      (session ? ' AND sid=?' : '') +
+      ' ORDER BY start DESC LIMIT 2000'
+    const rows = this.db.prepare(sql).all(owner, since, ...(session ? [session] : []))
+    return rows.map(({ summary }) => {
       const r: TraceRow = JSON.parse(String(summary))
       const t = this.active.get(r.session)
-      return t?.owner === owner && t.data.id === r.id ? overview(snapshot(t,this.clock())) : r
+      return t?.owner === owner && t.data.id === r.id ? overview(snapshot(t, this.clock())) : r
     })
   }
 
-  private detail(owner: string,id: unknown): InsightTrace | undefined {
+  private detail(owner: string, id: unknown): InsightTrace | undefined {
     if (typeof id !== 'string' || id.length !== 22) return
-    const row = this.db.prepare('SELECT summary,steps FROM traces WHERE owner=? AND id=? AND start>=?')
-      .get(owner,id,this.clock()-30*DAY)
+    const row = this.db
+      .prepare('SELECT summary,steps FROM traces WHERE owner=? AND id=? AND start>=?')
+      .get(owner, id, this.clock() - 30 * DAY)
     if (!row) return
     const r: TraceRow = JSON.parse(String(row.summary))
     const t = this.active.get(r.session)
-    return t?.owner === owner && t.data.id === id ? snapshot(t,this.clock()) :
-      {...r, steps: JSON.parse(String(row.steps))}
+    return t?.owner === owner && t.data.id === id
+      ? snapshot(t, this.clock())
+      : { ...r, steps: JSON.parse(String(row.steps)) }
   }
 
-  request(owner: string, p: Record<string,unknown>): InsightResponse {
-    return this.safe<InsightResponse>(() => {
-      if (p.op === 'list') {
-        const rows = this.history(owner,p.days,typeof p.session === 'string' ? p.session : undefined)
-        return {ok:true, enabled:this.enabled(owner), rows}
-      }
-      if (p.op === 'enable' && typeof p.enabled === 'boolean') {
-        this.db.prepare('INSERT OR REPLACE INTO prefs VALUES (?,?)').run(owner,Number(p.enabled))
-        this.prefs.set(owner,p.enabled)
-        if (!p.enabled) {
-          for (const [sid,t] of this.active) if (t.owner === owner) this.finish(sid,'interrupted')
+  request(owner: string, p: Record<string, unknown>): InsightResponse {
+    return (
+      this.safe<InsightResponse>(() => {
+        if (p.op === 'list') {
+          const rows = this.history(owner, p.days, typeof p.session === 'string' ? p.session : undefined)
+          return { ok: true, enabled: this.enabled(owner), rows }
         }
-      } else if (p.op === 'clear') {
-        this.db.prepare('DELETE FROM traces WHERE owner=?').run(owner)
-        for (const [sid,t] of this.active) if (t.owner === owner) this.active.delete(sid)
-      } else if (p.op === 'trace' || p.op === 'grade') {
-        const trace = this.detail(owner,p.id)
-        if (!trace) return {ok:false}
-        if (p.op === 'grade') {
-          if (trace.state === 'live') return {ok:false}
-          if (p.verdict === 'pass' || p.verdict === 'fail' || p.verdict === 'unknown') trace.verdict = p.verdict
-          else if (p.cohort === 'A' || p.cohort === 'B' || p.cohort === '') trace.cohort = p.cohort
-          else return {ok:false}
-          trace.issues = findings(trace,trace.steps)
-          this.db.prepare('UPDATE traces SET summary=? WHERE owner=? AND id=?')
-            .run(JSON.stringify(overview(trace)),owner,trace.id)
-        }
-        return {ok:true, enabled:this.enabled(owner), trace}
-      } else return {ok:false}
-      return {ok:true,enabled:this.enabled(owner)}
-    }) ?? {ok:false}
+        if (p.op === 'enable' && typeof p.enabled === 'boolean') {
+          this.db.prepare('INSERT OR REPLACE INTO prefs VALUES (?,?)').run(owner, Number(p.enabled))
+          this.prefs.set(owner, p.enabled)
+          if (!p.enabled) {
+            for (const [sid, t] of this.active) if (t.owner === owner) this.finish(sid, 'interrupted')
+          }
+        } else if (p.op === 'clear') {
+          this.db.prepare('DELETE FROM traces WHERE owner=?').run(owner)
+          for (const [sid, t] of this.active) if (t.owner === owner) this.active.delete(sid)
+        } else if (p.op === 'trace' || p.op === 'grade') {
+          const trace = this.detail(owner, p.id)
+          if (!trace) return { ok: false }
+          if (p.op === 'grade') {
+            if (trace.state === 'live') return { ok: false }
+            if (p.verdict === 'pass' || p.verdict === 'fail' || p.verdict === 'unknown')
+              trace.verdict = p.verdict
+            else if (p.cohort === 'A' || p.cohort === 'B' || p.cohort === '') trace.cohort = p.cohort
+            else return { ok: false }
+            trace.issues = findings(trace, trace.steps)
+            this.db
+              .prepare('UPDATE traces SET summary=? WHERE owner=? AND id=?')
+              .run(JSON.stringify(overview(trace)), owner, trace.id)
+          }
+          return { ok: true, enabled: this.enabled(owner), trace }
+        } else return { ok: false }
+        return { ok: true, enabled: this.enabled(owner) }
+      }) ?? { ok: false }
+    )
   }
 
   // Read-only, scoped by the controller, bounded for a model context. Never route
   // arbitrary browser commands through the agent's RPC.
-  query(owner: string, sid: string, p: Record<string,unknown>) {
-    if (!this.enabled(owner)) return {ok:false,error:'Insights disabled'}
-    return this.safe(() => {
-      if (p.op === 'trace') {
-        const trace = this.detail(owner,p.id)
-        if (!trace) return {ok:false}
-        const {session,event,steps,...row} = trace
-        const offset = Math.min(MAX_STEPS,Math.floor(num(p.offset)))
-        return {ok:true, row, steps:steps.slice(offset,offset+40), total:steps.length}
-      }
-      const rows = this.history(owner,p.days,p.current === true ? sid : undefined).filter(r =>
-        r.state !== 'live' && (!p.version || r.version === p.version) && (!p.source || r.source === p.source))
-      if (p.op === 'compare') return {ok:true, ...compare(rows)}
-      if (p.op !== 'summary') return {ok:false}
-      return {ok:true, ...stats(rows), recent:rows.filter(r => !p.issue || r.issues.some(i => i === p.issue))
-        .slice(0,10).map(({id,source,state,ms,version,issues,verdict}) => ({id,source,state,ms,version,issues,verdict}))}
-    }) ?? {ok:false}
+  query(owner: string, sid: string, p: Record<string, unknown>) {
+    if (!this.enabled(owner)) return { ok: false, error: 'Insights disabled' }
+    return (
+      this.safe(() => {
+        if (p.op === 'trace') {
+          const trace = this.detail(owner, p.id)
+          if (!trace) return { ok: false }
+          const { session, event, steps, ...row } = trace
+          const offset = Math.min(MAX_STEPS, Math.floor(num(p.offset)))
+          return { ok: true, row, steps: steps.slice(offset, offset + 40), total: steps.length }
+        }
+        const rows = this.history(owner, p.days, p.current === true ? sid : undefined).filter(
+          (r) =>
+            r.state !== 'live' &&
+            (!p.version || r.version === p.version) &&
+            (!p.source || r.source === p.source),
+        )
+        if (p.op === 'compare') return { ok: true, ...compare(rows) }
+        if (p.op !== 'summary') return { ok: false }
+        return {
+          ok: true,
+          ...stats(rows),
+          recent: rows
+            .filter((r) => !p.issue || r.issues.some((i) => i === p.issue))
+            .slice(0, 10)
+            .map(({ id, source, state, ms, version, issues, verdict }) => ({
+              id,
+              source,
+              state,
+              ms,
+              version,
+              issues,
+              verdict,
+            })),
+        }
+      }) ?? { ok: false }
+    )
   }
 }
 
-export type Inference = { id:string; phase:'start' | 'data' | 'end'; messages?:number; status?:number }
+export type Inference = { id: string; phase: 'start' | 'data' | 'end'; messages?: number; status?: number }
 
 export function openInsights(model: string, sandbox: string) {
   if (process.env.CASSIA_INSIGHTS === '0') return
   const path = process.env.DB_PATH ?? '.workspace/cassia.db'
   const release = process.env.CASSIA_RELEASE ?? ''
   try {
-    return new Insights(path === ':memory:' ? path : path+'.insights', model,
-      /^[a-zA-Z0-9_.-]{1,64}$/.test(release) ? release : 'local',sandbox,process.env.CASSIA_INSIGHTS === '1')
-  } catch { console.warn('[insights] unavailable, continuing without traces') }
+    return new Insights(
+      path === ':memory:' ? path : path + '.insights',
+      model,
+      /^[a-zA-Z0-9_.-]{1,64}$/.test(release) ? release : 'local',
+      sandbox,
+      process.env.CASSIA_INSIGHTS === '1',
+    )
+  } catch {
+    console.warn('[insights] unavailable, continuing without traces')
+  }
 }
