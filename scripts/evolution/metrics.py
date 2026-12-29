@@ -28,6 +28,7 @@ def stream_stats():
     # visible text after the first delta. Match shared/src/reply-stats.ts.
     # Keep deleted experiment sessions out of this retained-chat measure.
     rates, firsts, tool_firsts = [], [], []
+    tool_starts = []
     measured, legacy, no_text = 0, 0, 0
     start = None
     previous = None
@@ -48,6 +49,8 @@ def stream_stats():
         if kind == "chat" and sender == "user":
             start, has_tool, has_text = ts, False, False
         elif kind == "toolUsed":
+            if start is not None and not has_tool and not has_text and ts >= start:
+                tool_starts.append(ts - start)
             has_tool = True
         elif kind == "statusUpdate" and status in ("stopped", "failed"):
             if start is not None and not has_text:
@@ -68,6 +71,7 @@ def stream_stats():
             "estimated_visible_tps": distribution(rates),
             "first_text_before_tools_ms": distribution(firsts),
             "first_text_after_tools_ms": distribution(tool_firsts),
+            "first_tool_before_text_ms": distribution(tool_starts),
             "ended_without_text": no_text}
 
 

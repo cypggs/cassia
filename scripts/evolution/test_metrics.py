@@ -49,7 +49,7 @@ class MetricsTest(unittest.TestCase):
         end = dict(type="statusUpdate", agentStatus="stopped")
         result = self.collect([], [
             ("a", 1000, user), ("b", 1100, user), ("b", 1200, dict(type="toolUsed")),
-            ("a", 1300, dict(user, steer=True)), ("b", 1350, dict(reply, origin={"kind": "scheduled"})),
+            ("b", 1250, dict(type="toolUsed")), ("a", 1300, dict(user, steer=True)), ("b", 1350, dict(reply, origin={"kind": "scheduled"})),
             ("a", 2500, dict(reply, stream=stream)), ("b", 1600, dict(reply, stream=stream)),
             ("a", 2700, end), ("b", 2700, end), ("c", 2000, user), ("c", 2010, end),
             ("d", 2000, user), ("d", 2400, reply), ("d", 2500, end),
@@ -61,6 +61,7 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(result["first_text_before_tools_ms"]["p50"], 500)
         self.assertEqual(result["first_text_after_tools_ms"]["p50"], 400)
         self.assertEqual(result["ended_without_text"], 1)
+        self.assertEqual(result["first_tool_before_text_ms"], dict(n=1, p50=100, p95=100))
 
     def test_mixed_pricing_preserves_usage(self):
         data = self.collect([(1000, "llm_turn", 0, 10, 2, 100, 0),
