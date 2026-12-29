@@ -1,6 +1,6 @@
 'use client'
 
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
@@ -47,32 +47,55 @@ export function Timeline({
     reason?: string,
   ): Promise<ApprovalDecisionResult>
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
-  const endRef = useRef<HTMLDivElement>(null)
+  const following = useRef(true)
+  const [showLatest, setShowLatest] = useState(false)
+  const jumpToLatest = () => {
+    const panel = rootRef.current?.parentElement
+    if (!panel) return
+    following.current = true
+    setShowLatest(false)
+    panel.scrollTop = panel.scrollHeight
+  }
 
   const rows = collapse(events)
   const stats = replyStats(rows)
   const live = lastLiveStatus(events)
   const plan = lastPlan(events)
 
-  // 跨聊搜索命中定位：滚动到目标消息并高亮 3 秒
+  // Remember the reader's position before the next chunk increases scrollHeight.
+  useLayoutEffect(() => {
+    const panel = rootRef.current?.parentElement
+    if (!panel) return
+    following.current = true
+    setShowLatest(false)
+    const track = () => {
+      following.current = panel.scrollHeight - panel.clientHeight - panel.scrollTop < 56
+      setShowLatest(!following.current)
+    }
+    panel.addEventListener('scroll', track, { passive: true })
+    return () => panel.removeEventListener('scroll', track)
+  }, [sessionId])
+
+  useLayoutEffect(() => {
+    if (highlightEventId || !following.current) return
+    const panel = rootRef.current?.parentElement
+    if (panel) panel.scrollTop = panel.scrollHeight
+  }, [events, highlightEventId, sessionId])
+
+  const hitReady = !!highlightEventId && rows.some(e => e.id === highlightEventId)
   useEffect(() => {
-    if (!highlightEventId || !rootRef.current) return
+    if (!highlightEventId || !hitReady || !rootRef.current) return
     const target = rootRef.current.querySelector<HTMLElement>(
       `[data-event-id="${CSS.escape(highlightEventId)}"]`,
     )
     if (!target) return
+    following.current = false
     target.scrollIntoView({ behavior: 'smooth', block: 'center' })
     const timer = setTimeout(() => onClearHighlight?.(), 3200)
     return () => clearTimeout(timer)
-  }, [highlightEventId, rows.length, onClearHighlight])
-
-  // 普通新消息到达自动滚到底部（搜索跳转定位时不抢滚动）
-  useEffect(() => {
-    if (highlightEventId) return
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [events.length, highlightEventId])
+  }, [highlightEventId, hitReady, onClearHighlight])
 
   return (
     <div className="timeline" ref={rootRef}>
@@ -183,7 +206,13 @@ export function Timeline({
           {live}
         </div>
       )}
-      <div ref={endRef} />
+      <div className="timeline-anchor">
+        {showLatest && (
+          <button type="button" className="timeline-latest" onClick={jumpToLatest}>
+            ↓ {lang === 'zh' ? '回到最新' : 'Jump to latest'}
+          </button>
+        )}
+      </div>
     </div>
   )
 }

@@ -180,6 +180,7 @@ export function useCassia() {
   /** 会话加载失败计数（join ack null）—— 页面据此弹 toast 提示重试 */
   const [loadError, setLoadError] = useState(0)
 
+  const joinVersion = useRef(0)
   const currentSessionRef = useRef<string | null>(null)
   useEffect(() => {
     currentSessionRef.current = sessionId
@@ -242,7 +243,10 @@ export function useCassia() {
         })
       }
 
-      if (timelineIncoming.some((e) => e.type === 'statusUpdate' || e.type === 'chat' || e.type === 'approvalUpdate')) {
+      // Assistant deltas can arrive dozens of times per second. Refresh at
+      // turn boundaries, user activity, handoffs and approval transitions.
+      if (timelineIncoming.some((e) => e.type === 'statusUpdate' || e.type === 'approvalUpdate' ||
+        (e.type === 'chat' && !e.noPersistent && (e.sender === 'user' || e.origin)))) {
         socketRef.current?.emit('list_sessions', { includeArchived: true }, (list: SessionSummary[]) =>
           setSessions(sortSessions(list)),
         )
@@ -268,7 +272,9 @@ export function useCassia() {
       setActiveJob(null)
       setHighlightEventId(focusEventId ?? null)
       lastIdRef.current = undefined
+      const version = ++joinVersion.current
       s.emit('join_session', { sessionId: id }, (ack: JoinSessionAck | null) => {
+        if (version !== joinVersion.current || currentSessionRef.current !== id || s !== socketRef.current) return
         if (ack) {
           setActiveJob(ack.activeJob ?? null)
           applyEvents(ack.events)
@@ -325,11 +331,12 @@ export function useCassia() {
       }
       const sid = currentSessionRef.current
       if (sid) {
+        const version = ++joinVersion.current
         s.emit(
           'join_session',
           { sessionId: sid, lastMessageId: lastIdRef.current },
           (ack: JoinSessionAck | null) => {
-            if (!ack) return
+            if (!ack || version !== joinVersion.current || currentSessionRef.current !== sid || s !== socketRef.current) return
             setActiveJob(ack.activeJob ?? null)
             applyEvents(ack.events)
           },
