@@ -29,7 +29,7 @@ export function parseAnthropicBaseUrl(env: NodeJS.ProcessEnv = process.env): str
   try {
     parsed = new URL(raw)
   } catch {
-    throw new Error(`ANTHROPIC_BASE_URL 不是合法的 URL: ${raw}`)
+    throw new Error(`ANTHROPIC_BASE_URL 不是合法的 URL`)
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`ANTHROPIC_BASE_URL 仅支持 http/https 协议: ${parsed.protocol}`)
@@ -42,35 +42,31 @@ export function sanitizeBaseUrlForLog(env: NodeJS.ProcessEnv = process.env): str
   const raw = parseAnthropicBaseUrl(env)
   if (!raw) return undefined
   const parsed = new URL(raw)
-  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+  return parsed.origin
 }
 
 /**
  * 为沙箱内 pi 生成 `~/.pi/agent/models.json`。
  *
- * pi 1.2.0 的 `anthropic-messages` 传输层显式传 `baseURL: model.baseUrl`，
- * 不会读取环境变量 `ANTHROPIC_BASE_URL`。因此在配置了 `ANTHROPIC_BASE_URL` 时，
- * 由控制面在沙箱就绪后写入非敏感的 `models.json`（不含 API key，密钥仍仅通过
- * WebSocket attach 的 `ANTHROPIC_API_KEY` 下发）。
- *
- * 当模型 ID 不是 pi 内置 Claude 模型（如 `k3.2-flash`）时，同时显式注册该模型并配置
- * Anthropic 兼容网关所需的 `compat` 与 `thinkingLevelMap`（`off: null`，避免
- * `--thinking off` 下发 `thinking: { type: "disabled" }` 触发部分网关 400）。
+ * Pi resolves CASSIA_SESSION_ID at request time. This value is not a
+ * credential and has no authority outside an active controller turn.
  */
 export function buildSandboxModelsJson(
   model: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  const baseUrl = parseAnthropicBaseUrl(env)
-  if (!baseUrl) return undefined
-
-  const slash = model.indexOf('/')
-  const provider = slash >= 0 ? model.slice(0, slash) : env.PI_PROVIDER?.trim() || 'anthropic'
-  const modelId = slash >= 0 ? model.slice(slash + 1) : model
-
-  const anthropicProvider: Record<string, unknown> = { baseUrl }
+  const [provider, ...rest] = model.split('/')
+  const modelId = rest.join('/')
+  const prefix = provider === 'anthropic' || provider === 'kimi-coding' ? '' :
+    provider === 'zai' ? '/v4' : '/v1'
+  const port = Number(env.CASSIA_RELAY_PORT ?? 8331)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid relay port')
+  const config: Record<string, unknown> = {
+    baseUrl: `http://127.0.0.1:${port}${prefix}`,
+    apiKey: '$CASSIA_SESSION_ID',
+  }
   if (provider === 'anthropic' && modelId && !modelId.startsWith('claude-')) {
-    anthropicProvider.models = [
+    config.models = [
       {
         id: modelId,
         name: modelId,
@@ -97,5 +93,5 @@ export function buildSandboxModelsJson(
     ]
   }
 
-  return JSON.stringify({ providers: { anthropic: anthropicProvider } }, null, 2)
+  return JSON.stringify({ providers: { [provider]: config } }, null, 2)
 }

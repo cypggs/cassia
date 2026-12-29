@@ -10,6 +10,8 @@ let requests = 0
 let firstDeltaSeen = false
 const model = createServer(async (req, res) => {
   assert.equal(req.method, 'POST')
+  assert.equal(req.headers['x-api-key'], 'local-replay-only')
+  assert.equal(req.headers.authorization, undefined)
   assert.equal(req.url.split('?')[0], '/v1/messages')
   let body = ''
   for await (const chunk of req) body += chunk

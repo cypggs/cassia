@@ -19,6 +19,7 @@ import { sandboxProvider, LOCAL_ID, LOCAL_RUNTIME, LOCAL_ENVD, LOCAL_SCREEN } fr
 import type { Sandbox } from 'e2b'
 import { agsHeaders, isAgs } from './ags.js'
 import { buildSandboxModelsJson, resolveModel } from './models.js'
+import { hostCredential, hasModelCredential } from './model-relay.js'
 import { userSandboxKey } from './store.js'
 import { SANDBOX_VAULT_DIR } from './vault-lifecycle.js'
 
@@ -235,7 +236,7 @@ function toUploadPayload(
 /** Only attach to the installed container. No cloud lifecycle calls or host filesystem access. */
 async function localDesktop(sessionId: string, model: string, shared?: boolean): Promise<RuntimeHandle> {
   if (!shared) throw new Error('本地容器需要 SHARED_SANDBOX=1')
-  if (!process.env.RUNTIME_AUTH_TOKEN) throw new Error('本地容器需要 RUNTIME_AUTH_TOKEN')
+  if (!hostCredential('CASSIA_SIGNING_KEY')) throw new Error('本地容器需要 CASSIA_SIGNING_KEY')
   const { Sandbox } = await import('e2b')
   // SDK debug mode binds the envd client directly, bypassing the E2B API.
   const sbx = await Sandbox.connect(LOCAL_ID, { debug: true, sandboxUrl: `http://${LOCAL_ENVD}` })
@@ -246,7 +247,7 @@ async function localDesktop(sessionId: string, model: string, shared?: boolean):
     }))
   }
   await ready()
-  const models = buildSandboxModelsJson(model)
+  const models = hasModelCredential(model) ? buildSandboxModelsJson(model) : undefined
   if (models) await writePiAgentFile(sbx, 'models.json', models)
   if (process.env.MCP_SERVERS) await writePiAgentFile(sbx, 'mcp.json', process.env.MCP_SERVERS)
   return {
@@ -255,7 +256,6 @@ async function localDesktop(sessionId: string, model: string, shared?: boolean):
     wsUrl: `ws://${LOCAL_RUNTIME}/ws`,
     vncUrl: `ws://${LOCAL_SCREEN}/websockify`,
     headers: {}, // Trigger the same server-side screen proxy as AGS.
-    token: process.env.RUNTIME_AUTH_TOKEN,
     touch() {},
     resume: ready,
     async kill() {}, // systemd owns this persistent container.
@@ -270,7 +270,7 @@ async function provisionE2B(opts: ProvisionOptions): Promise<RuntimeHandle> {
   const ags = isAgs()
   if (ags && !process.env.E2B_TEMPLATE) throw new Error('请将 E2B_TEMPLATE 设置为腾讯云自定义桌面工具名')
   const timeoutMs = Number(process.env.E2B_TIMEOUT_MS ?? 30 * 60 * 1000)
-  const modelsJson = buildSandboxModelsJson(opts.model)
+  const modelsJson = hasModelCredential(opts.model) ? buildSandboxModelsJson(opts.model) : undefined
 
   const metadata: Record<string, string> = opts.sharedSandbox
     ? { app: 'cassia', mode: 'shared', userId: userSandboxKey(opts.userId), sessionId: opts.sessionId }
@@ -551,7 +551,7 @@ export async function reconnect(
     return localDesktop(sessionId, model, opts.sharedSandbox)
   }
   const template = opts.template ?? process.env.E2B_TEMPLATE ?? 'cassia-lite'
-  const modelsJson = buildSandboxModelsJson(model)
+  const modelsJson = hasModelCredential(model) ? buildSandboxModelsJson(model) : undefined
   const sbx = await connectSandbox(sandboxId, timeoutMs)
   if (modelsJson) {
     await writePiAgentFile(sbx, 'models.json', modelsJson)

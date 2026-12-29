@@ -37,16 +37,15 @@ podman_sbx() {
 }
 if [[ -n ${1:-} ]]; then
   podman_sbx load
+  podman_sbx run --rm --network=none --entrypoint /usr/bin/test "$1" -f /opt/cassia/runtime/model-relay.js
   podman_sbx tag "$1" localhost/cassia-local:installed
 fi
 podman_sbx image exists localhost/cassia-local:installed
 dir=/etc/cassia-sandbox
 install -d -m 700 "$dir"
 umask 077
-if [[ ! -s "$dir/runtime.env" ]]; then
-  token=$(openssl rand -hex 32)
-  printf 'RUNTIME_AUTH_TOKEN=%s\n' "$token" > "$dir/runtime.env"
-fi
+podman_sbx run --rm --network=none --entrypoint /usr/bin/test localhost/cassia-local:installed -f /opt/cassia/runtime/model-relay.js
+bash ./prepare-verifier.sh
 sed -e "s/@UID@/$uid/g" -e "s/@APP_UID@/$app_uid/g" guard.nft > "$dir/guard.nft"
 nft -c -f "$dir/guard.nft"
 sed "s/@UID@/$uid/g" cassia-sandbox.service > /etc/systemd/system/cassia-sandbox.service

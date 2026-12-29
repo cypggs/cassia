@@ -1,4 +1,5 @@
 import type { AgentEvent, ChatEvent } from '@cassia/shared'
+import { hostCredential, messagesEndpoint } from './model-relay.js'
 import { resolveModel } from './models.js'
 
 /**
@@ -33,7 +34,8 @@ export async function callAuxLlm(
 
   try {
     // 1. Anthropic / Anthropic 兼容网关（如 Kimi Coding k3.2-flash）
-    if (env.ANTHROPIC_API_KEY) {
+    const anthropicKey = hostCredential('ANTHROPIC_API_KEY', env)
+    if (anthropicKey) {
       const base = (env.ANTHROPIC_BASE_URL?.trim() || 'https://api.anthropic.com').replace(/\/$/, '')
       const rawModel = env.AUX_LLM_MODEL?.trim() || resolveModel(env)
       const model = rawModel.startsWith('anthropic/')
@@ -41,11 +43,11 @@ export async function callAuxLlm(
         : rawModel.includes('/')
           ? 'claude-haiku-4-5'
           : rawModel
-      const res = await fetchFn(`${base}/v1/messages`, {
-        method: 'POST',
+      const res = await fetchFn(messagesEndpoint(base, '/v1/messages').toString(), {
+        method: 'POST', redirect: 'error',
         headers: {
           'content-type': 'application/json',
-          'x-api-key': env.ANTHROPIC_API_KEY,
+          'x-api-key': anthropicKey,
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify({
@@ -65,16 +67,17 @@ export async function callAuxLlm(
         .map((c) => c.text)
         .join('')
         .trim()
-      return text || null
+      return text && !text.includes(anthropicKey) ? text : null
     }
 
     // 2. DeepSeek（OpenAI 兼容接口）
-    if (env.DEEPSEEK_API_KEY) {
+    const deepseekKey = hostCredential('DEEPSEEK_API_KEY', env)
+    if (deepseekKey) {
       const res = await fetchFn('https://api.deepseek.com/v1/chat/completions', {
-        method: 'POST',
+        method: 'POST', redirect: 'error',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${env.DEEPSEEK_API_KEY}`,
+          authorization: `Bearer ${deepseekKey}`,
         },
         body: JSON.stringify({
           model: env.AUX_LLM_MODEL?.trim() || 'deepseek-chat',
@@ -90,16 +93,18 @@ export async function callAuxLlm(
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>
       }
-      return data.choices?.[0]?.message?.content?.trim() || null
+      const text = data.choices?.[0]?.message?.content?.trim()
+      return text && !text.includes(deepseekKey) ? text : null
     }
 
     // 3. OpenAI
-    if (env.OPENAI_API_KEY) {
+    const openaiKey = hostCredential('OPENAI_API_KEY', env)
+    if (openaiKey) {
       const res = await fetchFn('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
+        method: 'POST', redirect: 'error',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${env.OPENAI_API_KEY}`,
+          authorization: `Bearer ${openaiKey}`,
         },
         body: JSON.stringify({
           model: env.AUX_LLM_MODEL?.trim() || 'gpt-4o-mini',
@@ -115,7 +120,8 @@ export async function callAuxLlm(
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>
       }
-      return data.choices?.[0]?.message?.content?.trim() || null
+      const text = data.choices?.[0]?.message?.content?.trim()
+      return text && !text.includes(openaiKey) ? text : null
     }
 
     return null

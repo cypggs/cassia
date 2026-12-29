@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
+import { ModelRelay, hostCredential, signChallenge, type ModelRequest } from './model-relay.js'
 import type {
   AgentEvent,
   ApprovalOutcome,
@@ -21,8 +22,6 @@ import type {
 export interface BridgeOptions {
   headers?: Record<string, string>
   model?: string
-  /** 下发给沙箱内 pi 的环境变量（provider key）。 */
-  env?: Record<string, string>
   /** 发给 runtime WS 的鉴权 token（agent-runtime 的 RUNTIME_AUTH_TOKEN） */
   token?: string
   /** 是否运行在共享沙箱模式 */
@@ -122,6 +121,8 @@ export interface BridgeAttachReady {
 
 export class RuntimeBridge extends EventEmitter {
   private ws?: WebSocket
+  private relay?: ModelRelay
+  private attached = false
   private closed = false
   private retry = 0
   private timer?: NodeJS.Timeout
@@ -143,7 +144,16 @@ export class RuntimeBridge extends EventEmitter {
     const ws = new WebSocket(this.url, { headers: this.opts.headers })
     this.ws = ws
 
-    ws.on('open', () => {
+    const relay = new ModelRelay(this.opts.model || '', frame => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      if (ws.bufferedAmount > 24 * 1024 * 1024) return ws.terminate()
+      ws.send(JSON.stringify(frame))
+    })
+    this.relay = relay
+    const signed = !!hostCredential('CASSIA_SIGNING_KEY')
+    const attach = (proof?: string) => {
+      if (this.attached || this.closed || ws !== this.ws) return
+      this.attached = true
       this.retry = 0
       this.waitingPong = false
       this.attachReadyState = null
@@ -151,8 +161,8 @@ export class RuntimeBridge extends EventEmitter {
         type: 'attach',
         sessionId: this.sessionId,
         model: this.opts.model,
-        env: this.opts.env,
-        token: this.opts.token,
+        proof,
+        token: signed ? undefined : this.opts.token,
         sharedSandbox: this.opts.sharedSandbox,
         userId: this.opts.userId,
         sessionKind: this.opts.sessionKind,
@@ -168,12 +178,16 @@ export class RuntimeBridge extends EventEmitter {
       }))
       this.startHeartbeat()
       this.emit('open')
-    })
+    }
+    const handshake = setTimeout(() => { if (!this.attached) ws.terminate() }, 10000)
+    handshake.unref()
+    ws.on('open', () => { if (!signed) attach() })
 
     ws.on('message', (raw) => {
       this.waitingPong = false
       let msg: {
         type?: string
+        challenge?: string
         event?: AgentEvent
         data?: string
         code?: number
@@ -204,7 +218,21 @@ export class RuntimeBridge extends EventEmitter {
       } catch {
         return
       }
-      if (msg.type === 'event' && msg.event) this.emit('event', msg.event)
+      if (!msg || ws !== this.ws) return
+      if (!this.attached) {
+        if (signed && msg.type === 'challenge' && typeof msg.challenge === 'string') {
+          try { attach(signChallenge(msg.challenge, this.sessionId)) } catch { ws.terminate() }
+        }
+        return
+      }
+      if (msg.type === 'model_request' || msg.type === 'model_cancel') {
+        void relay.receive(msg as ModelRequest)
+        return
+      }
+      if (msg.type === 'event' && msg.event) {
+        if (msg.event.type === 'statusUpdate' && msg.event.agentStatus !== 'running') relay.stop()
+        this.emit('event', msg.event)
+      }
       else if (msg.type === 'console' && typeof msg.data === 'string') this.emit('console', msg.data)
       else if (msg.type === 'console_exit') this.emit('console_exit', msg.code ?? 0)
       else if (msg.type === 'log_batch' && Array.isArray(msg.lines)) this.emit('log_batch', msg.lines as LogLine[])
@@ -271,6 +299,9 @@ export class RuntimeBridge extends EventEmitter {
 
     ws.on('error', (e) => this.emit('warn', e.message))
     ws.on('close', () => {
+      clearTimeout(handshake)
+      relay.stop()
+      this.attached = false
       this.stopHeartbeat()
       this.attachReadyState = null
       if (this.closed) return
@@ -304,13 +335,15 @@ export class RuntimeBridge extends EventEmitter {
   }
 
   private send(o: Record<string, unknown>): boolean {
-    if (this.ws?.readyState !== WebSocket.OPEN) return false
+    if (!this.attached || this.ws?.readyState !== WebSocket.OPEN) return false
     this.ws.send(JSON.stringify(o))
     return true
   }
 
   prompt(text: string): boolean {
-    return this.send({ type: 'prompt', text })
+    const sent = this.send({ type: 'prompt', text })
+    if (sent) this.relay?.begin()
+    return sent
   }
 
   steer(text: string, steerId?: string): boolean {
@@ -331,6 +364,7 @@ export class RuntimeBridge extends EventEmitter {
   }
 
   abort(): boolean {
+    this.relay?.stop()
     return this.send({ type: 'abort' })
   }
 

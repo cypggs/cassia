@@ -77,8 +77,13 @@ ENV_FILE="$INSTALL_DIR/.env.production"
 SBX_HOME=${SBX_HOME:-/home/cassia-sbx}
 
 # ── 1. 读取旧配置（重跑/升级时不丢密钥）并确定参数 ─────────────────
+credential_dir=/etc/cassia-model
 existing_env() {
   local key=$1
+  if [[ $key =~ ^(DEEPSEEK|ANTHROPIC|OPENAI|MOONSHOT|KIMI|OPENROUTER|ZAI)_API_KEY$ && -f $credential_dir/$key ]]; then
+    cat "$credential_dir/$key"
+    return
+  fi
   if [[ -f "$ENV_FILE" ]]; then sed -n "s/^${key}=//p" "$ENV_FILE" | tail -n 1; fi
 }
 pick() { # $1=当前变量名 $2=旧文件键名 $3=默认值 -> stdout
@@ -163,7 +168,9 @@ declare -A MODEL_KEYS=()
 for k in DEEPSEEK_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY MOONSHOT_API_KEY KIMI_API_KEY OPENROUTER_API_KEY ZAI_API_KEY; do
   v=$(pick "$k" "$k" "")
   [[ -n $v ]] && MODEL_KEYS[$k]=$v
+  unset "$k"
 done
+unset v MODEL_API_KEY
 [[ ${#MODEL_KEYS[@]} -gt 0 ]] || die '未配置任何模型 API Key。请设置 ANTHROPIC_API_KEY 或 DEEPSEEK_API_KEY（或 MODEL_API_KEY）后重跑。'
 
 # cloud 沙箱参数提前校验（fail fast，避免装完依赖才发现缺 key）
@@ -289,6 +296,13 @@ else
   git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
 fi
 
+# Keep model secrets out of Next.js, build environments and sandbox processes.
+install -d -m 700 -o root -g root "$credential_dir"
+for k in "${!MODEL_KEYS[@]}"; do
+  temp_key=$(mktemp "$credential_dir/.key.XXXXXXXX")
+  printf '%s' "${MODEL_KEYS[$k]}" > "$temp_key"
+  mv -f "$temp_key" "$credential_dir/$k"
+done
 tmp_env=$(mktemp)
 {
   echo "# 由 deploy/install.sh 生成/更新（$(date -u +%FT%TZ)）"
@@ -305,7 +319,6 @@ tmp_env=$(mktemp)
   echo "PI_MODEL=$PI_MODEL"
   echo "PI_PROVIDER=$PI_PROVIDER"
   [[ -n $ANTHROPIC_BASE_URL ]] && echo "ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL"
-  for k in "${!MODEL_KEYS[@]}"; do echo "$k=${MODEL_KEYS[$k]}"; done
   vault_key=$(pick VAULT_MASTER_KEY VAULT_MASTER_KEY "")
   [[ -n $vault_key ]] || vault_key=$(openssl rand -hex 32)
   echo "VAULT_MASTER_KEY=$vault_key"
@@ -341,6 +354,7 @@ User=$APP_USER
 Group=$APP_GROUP
 WorkingDirectory=$INSTALL_DIR
 EnvironmentFile=$ENV_FILE
+$(for k in "${!MODEL_KEYS[@]}"; do printf 'LoadCredential=%s:%s/%s\n' "$k" "$credential_dir" "$k"; done)
 Environment=HOME=$APP_HOME
 Environment=PATH=$ENV_PATH
 ExecStart=/usr/bin/env pnpm --filter @cassia/socket-server start
@@ -383,7 +397,7 @@ if [[ $SANDBOX_PROVIDER == local ]]; then
   preinstalled=0
   if [[ -z ${SANDBOX_IMAGE_ARCHIVE:-} && ${REBUILD_IMAGE:-0} != 1 ]] \
      && [[ -d /etc/cassia-sandbox ]] \
-     && (cd / && runuser -u cassia-sbx -- env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" podman image exists localhost/cassia-local:installed >/dev/null 2>&1); then
+     && (cd / && runuser -u cassia-sbx -- env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" podman run --rm --pull=never --network=none --entrypoint /usr/bin/test localhost/cassia-local:installed -f /opt/cassia/runtime/model-relay.js >/dev/null 2>&1); then
     preinstalled=1
   fi
   if [[ $preinstalled == 1 ]]; then

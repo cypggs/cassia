@@ -330,7 +330,6 @@ test('Stage4Manager Spaces loop: submit action -> background agent calls space_s
       memoryFiles: true,
       approvalTimeoutMs: 60_000,
       runtimeAuthToken: 'tok',
-      pickApiKeys: () => ({}),
       ensureSandboxHandle: async () => makeFakeHandle(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
       trackBackgroundRun: async (_owner, _w, fn) => fn(),
       postReportToMain: async (uid, r) => {
@@ -440,7 +439,6 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
       memoryFiles: true,
       approvalTimeoutMs: 60_000,
       runtimeAuthToken: 'tok',
-      pickApiKeys: () => ({}),
       ensureSandboxHandle: async () =>
         makeFakeHandle(async (cmd) => ({ stdout: cmd === 'test -f ~/ok' ? '' : sandboxState + '\n', stderr: '', exitCode: 0 })),
       trackBackgroundRun: async (_owner, _w, fn) => fn(),

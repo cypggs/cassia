@@ -69,7 +69,6 @@ export interface Stage4Deps {
   memoryFiles: boolean
   approvalTimeoutMs: number
   runtimeAuthToken: string
-  pickApiKeys(): Record<string, string>
   /** 获取或唤醒该用户的共享沙箱句柄（并发安全） */
   ensureSandboxHandle(ownerUserId: string | null, reason: string): Promise<RuntimeHandle>
   /** 引用计数保护：后台任务执行期间保活用户共享沙箱，防止被空闲回收中断 */
@@ -1130,7 +1129,6 @@ export class Stage4Manager {
     const timeoutMs = this.deps.bgTaskTimeoutMs ?? Number(process.env.STAGE4_BG_TIMEOUT_MS ?? 150_000)
     const bridge = new RuntimeBridge(handle.wsUrl, workerId, {
       model: this.deps.model,
-      env: this.deps.pickApiKeys(),
       token: this.deps.runtimeAuthToken,
       headers: handle.headers,
       sharedSandbox: this.deps.sharedSandbox,

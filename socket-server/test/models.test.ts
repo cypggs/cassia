@@ -24,7 +24,7 @@ test('resolveModel respects explicit provider/model, bare IDs, and ANTHROPIC_BAS
 })
 
 test('buildSandboxModelsJson configures Anthropic-compatible custom model without leaking API keys', () => {
-  assert.equal(buildSandboxModelsJson('deepseek/deepseek-flash', {}), undefined)
+  assert.equal(JSON.parse(buildSandboxModelsJson('deepseek/deepseek-flash', {})!).providers.deepseek.baseUrl, 'http://127.0.0.1:8331/v1')
   assert.throws(() => parseAnthropicBaseUrl({ ANTHROPIC_BASE_URL: 'not-a-url' }))
   assert.throws(() => parseAnthropicBaseUrl({ ANTHROPIC_BASE_URL: 'file:///etc/passwd' }))
 
@@ -36,8 +36,8 @@ test('buildSandboxModelsJson configures Anthropic-compatible custom model withou
   assert(!raw.includes('sk-kimi-secret'))
 
   const parsed = JSON.parse(raw)
-  assert.equal(parsed.providers.anthropic.baseUrl, 'https://agent-gw.kimi.com/coding')
-  assert.equal(parsed.providers.anthropic.apiKey, undefined)
+  assert.equal(parsed.providers.anthropic.baseUrl, 'http://127.0.0.1:8331')
+  assert.equal(parsed.providers.anthropic.apiKey, '$CASSIA_SESSION_ID')
   assert.equal(parsed.providers.anthropic.models.length, 1)
 
   const model = parsed.providers.anthropic.models[0]
@@ -57,7 +57,8 @@ test('buildSandboxModelsJson overrides baseUrl only for built-in Claude models',
   assert.deepEqual(parsed, {
     providers: {
       anthropic: {
-        baseUrl: 'https://proxy.example.com/anthropic',
+        baseUrl: 'http://127.0.0.1:8331',
+        apiKey: '$CASSIA_SESSION_ID',
       },
     },
   })
@@ -66,6 +67,6 @@ test('buildSandboxModelsJson overrides baseUrl only for built-in Claude models',
 test('sanitizeBaseUrlForLog strips userinfo and query parameters', () => {
   assert.equal(
     sanitizeBaseUrlForLog({ ANTHROPIC_BASE_URL: 'https://user:pass@agent-gw.kimi.com/coding/?key=123' }),
-    'https://agent-gw.kimi.com/coding',
+    'https://agent-gw.kimi.com',
   )
 })

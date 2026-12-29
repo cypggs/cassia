@@ -61,6 +61,7 @@ import {
 } from './chat-assist.js'
 import { JobRegistry, SessionAbortTracker, SessionEventQueue } from './control-plane.js'
 import { resolveModel, sanitizeBaseUrlForLog } from './models.js'
+import { hostCredential } from './model-relay.js'
 import { provision, reconnect, type RuntimeHandle } from './sandbox.js'
 import { Stage4Manager } from './stage4.js'
 import {
@@ -100,8 +101,8 @@ const ANTHROPIC_BASE_URL_LOG = sanitizeBaseUrlForLog()
 const SHARED_SANDBOX = isSharedSandbox()
 const PROVIDER = sandboxProvider()
 const LOCAL_DESKTOP = PROVIDER === 'local'
-if (LOCAL_DESKTOP && (!SHARED_SANDBOX || !process.env.RUNTIME_AUTH_TOKEN)) {
-  throw new Error('本地容器需要 SHARED_SANDBOX=1 和 RUNTIME_AUTH_TOKEN')
+if (LOCAL_DESKTOP && (!SHARED_SANDBOX || !hostCredential('CASSIA_SIGNING_KEY'))) {
+  throw new Error('本地容器需要 SHARED_SANDBOX=1 和 CASSIA_SIGNING_KEY')
 }
 const TEMPLATE = LOCAL_DESKTOP ? LOCAL_ID : PROVIDER === 'dev' ? 'local' : (process.env.E2B_TEMPLATE ?? 'cassia-lite')
 const MAIN_SIDE_CHAT = isMainSideChat()
@@ -694,7 +695,6 @@ const stage4 = new Stage4Manager({
   memoryFiles: MEMORY_FILES_ENABLED,
   approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   runtimeAuthToken: RUNTIME_AUTH_TOKEN,
-  pickApiKeys,
   async ensureSandboxHandle(ownerUserId, reason) {
     const main = await store.ensureMainSession(ownerUserId ?? undefined)
     if (SHARED_SANDBOX) {
@@ -1210,7 +1210,6 @@ interface ActiveRuntime {
 function openSharedBridge(sessionId: string, u: UserSandboxLive, sessionKind?: SessionKind): RuntimeBridge {
   const bridge = new RuntimeBridge(u.handle.wsUrl, sessionId, {
     model: MODEL,
-    env: pickApiKeys(),
     token: RUNTIME_AUTH_TOKEN,
     headers: u.handle.headers,
     sharedSandbox: true,
@@ -1787,7 +1786,6 @@ function openLegacyBridge(
 ): RuntimeBridge {
   const bridge = new RuntimeBridge(handle.wsUrl, sessionId, {
     model: MODEL,
-    env: pickApiKeys(),
     token: RUNTIME_AUTH_TOKEN,
     headers: handle.headers,
     sharedSandbox: false,
@@ -1941,25 +1939,6 @@ function markLegacyDormant(sessionId: string, l: LegacyLive): void {
 
 async function ensureRuntime(sessionId: string): Promise<ActiveRuntime> {
   return SHARED_SANDBOX ? ensureSharedRuntime(sessionId) : ensureLegacyRuntime(sessionId)
-}
-
-function pickApiKeys(): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const k of [
-    'DEEPSEEK_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'OPENAI_API_KEY',
-    'MOONSHOT_API_KEY',
-    'KIMI_API_KEY',
-    'OPENROUTER_API_KEY',
-    'ZAI_API_KEY',
-    'PI_API_KEY',
-    'PI_PROVIDER',
-  ]) {
-    const v = process.env[k]
-    if (v) out[k] = v
-  }
-  return out
 }
 
 function touchSession(sessionId: string): void {
@@ -3731,9 +3710,7 @@ http.listen(PORT, () => {
   commercial.logStartup()
   const runtime = PROVIDER === 'cloud' ? `e2b (template=${TEMPLATE})` : PROVIDER
   console.log('runtime:', runtime)
-  if (Object.keys(pickApiKeys()).length === 0)
-    console.warn('⚠️  没有任何 provider key（DEEPSEEK_API_KEY 等）—— 沙箱里的 pi 将无法工作。用 set -a && source .env && set +a 起服务。')
-  const fmtHours = (ms: number) => (ms ? `~${Math.round(ms / 3600_0) / 100}h` : 'off')
+  const fmtHours = (ms: number) => (ms ? `~${Math.round(ms * 100 / 3600000) / 100}h` : 'off')
   console.log('配置:', JSON.stringify({
     model: MODEL,
     provider: process.env.PI_PROVIDER ?? '(从模型前缀解析)',
@@ -3756,7 +3733,7 @@ http.listen(PORT, () => {
     disconnectGrace: DISCONNECT_GRACE_MS ? `~${Math.round(DISCONNECT_GRACE_MS / 60_0) / 100}min` : 'off',
     credit: commercial.enabled ? 'on' : 'off',
     auth: commercial.enabled ? 'on' : 'off',
-    keys: Object.keys(pickApiKeys()).map((k) => k.replace(/_API_KEY$/, '').toLowerCase() + ':' + '✓'),
+    modelRelay: true,
   }))
 })
 

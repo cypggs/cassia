@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { childEnvironment } from './child-env.js'
 import { EventEmitter } from 'node:events'
 
 /**
@@ -26,13 +27,7 @@ export interface PiClientOptions {
   toolsAdjust?: string[]
   systemPromptAppend?: string
   bin?: string
-  /**
-   * 额外注入给 pi 子进程的环境变量（provider 的 API key 走这里）。
-   *
-   * 刻意不从镜像或 E2B 的 `envs` 拿 —— 镜像里不该有密钥，而 E2B 的 envs
-   * 是否在 start_cmd 之前就绪也不保证。控制面在 attach 时下发，
-   * 到这里才落到子进程，时序上没有空窗。
-   */
+  /** Internal session settings only. */
   env?: Record<string, string>
   /**
    * 显式加载的 pi 扩展路径（`-e`）。和 `--no-extensions` 不冲突 ——
@@ -73,7 +68,7 @@ export class PiClient extends EventEmitter {
       args.push('--append-system-prompt', this.opts.systemPromptAppend)
     }
 
-    const env = { ...process.env, ...this.opts.env }
+    const env = childEnvironment(this.opts.env)
 
     this.child = spawn(this.opts.bin ?? 'pi', args, {
       cwd: this.opts.cwd,

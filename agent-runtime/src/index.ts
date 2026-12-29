@@ -1,3 +1,6 @@
+import { randomBytes, createPublicKey, verify } from 'node:crypto'
+import { childEnvironment } from './child-env.js'
+import { deliverModelFrame, disconnectModel, modelServer } from './model-relay.js'
 import { createServer } from 'node:http'
 import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -33,7 +36,7 @@ import { Translator } from './translate.js'
  * 职责：驱动 pi、把 pi 的事件翻译成平台事件、承载审批/记忆/并发写扩展并把控制帧推给控制面。
  *
  * 上行（控制面 → runtime）：
- *   {type:'attach', sessionId, model?, env?, token?, sharedSandbox?, userId?, sessionKind?,
+ *   {type:'attach', sessionId, model?, proof?, token?, sharedSandbox?, userId?, sessionKind?,
  *    approvalGate?, memoryFiles?, steerControlPlane?, approvalTimeoutMs?}
  *   {type:'prompt', text}
  *   {type:'steer', text, steerId?}
@@ -142,8 +145,6 @@ interface Agent {
 /** attach 时控制面可以带的会话级配置 */
 interface AttachOpts {
   model?: string
-  /** provider 的 API key。镜像里不烤密钥，运行时也不依赖 E2B 的 envs 时序。 */
-  env?: Record<string, string>
   sharedSandbox?: boolean
   userId?: string
   /** 会话语义类型：main（主聊天，注入记忆/人格文件）| side（轻量隔离旁聊） */
@@ -231,7 +232,7 @@ function consoleStart(sessionId: string, cols: number, rows: number): void {
     cols: Math.max(cols, 2),
     rows: Math.max(rows, 2),
     cwd,
-    env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+    env: childEnvironment({ TERM: 'xterm-256color' }),
   })
   consoles.set(sessionId, shell)
   shell.onData((data) => broadcastConsole(sessionId, { type: 'console', data }))
@@ -317,8 +318,6 @@ function attachClient(sessionId: string, opts: AttachOpts, ws: WebSocket): Agent
     return existing
   }
 
-  // 配置未变：仅同步最新 env（如轮换的 key），并立即回复当前就绪态
-  if (opts.env) existing.opts = { ...existing.opts, env: opts.env }
   if (existing.approvalGuardBroken) {
     sendFrame(ws, {
       type: 'attach_ready',
@@ -638,7 +637,6 @@ function spawnPi(sessionId: string, agent: Agent): void {
   if (TOOLS_ADJUST.includes('+codemode')) extensions.push('builtin:codemode')
 
   const childEnv: Record<string, string> = {
-    ...(agent.opts.env ?? {}),
     CASSIA_SESSION_ID: sessionId,
     CASSIA_APPROVAL_GATE: approvalEnabled ? '1' : '0',
     CASSIA_MEMORY_FILES: memoryEnabled ? '1' : '0',
@@ -1117,18 +1115,33 @@ const server = createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, path: '/ws' })
 
+const publicKey = process.env.CASSIA_RUNTIME_PUBLIC_KEY
+  ? createPublicKey({ key: Buffer.from(process.env.CASSIA_RUNTIME_PUBLIC_KEY, 'base64'), format: 'der', type: 'spki' })
+  : undefined
+if ((publicKey && publicKey.asymmetricKeyType !== 'ed25519') ||
+    (!publicKey && process.env.CASSIA_REQUIRE_SIGNATURE === '1')) throw new Error('Missing or invalid controller public key')
+
+const relay = modelServer(session => {
+  const agent = agents.get(session)
+  if (!agent?.running || agent.disposed) return
+  return [...agent.clients].reverse().find(ws => ws.readyState === ws.OPEN)
+})
+relay.listen(Number(process.env.CASSIA_RELAY_PORT ?? 8331), '127.0.0.1')
+
 wss.on('connection', (ws, req) => {
   let sessionId: string | null = null
   let closedBySessionClose = false
 
-  const want = process.env.RUNTIME_AUTH_TOKEN
+  const challenge = publicKey ? randomBytes(32).toString('hex') : undefined
+  if (challenge) sendFrame(ws, { type: 'challenge', challenge })
+  const want = publicKey ? undefined : process.env.RUNTIME_AUTH_TOKEN
   const subprotocol = req.headers['sec-websocket-protocol']
   const urlToken = (() => {
     try { return new URL(req.url ?? '', 'http://x').searchParams.get('token') } catch { return null }
   })()
-  let authed = !want || (typeof subprotocol === 'string' && subprotocol === want) || urlToken === want
+  let authed = !publicKey && (!want || (typeof subprotocol === 'string' && subprotocol === want) || urlToken === want)
   let authChecked = authed
-  const authTimer = want && !authed
+  const authTimer = !authed
     ? setTimeout(() => {
         if (!authChecked) {
           console.warn('[ws] 鉴权超时（3s 内未带有效 token），断开')
@@ -1147,11 +1160,14 @@ wss.on('connection', (ws, req) => {
     let msg: {
       type?: string
       sessionId?: string
+      proof?: string
+      id?: string
+      end?: boolean
+      status?: number
       text?: string
       steerId?: string
       command?: string
       model?: string
-      env?: Record<string, string>
       token?: string
       sharedSandbox?: boolean
       userId?: string
@@ -1184,9 +1200,13 @@ wss.on('connection', (ws, req) => {
     try {
       if (closedBySessionClose) return
       if (msg.type === 'attach') {
+        if (sessionId || typeof msg.sessionId !== 'string' || !msg.sessionId) return ws.close(4401, 'unauthorized')
+        if (publicKey && typeof msg.proof === 'string' && msg.proof.length < 128 &&
+            verify(null, Buffer.from(JSON.stringify(['cassia-attach-v1', challenge, msg.sessionId])),
+              publicKey, Buffer.from(msg.proof, 'base64'))) markAuthed()
         if (want && !authed && msg.token === want) markAuthed()
-        if (want && !authed) {
-          console.warn(`[ws] 鉴权失败 session=${msg.sessionId ?? '?'}（token 缺失或不匹配）`)
+        if (!authed) {
+          console.warn('[ws] 拒绝未认证连接')
           if (authTimer) clearTimeout(authTimer)
           ws.close(4401, 'unauthorized')
           return
@@ -1197,7 +1217,6 @@ wss.on('connection', (ws, req) => {
           sessionId,
           {
             model: msg.model,
-            env: msg.env,
             sharedSandbox: msg.sharedSandbox,
             userId: msg.userId,
             sessionKind: msg.sessionKind === 'main' || msg.sessionKind === 'side' ? msg.sessionKind : undefined,
@@ -1221,6 +1240,10 @@ wss.on('connection', (ws, req) => {
 
       if (!sessionId || !authed) return
 
+      if (msg.type === 'model_response') {
+        deliverModelFrame(ws, msg)
+        return
+      }
       if (msg.type === 'session_close') {
         const closingId = sessionId
         closedBySessionClose = true
@@ -1379,6 +1402,7 @@ wss.on('connection', (ws, req) => {
   })
 
   ws.on('close', () => {
+    disconnectModel(ws)
     if (authTimer) clearTimeout(authTimer)
     if (sessionId) agents.get(sessionId)?.clients.delete(ws)
   })
@@ -1390,6 +1414,7 @@ server.listen(PORT, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    relay.close()
     for (const a of agents.values()) {
       a.disposed = true
       cancelAllPendingApprovals(a, 'aborted')

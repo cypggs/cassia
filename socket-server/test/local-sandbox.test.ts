@@ -17,7 +17,7 @@ test('explicit providers reject ambiguous or unsupported deployments', async (t)
   process.env = { SANDBOX_PROVIDER: 'local' }
   const opts = { sessionId: 'side1', model: 'demo' }
   await assert.rejects(provision(opts), /SHARED_SANDBOX/)
-  await assert.rejects(provision({ ...opts, sharedSandbox: true }), /RUNTIME_AUTH_TOKEN/)
+  await assert.rejects(provision({ ...opts, sharedSandbox: true }), /CASSIA_SIGNING_KEY/)
   await assert.rejects(provision({ ...opts, sharedSandbox: true, userId: 'other' }), /跨用户/)
   await assert.rejects(reconnect('foreign', 's1', 'demo', { sharedSandbox: true }), /云沙箱/)
 })
@@ -25,7 +25,7 @@ test('explicit providers reject ambiguous or unsupported deployments', async (t)
 test('local uses loopback even with AGS configured, no cloud fallback or lifecycle', async (t) => {
   const original = process.env
   t.after(() => { process.env = original })
-  process.env = { SANDBOX_PROVIDER: 'local', E2B_DOMAIN: 'ap-guangzhou.tencentags.com', RUNTIME_AUTH_TOKEN: 'test' }
+  process.env = { SANDBOX_PROVIDER: 'local', E2B_DOMAIN: 'ap-guangzhou.tencentags.com', CASSIA_SIGNING_KEY: 'test' }
   const urls: string[] = []
   let healthy = true
   t.mock.method(globalThis, 'fetch', async (url: string) => {

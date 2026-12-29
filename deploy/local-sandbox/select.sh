@@ -26,8 +26,8 @@ if [[ $mode == local ]]; then
 Wants=cassia-sandbox.service
 After=cassia-sandbox.service
 [Service]
-EnvironmentFile=/etc/cassia-sandbox/runtime.env
-UnsetEnvironment=E2B_API_KEY E2B_ACCESS_TOKEN
+LoadCredential=CASSIA_SIGNING_KEY:/etc/cassia-sandbox/controller.pem
+UnsetEnvironment=E2B_API_KEY E2B_ACCESS_TOKEN RUNTIME_AUTH_TOKEN
 UNIT
 else
   if ! grep -Eq '^E2B_API_KEY=.+$' "$env_file"; then
