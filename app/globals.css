@@ -2232,3 +2232,20 @@ html .computer .memory-actions button.send {
   font-size: 13px; box-shadow: 0 2px 10px #0002; cursor: pointer;
 }
 .timeline-latest:hover { color: var(--accent); border-color: var(--accent); }
+
+.tool-group { min-width: 0; font-size: 12.5px; }
+.tool-group summary {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 8px; cursor: pointer; white-space: nowrap;
+}
+.tool-group summary::-webkit-details-marker { display: none; }
+.tool-group summary::before {
+  content: ''; width: 6px; height: 6px; flex-shrink: 0;
+  border-right: 1.5px solid var(--dim); border-bottom: 1.5px solid var(--dim);
+  transform: rotate(-45deg); margin-right: 2px;
+}
+.tool-group[open] summary::before { transform: rotate(45deg); }
+.tool-group summary:hover { border-color: var(--accent); }
+.tool-group-actions { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+.tool-group .row.tool { margin: 5px 0 0 12px; }

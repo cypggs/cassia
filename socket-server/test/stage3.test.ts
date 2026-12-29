@@ -773,3 +773,19 @@ test('memory-context extension uses ephemeral context injection (never persisted
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('visible reply changes the job phase once without overriding approval or stop', () => {
+  const reg = new JobRegistry()
+  reg.startJob('s', 'chat')
+  const msg = { type: 'chat', sender: 'assistant', id: 'a', timestamp: 1, messageType: 'text', content: 'Hello' } as const
+  assert.equal(reg.onAgentEvent('s', { ...msg, content: '  ' }), null)
+  assert.equal(reg.onAgentEvent('s', { ...msg, noPersistent: true }), null)
+  assert.equal(reg.onAgentEvent('s', msg)?.phase, '正在回复')
+  assert.equal(reg.onAgentEvent('s', { ...msg, content: 'Hello world' }), null)
+  reg.markAwaitingApproval('s', 'approval', 'test')
+  assert.equal(reg.onAgentEvent('s', msg), null)
+  assert.equal(reg.getActive('s')?.pendingApprovalId, 'approval')
+  reg.markStopping('s')
+  assert.equal(reg.onAgentEvent('s', msg), null)
+  assert.equal(reg.getActive('s')?.status, 'stopping')
+})

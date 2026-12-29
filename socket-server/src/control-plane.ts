@@ -201,6 +201,15 @@ export class JobRegistry {
       }
     }
 
+    // Transition once per phase, without an extra job snapshot per token.
+    if (event.type === 'chat' && event.sender === 'assistant' && !event.origin &&
+        !event.noPersistent && j.status === 'running' && !j.currentTool &&
+        j.phase !== '正在回复' && event.content.trim()) {
+      j.phase = '正在回复'
+      j.updatedAt = now
+      return snapshotOf(j)
+    }
+
     if (event.type === 'toolUsed') {
       if (event.status === 'running') {
         j.currentTool = event.brief ?? event.message.action

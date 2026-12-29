@@ -14,8 +14,16 @@ cd "$base"
 test -z "$(git status --porcelain)"
 git merge-base --is-ancestor HEAD "$rev"
 # The UI lane is limited to the reviewed chat presentation files.
-bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(agent-runtime/(src/translate|test/translate\.test)\.ts|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
+# Runtime images are released independently. Only admit the previously
+# tested translator, and ensure its compiled artifact is actually running.
+if ! git diff --quiet HEAD "$rev" -- agent-runtime/src; then
+  test "$(git rev-parse "$rev:agent-runtime/src/translate.ts")" = 9476221d1bc5f5a8a997a37caefaffd02eb1ea2e
+  runtime_digest=$(cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
+    podman exec cassia-desktop sha256sum /opt/cassia/runtime/translate.js)
+  test "${runtime_digest%% *}" = a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71
+fi
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
   ln -s "$base/socket-server/.workspace" "$release/socket-server/.workspace"

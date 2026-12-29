@@ -41,7 +41,7 @@ ssh -o BatchMode=yes ubuntu@cassiatest.cypggs.com python3 - "$cursor" < scripts/
 ## 本地验证与回退
 
 - `socket-server/node_modules/.bin/tsx scripts/bench-handoffs.mjs` 使用合成的 718 条事件对比全量读取与按需读取。只报告这段代码的延迟。
-- `bash scripts/evolution/test-local.sh` 使用临时 HOME、数据库与无效模型测试报错与恢复。`bash scripts/evolution/test-local.sh --replay` 用本地模拟模型完成两轮主聊，检查两次回复、首条文本和结束状态。仅使用本地端口 18431–18433。不要将回放耗时作为真实模型速度。
+- `bash scripts/evolution/test-local.sh` 使用临时 HOME、数据库与无效模型测试报错与恢复。`bash scripts/evolution/test-local.sh --replay` 用本地模拟模型完成四轮主聊，验证首段文字在生成结束前到达、第三轮失败及第四轮恢复。仅使用本地端口 18431–18433。不要将回放耗时作为真实模型速度。
 - 测试机的主目录 checkout 和 Podman 未切换。前端与控制面可分别运行在不同版本的发布目录中。控制面在 `~/.cassia-evolution/releases/<提交>/socket-server` 下运行，沿用原 SQLite、环境文件及依赖。更新主仓库前检查 systemd 的 WorkingDirectory 和 `/healthz` 的 release，单独拉取主仓库不会替换此控制面。
 - 测试机上的 `/etc/systemd/system/cassia-socket.service.d/80-evolution.conf` 只控制这条发布路径。发布失败退出时脚本尝试恢复上一份覆盖配置并重启。手动回退前确认没有活跃任务，按发布日志选取对应的 `~/.cassia-evolution/previous.*`。用非空备份恢复该覆盖文件，空备份表示将这一份覆盖移出 systemd 目录。再执行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart cassia-socket`，核对本机 4000 端口的 healthz、历史和外网连接。保留 50-sandbox-provider.conf。若同次更新了前端，也按同一日志的 web-previous.* 恢复 cassia-web.service.d/80-evolution.conf，重载 systemd 并重启 cassia-web，核对公开首页构建 ID。这套机制只覆盖发布过程，不会在数小时后自动回滚业务回归。
 
@@ -50,3 +50,9 @@ ssh -o BatchMode=yes ubuntu@cassiatest.cypggs.com python3 - "$cursor" < scripts/
 
 - 流式输出按可见文本估算，首批文字之后至少观察 500 毫秒。模型给出整轮用量后修正输出数量，保留可见文本的流速。历史缺少采样时仅在有完整起止时间和用量时显示「均」，包含等待与工具时间。点击用量查看细节。
 - 本机在候选目录用 NEXT_PUBLIC_SOCKET_URL=http://127.0.0.1:18442 构建 Next.js，在 127.0.0.1:18441 启动构建结果。执行 node scripts/evolution/check-reply-ui.mjs。需本机 Chrome 和 playwright-core，可用 PLAYWRIGHT_CORE 指定模块路径。测试自带本地 Socket.IO，检查流速、用量、复制、超长消息、流式刷新次数、滚动位置与迟到的历史响应。仅在测量旧版本时设置 MEASURE_BASELINE=1。
+
+## 测试站运行时
+
+Pi 1.2 通过 assistantMessageEvent 传递文字增量。首段立即发送，后续合并 80 毫秒内的更新，在下次增量、文字块结束或最终消息时刷新。仅展示文字。若最终请求失败或被截断，保留已有文字并标记未完成。自动重试期间等待最终结果。聊天中同一步骤的连续三次以上成功调用默认收起，运行中、失败及审批保持独立展示。
+
+测试站沙箱运行时单独发布。2026-12-29 的 4e8ddfd 基于测试机原镜像新增编译后的 translate.js 和源映射。旧镜像保留为 localhost/cassia-local:before-4e8ddfd，新镜像为 localhost/cassia-local:evolution-4e8ddfd。控制面发布脚本只接受经过核对的源码和运行时文件指纹，不会切换镜像。后续运行时发布需重新对比源码与已部署编译产物。回退前确认无任务、排程、终端和待处理审批。暂停 cassia-socket，将原镜像重新标记为 cassia-local:installed，重启 cassia-sandbox，核对挂载 cassia-home、只读根、运行时健康和浏览器状态，再启动控制面、复查聊天与恢复。重启沙箱会重置临时桌面进程。不可删除用户数据卷。

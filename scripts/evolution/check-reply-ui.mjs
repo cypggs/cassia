@@ -81,6 +81,20 @@ try {
     await page.locator('.reply-plain summary').waitFor()
     assert.ok(await page.locator('.reply-head').evaluateAll(nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)))
     if (!process.env.MEASURE_BASELINE) {
+      for (const [i, status] of ['success','success','success','error','success','success','running'].entries()) {
+        emit({ id: 'tool-' + i, type: 'toolUsed', timestamp: 9500 + i, actionId: 'task-' + i,
+          tool: 'terminal', status, message: { action: '执行命令', param: 'fixture-tool-' + i } })
+      }
+      await page.locator('.row.tool.running').waitFor()
+      const group = page.locator('.tool-group')
+      assert.equal(await group.count(), 1)
+      assert.equal(await group.locator('.row.tool:visible').count(), 0)
+      assert.equal(await page.locator('.row.tool.success:visible').count(), 2)
+      assert.ok(await page.locator('.row.tool.error').isVisible())
+      await group.locator('summary').click()
+      assert.equal(await group.locator('.row.tool:visible').count(), 3)
+      assert.equal(await group.evaluate(n => n.scrollWidth <= n.clientWidth + 1), true)
+      console.log('PASS success-only tool group, running and error rows retained')
       emit({ ...chat, id: 'notice', timestamp: 10000, origin: { kind: 'side_summary', sourceSessionId: 'late' } })
       await page.locator('.bubble-origin.clickable').click()
       await page.locator('[data-event-id="notice"]').waitFor({ state: 'detached' })

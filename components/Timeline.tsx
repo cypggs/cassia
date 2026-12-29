@@ -107,7 +107,19 @@ export function Timeline({
         </div>
       )}
 
-      {rows.map((e) => {
+      {groupTools(rows).map((e) => {
+        if (Array.isArray(e)) {
+          const actions = [...new Set(e.map(step => step.message.action))].join(' · ')
+          return (
+            <details key={'tools-' + e[0].actionId} className="tool-group">
+              <summary>
+                <span>{lang === 'zh' ? `已完成 ${e.length} 次工具调用` : `${e.length} tool calls completed`}</span>
+                <span className="tool-group-actions">{actions}</span>
+              </summary>
+              {e.map(step => <ToolRow key={step.actionId} e={step} t={t} />)}
+            </details>
+          )
+        }
         if (e.type === 'chat') {
           const isHit = highlightEventId === e.id
           return (
@@ -271,7 +283,30 @@ const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content
   )
 })
 
-function ToolRow({ e, t }: { e: ToolUsedEvent; t: ReturnType<typeof useI18n>['t'] }) {
+// Only adjacent successful actions share a summary. Never tuck away pending
+// tools, approvals, failures or messages, and preserve plan-step boundaries.
+function groupTools(rows: AgentEvent[]): (AgentEvent | ToolUsedEvent[])[] {
+  const result: (AgentEvent | ToolUsedEvent[])[] = []
+  let group: ToolUsedEvent[] = []
+  const flush = () => {
+    if (group.length >= 3) result.push(group)
+    else result.push(...group)
+    group = []
+  }
+  for (const e of rows) {
+    if (e.type === 'toolUsed' && e.status === 'success') {
+      if (group.length && e.planStepId !== group[0].planStepId) flush()
+      group.push(e)
+    } else {
+      if (group.length) flush()
+      result.push(e)
+    }
+  }
+  if (group.length) flush()
+  return result
+}
+
+const ToolRow = memo(function ToolRow({ e, t }: { e: ToolUsedEvent; t: ReturnType<typeof useI18n>['t'] }) {
   const icon = { terminal: '▸', textEditor: '✎', browser: '◍', search: '⌕', other: '·' }[e.tool]
   return (
     <div className={`row tool ${e.status}`}>
@@ -286,7 +321,7 @@ function ToolRow({ e, t }: { e: ToolUsedEvent; t: ReturnType<typeof useI18n>['t'
       </span>
     </div>
   )
-}
+})
 
 /**
  * 折叠：toolUsed 按 actionId 取最后一条；其余按 id 去重。

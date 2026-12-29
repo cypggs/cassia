@@ -6,6 +6,7 @@ test -z "$(git status --porcelain)"
 rev=$(git rev-parse HEAD)
 host=ubuntu@cassiatest.cypggs.com
 node_modules/.bin/tsc --noEmit --incremental false
+(cd agent-runtime && node_modules/.bin/tsc --noEmit && node_modules/.bin/tsx --test test/*.test.ts)
 (cd socket-server && node_modules/.bin/tsc --noEmit && node_modules/.bin/tsx --test test/*.test.ts)
 socket-server/node_modules/.bin/tsx scripts/prompt-eval.mjs
 bash scripts/evolution/test-local.sh
