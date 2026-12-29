@@ -18,7 +18,17 @@ with urllib.request.urlopen("http://127.0.0.1:4000/healthz", timeout=5) as resp:
 db = sqlite3.connect((repo / "socket-server/.workspace/cassia.db").as_uri() + "?mode=ro", uri=True)
 db.execute("pragma query_only=on")
 def counts(query):
-    return dict(db.execute(query, (since * 1000,)))
+    return dict(db.execute(query, (since * 1000, now * 1000)))
+
+# A gateway may return nonzero usage with zero prices. Keep measured
+# tokens available even when the provider bill cannot be inferred.
+turns, zero_cost, micros, inputs, outputs, reads, writes = db.execute("""
+    SELECT count(*), count(*) FILTER (WHERE cost_micros = 0),
+           coalesce(sum(cost_micros),0), coalesce(sum(input_tokens),0),
+           coalesce(sum(output_tokens),0), coalesce(sum(cache_read_tokens),0),
+           coalesce(sum(cache_write_tokens),0)
+    FROM usage_records WHERE record_type='llm_turn' AND created_at>=? AND created_at<?
+""", (since * 1000, now * 1000)).fetchone()
 
 data = {
     "from_epoch": since,
@@ -27,13 +37,14 @@ data = {
         ["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip(),
     "provider": health["sandboxProvider"],
     "status_events": counts("""select json_extract(payload,'$.agentStatus'), count(*) from events
-        where ts>=? and json_extract(payload,'$.type')='statusUpdate'
+        where ts>=? and ts<? and json_extract(payload,'$.type')='statusUpdate'
         and json_extract(payload,'$.agentStatus') in ('running','failed','stopped') group by 1"""),
-    "approval_requests": db.execute("select count(*) from approval_audits where created_at>=?", (since*1000,)).fetchone()[0],
-    "llm_records_with_zero_cost": db.execute("""select count(*) from usage_records
-        where created_at>=? and record_type='llm_turn' and cost_micros=0""", (since * 1000,)).fetchone()[0],
-    "site_llm_recorded_usd": db.execute("""select coalesce(sum(cost_micros),0) from usage_records
-        where created_at>=? and record_type='llm_turn'""", (since * 1000,)).fetchone()[0] / 1_000_000,
+    "approval_requests": db.execute("select count(*) from approval_audits where created_at>=? and created_at<?", (since*1000, now*1000)).fetchone()[0],
+    "site_llm_turns": turns,
+    "site_llm_tokens": {"input": inputs, "output": outputs, "cache_read": reads, "cache_write": writes},
+    "llm_records_with_zero_cost": zero_cost,
+    "site_llm_recorded_usd": micros / 1_000_000,
+    "llm_cost_status": "no_samples" if not turns else "unknown" if zero_cost else "recorded",
 }
 if health.get("evolution"):
     # journalctl --grep exits 1 when the selected window is empty.
