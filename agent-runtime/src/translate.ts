@@ -119,12 +119,17 @@ export class Translator {
   private tools = new Map<string, ToolState>()
   private assistantMsgId: string | null = null
   private assistantSent = ''
+  private textParts = new Map<number, string>()
+  private lastTextAt = 0
   /** 当前计划步骤，过程事件回指它 */
   private planStepId: string | undefined
   /** 上一份计划快照里 doing 步骤的标题 —— 变了才发 newPlanStep */
   private lastDoingTitle: string | undefined
   /** 用户主动点击停止（abort）标记，用于区分正常完成与用户叫停 */
   private abortRequested = false
+  // Pi can finish an attempt, retry, then settle the entire run later.
+  // Keep only the stop reason, never the provider's raw error.
+  private lastStop?: 'error' | 'length' | 'aborted'
 
   setPlanStep(id: string | undefined) {
     this.planStepId = id
@@ -137,14 +142,24 @@ export class Translator {
   translate(ev: PiEvent): AgentEvent[] {
     switch (ev.type) {
       case 'agent_start':
+        this.lastStop = undefined
         this.abortRequested = false
         return [this.status('running', 'Agent 开始工作')]
 
       case 'agent_settled': {
         this.assistantMsgId = null
         this.assistantSent = ''
-        const wasAborted = this.abortRequested
+        this.textParts.clear()
+        const reason = this.lastStop
+        this.lastStop = undefined
+        const wasAborted = this.abortRequested || ev.aborted === true || reason === 'aborted'
         this.abortRequested = false
+        if (!wasAborted && reason === 'error') {
+          return [this.status('failed', '模型请求失败，本轮未完成。请检查已执行的操作后再重试。')]
+        }
+        if (!wasAborted && reason === 'length') {
+          return [this.status('failed', '回复达到输出上限，内容可能不完整。可以发送“继续”接着处理。')]
+        }
         return [this.status('stopped', wasAborted ? '任务已停止' : 'Agent 已完成工作')]
       }
 
@@ -188,11 +203,14 @@ export class Translator {
     let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, costUsd = 0
     let model: string | undefined
     for (const m of messages) {
-      const msg = m as { role?: string; model?: string; usage?: {
+      const msg = m as { role?: string; model?: string; stopReason?: string; usage?: {
         input?: number; output?: number; cacheRead?: number; cacheWrite?: number
         cost?: { total?: number }
       } }
-      if (msg.role !== 'assistant' || !msg.usage) continue
+      if (msg?.role !== 'assistant') continue
+      const reason = msg.stopReason
+      this.lastStop = reason === 'error' || reason === 'length' || reason === 'aborted' ? reason : undefined
+      if (!msg.usage) continue
       input += msg.usage.input ?? 0
       output += msg.usage.output ?? 0
       cacheRead += msg.usage.cacheRead ?? 0
@@ -225,6 +243,8 @@ export class Translator {
     if (msg?.role !== 'assistant') return []
     this.assistantMsgId = nid()
     this.assistantSent = ''
+    this.textParts.clear()
+    this.lastTextAt = 0
     return []
   }
 
@@ -234,9 +254,31 @@ export class Translator {
    */
   private onMessageUpdate(ev: PiEvent): AgentEvent[] {
     const msg = ev.message as { role?: string; content?: unknown } | undefined
-    if (msg?.role !== 'assistant') return []
-    const text = textOf(msg.content)
-    if (!text || text === this.assistantSent) return []
+    let text: string
+    if (msg?.role === 'assistant') {
+      // Older Pi RPC versions include a full snapshot on every frame.
+      text = textOf(msg.content)
+    } else {
+      // Pi 1.2 RPC sends compact per-block deltas. Ignore reasoning/tool
+      // frames, and trust text_end to correct the final block if needed.
+      if (msg || !this.assistantMsgId) return []
+      const part = ev.assistantMessageEvent as {
+        type?: string; contentIndex?: number; delta?: unknown; content?: unknown
+      } | undefined
+      const index = part?.contentIndex
+      if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return []
+      if (part?.type === 'text_delta' && typeof part.delta === 'string') {
+        this.textParts.set(index, (this.textParts.get(index) ?? '') + part.delta)
+        // Each snapshot crosses two sockets and is persisted. Publish the
+        // first text immediately and coalesce bursts until the next delta/end.
+        if (this.assistantSent && Date.now() - this.lastTextAt < 80) return []
+      } else if (part?.type === 'text_end' && typeof part.content === 'string') {
+        this.textParts.set(index, part.content)
+      } else return []
+      text = [...this.textParts.entries()].sort(([a], [b]) => a - b).map(([, s]) => s).join('')
+    }
+    if (!text.trim() || text === this.assistantSent) return []
+    this.lastTextAt = Date.now()
     if (!this.assistantMsgId) this.assistantMsgId = nid()
     this.assistantSent = text
     return [
@@ -258,6 +300,7 @@ export class Translator {
     const text = textOf(msg.content)
     const id = this.assistantMsgId ?? nid()
     this.assistantMsgId = null
+    this.textParts.clear()
     // 纯 toolCall 的 assistant 消息没有文本，不该在对话流里留空气泡
     if (!text.trim()) return []
     if (text === this.assistantSent) return []

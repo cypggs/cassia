@@ -7,6 +7,7 @@ import { io } from 'socket.io-client'
 
 const slow = process.env.REPLAY_SLOW === '1'
 let requests = 0
+let firstDeltaSeen = false
 const model = createServer(async (req, res) => {
   assert.equal(req.method, 'POST')
   assert.equal(req.url.split('?')[0], '/v1/messages')
@@ -16,6 +17,11 @@ const model = createServer(async (req, res) => {
   assert.ok(stream)
   const turn = ++requests
   assert.match(JSON.stringify(messages.at(-1)), new RegExp('test-turn-' + turn))
+  if (turn === 3) {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'private-fixture-should-not-appear' } }))
+    return
+  }
   if (slow && turn === 2) await new Promise(resolve => setTimeout(resolve, 11500))
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   function send(type, data) {
@@ -24,7 +30,11 @@ const model = createServer(async (req, res) => {
   send('message_start', { message: { id: 'msg_' + turn, type: 'message', role: 'assistant',
     content: [], model: 'local-replay', usage: { input_tokens: 30, output_tokens: 0 } } })
   send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
-  for (const text of ['OK ', String(turn)]) {
+  for (const text of ['OK ', '第' + turn + '轮']) {
+    if (turn === 1 && text !== 'OK ') {
+      await new Promise(resolve => setTimeout(resolve, 700))
+      assert.ok(firstDeltaSeen, 'first visible text must arrive before the last model chunk')
+    }
     send('content_block_delta', { index: 0, delta: { type: 'text_delta', text } })
   }
   send('content_block_stop', { index: 0 })
@@ -41,7 +51,7 @@ try {
   const sessionId = session.id
   assert.ok(sessionId)
   await s.timeout(5000).emitWithAck('join_session', { sessionId })
-  for (const n of [1, 2]) {
+  for (const n of [1, 2, 3, 4]) {
     let answer
     const notices = []
     const done = new Promise((resolve, reject) => {
@@ -50,9 +60,18 @@ try {
           assert.equal(event.noPersistent, true)
           notices.push(event.text)
         }
-        if (event.type === 'chat' && event.sender === 'assistant') answer = event.content
+        if (event.type === 'chat' && event.sender === 'assistant') {
+          answer = event.content
+          if (n === 1 && answer === 'OK ') firstDeltaSeen = true
+        }
         if (event.type === 'statusUpdate' && event.agentStatus !== 'running') {
           s.off('event', onEvent)
+          if (n === 3) {
+            assert.equal(event.agentStatus, 'failed')
+            assert.doesNotMatch(JSON.stringify(event), /private-fixture/)
+            resolve()
+            return
+          }
           if (event.agentStatus === 'failed') reject(new Error('replay failed: ' + event.brief))
           else resolve()
         }
@@ -61,7 +80,12 @@ try {
     })
     s.emit('send_message', { sessionId, text: 'test-turn-' + n })
     await done
-    assert.equal(answer, 'OK ' + n)
+    if (n === 3) {
+      assert.equal(answer, undefined)
+      console.log('PASS model 400 reported as failure without leaking error text')
+      continue
+    }
+    assert.equal(answer, 'OK 第' + n + '轮')
     if (slow && n === 2) {
       assert.match(notices[0], /任务已启动/)
       assert.equal(notices[1], '')
@@ -72,13 +96,18 @@ try {
     } else assert.deepEqual(notices, [])
   }
   const history = await s.timeout(5000).emitWithAck('join_session', { sessionId })
+  const first = history.events.find(e => e.type === 'chat' && e.sender === 'assistant')
+  assert.ok(first.stream && first.stream.tokens > first.stream.firstTokens)
+  assert.ok(first.timestamp - first.stream.firstAt >= 500)
+  assert.ok(first.stream.model)
+  console.log('PASS real Pi stream retained first chunk, model and token counts on rejoin')
   const lastMessageId = history.events.filter(e => !e.noPersistent).at(-1).id
   const diff = await s.timeout(5000).emitWithAck('join_session', { sessionId, lastMessageId })
   const historyRows = diff.events.filter(e => !e.noPersistent)
   console.log('Resume at last event:', historyRows.length, 'persistent rows')
   assert.equal(historyRows.length, 0)
-  assert.equal(requests, 2)
-  console.log('PASS two main-chat turns through Pi and loopback model')
+  assert.equal(requests, 4)
+  console.log('PASS four main-chat turns including error recovery through Pi and loopback model')
 } finally {
   clearTimeout(timer)
   s.disconnect()
