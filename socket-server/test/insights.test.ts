@@ -150,3 +150,23 @@ test('disk storage distinguishes crashes, expiration, version cohorts and active
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('a long-running tool remains visible while the request is still in flight', () => {
+  let now = 10
+  const x = new Insights(':memory:', 'mock', 'build', 'dev', true, () => now)
+  x.begin('a', 's', 'side')
+  x.ready('s')
+  x.observe('s', {
+    type: 'toolUsed',
+    id: 'e',
+    actionId: 't',
+    timestamp: now,
+    status: 'running',
+    tool: 'terminal',
+    message: { action: 'run' },
+  })
+  now += 30000
+  const live = x.request('a', { op: 'list' })
+  assert.ok(live.ok && live.rows?.[0].issues.includes('slowTool'))
+  x.dispose()
+})

@@ -92,7 +92,9 @@ export class PersistentShell implements BashOperations {
       cols: 220,
       rows: 50,
       cwd: this.cwd,
-      env: process.env as Record<string, string>,
+      // Agent commands have a PTY but nobody to acknowledge a pager prompt.
+      // Keep the interactive console independent of this tool-only setting.
+      env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' },
     })
     term.onData((d) => this.onPtyData(d))
     term.onExit(({ exitCode }) => {

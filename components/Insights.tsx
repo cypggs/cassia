@@ -68,6 +68,10 @@ function useLabels() {
     repeat: l('相同工具参数重复出现，检查能否复用结果', 'Repeated arguments. Consider reusing results.'),
     retry: l('失败后原样重试，先检查失败原因', 'Identical retry after error. Check the cause first.'),
     stalled: l('有至少 15 秒未归因间隔，检查事件或调度', 'Unattributed gap ≥15s. Check dispatch and events.'),
+    slowTool: l(
+      '有工具运行至少 30 秒，检查交互提示、分页或超时设置',
+      'Tool ≥30s. Check interactive prompts, paging and timeouts.',
+    ),
     slowStart: l(
       '首个动作等待至少 10 秒，检查首个模型请求和沙箱',
       'First action ≥10s. Check initial model and sandbox.',

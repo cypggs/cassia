@@ -21,6 +21,7 @@ export type Issue =
   | 'repeat'
   | 'retry'
   | 'stalled'
+  | 'slowTool'
   | 'slowStart'
   | 'toolError'
   | 'rejected'
@@ -109,6 +110,8 @@ export function findings(r: TraceRow, steps: Step[]) {
   if (r.repeats > r.retries) issues.push('repeat')
   if (r.errors) issues.push('toolError')
   if (steps.some((s) => s.lane === 'model' && s.state === 'error')) issues.push('modelError')
+  if (steps.some((s) => s.lane === 'tool' && (s.end ?? r.ms) - s.at >= 30000) && r.times.tool >= 30000)
+    issues.push('slowTool')
   if (!r.dropped && r.gap >= 15000) issues.push('stalled')
   if ((r.firstAction ?? r.ms) >= 10000 && !r.times.approval) issues.push('slowStart')
   if (r.context?.truncated) issues.push('contextLimit')
