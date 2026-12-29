@@ -25,7 +25,7 @@ sudo APP_USER="$USER" bash deploy/install.sh
 
 ## 手动分步安装
 
-按 [部署指南](deploy.md) 安装宿主机 systemd 版 Cassia。下列命令在仓库根目录执行，假设服务名为 `cassia-socket`、运行用户为 `ubuntu`、端口为 4000。模型网关及模型密钥仍配在控制面的 `.env.production`。仅用本地时无需 E2B 密钥。
+按 [部署指南](deploy.md) 安装宿主机 systemd 版 Cassia。下列命令在仓库根目录执行，假设服务名为 `cassia-socket`、运行用户为 `ubuntu`、端口为 4000。模型名及网关地址配在控制面的 `.env.production`。密钥由 systemd 单独交付给控制面。仅用本地时无需 E2B 密钥。
 
 1. 选云端时配置 `E2B_API_KEY`、模板及域名，使用现有云端流程即可。
 2. 选本地时准备支持 cgroup v2 和非特权用户命名空间的 Linux x86-64 主机。实测为 Ubuntu 26.04、Podman 5.7、4 核 8 GiB。安装依赖并导入镜像。若服务账号不同，在 sudo 后加 `APP_USER=实际账号`。
@@ -64,7 +64,19 @@ SOCKET_URL=https://cassiatest.cypggs.com node scripts/e2e-local-sandbox.mjs
 - 数据库中 `default` 和 `local:default` 分别保存两边的接回记录。切回云端时会按平台状态接回旧实例。云端已回收的实例无法恢复。云端切本地前可先待其空闲暂停，或切换后在云端确认旧测试实例已暂停。切换命令不会删除云端资源。
 - 聊天历史、Spaces 和定时任务仍用同一数据库。磁盘文件、附件、记忆文件、浏览器状态和进程不会跨环境复制。依赖旧文件的自动任务需要单独核对。切回云端会停止本地容器，保留 `cassia-home` 卷。只在本地运行期间，控制面休眠会断开会话，桌面保持运行。
 - `cassia-sandbox.service` 使用独立账号、只读根文件系统和持久化 home，限制 2 核、3 GiB、512 个进程。宿主机代码目录、密钥目录和容器管理套接字均未挂入。home 卷没有独立硬盘限额，需监控可用空间。
-- 只发布 `127.0.0.1` 的 18330（runtime）、49983（envd）、15901（VNC）。仅允许 root 和控制面账号连接。独立 nftables 表限制沙箱账号向宿主机、私网和链路本地地址发起连接。若重载防火墙清空规则，重启沙箱并核对 `sudo nft list table inet cassia_sandbox`。模型请求仍需出网。控制面与 runtime 的令牌由安装脚本生成，保存在仅 root 可读的 `/etc/cassia-sandbox/runtime.env`。
+- 只发布 `127.0.0.1` 的 18330（runtime）、49983（envd）、15901（VNC）。仅允许 root 和控制面账号连接。独立 nftables 表限制沙箱账号向宿主机、私网和链路本地地址发起连接。若重载防火墙清空规则，重启沙箱并核对 `sudo nft list table inet cassia_sandbox`。控制面负责模型出网。安装脚本生成 Ed25519 密钥对，私钥经 systemd 提供给控制面。容器只获得验签公钥。控制面签名绑定会话和一次性挑战。
+
+## 模型密钥检查与轮换
+
+- 同步升级控制面和运行时镜像，先备份数据库、桌面卷和服务配置。检查旧容器已退出。重新创建容器才能清除旧进程继承的变量。云端模板也需同步重建。直接在同一账号下运行开发版无法提供容器隔离。
+- 安装脚本使用 root 专属目录 `/etc/cassia-model`（0700）及同名凭据文件（0600），例如 `ANTHROPIC_API_KEY`。仅为 `cassia-socket` 配置 `LoadCredential=ANTHROPIC_API_KEY:/etc/cassia-model/ANTHROPIC_API_KEY`。手动迁移时先配置凭据，再清除共享环境文件、旧服务配置及容器中的模型密钥和本地共享令牌。重载 systemd 并重启相关服务。
+- Pi 的 `models.json` 仅配置回环中继和 `$CASSIA_SESSION_ID`。该标识用于路由。控制面只在任务窗口内代理指定模型和路径的流式请求。请求上限按轮计算。能在共享沙箱中执行代码的人依然可能消耗额度。独立的 MCP、Vault 和手工放入工作目录的凭据需另行管理。
+- 从可信管理机运行下方只读检查。它核对服务环境、凭据权限和容器进程中已知变量的名称，只显示计数。要求 `flagged=0` 和 `skipped=0`。在工具运行期间检查 `pi` 和 `bash` 样本数，空闲时可能为零。此检查无法判断历史泄露，也无法检测其他文件或进程内存中的密钥。
+- 如旧密钥可能暴露，在供应商后台为各环境分别创建限制权限和用量的新密钥。通过可信管理通道原子替换对应凭据文件，保持属主与权限，重启 `cassia-socket` 后验证正常流式回复及工具调用。立即撤销旧密钥并核对异常用量。已发现滥用时优先吊销。勿在聊天、脚本参数或日志中粘贴密钥。备份也按敏感数据保管，到期清理。回滚时保持旧密钥失效。
+
+```sh
+ssh ubuntu@你的服务器 bash -s < scripts/evolution/verify-model-isolation.sh
+```
 - **容器内硬化（P0 + P1）**：
   - `x11vnc` 仅监听 `127.0.0.1:5900`（`-localhost -listen 127.0.0.1 -no6`），仅由同容器 `websockify` 回环转发，不暴露在容器全网卡上。
   - Chromium 启动脚本去掉了 `--remote-allow-origins=*`，并自动探测 `unshare -Ur --pid --fork --net chroot / true`：配合 `cassia-sandbox.service` 的 `--cap-add=sys_chroot`（解锁 Podman OCI seccomp 的 `chroot`，桌面用户 `user` 本身仍保持 `CapEff=0`）启用 Chromium 原生 userns+chroot+seccomp renderer 沙箱；不支持的环境自动回退 `--no-sandbox --test-type`（或设 `CASSIA_CHROMIUM_NO_SANDBOX=1` 强制回退）。

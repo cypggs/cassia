@@ -19,7 +19,7 @@ ssh -o BatchMode=yes ubuntu@cassiatest.cypggs.com python3 - "$cursor" < scripts/
 
 ## 每轮操作
 
-1. 核对服务器运行版本与本机 Git 状态。执行 `bash scripts/evolution/snapshot.sh`。最近 24 小时的两站汇总保存在 Mac 的 `~/.cassia-evolution/runs/<时间戳>/`。主机上 SQLite 以只读模式打开。没有 release 字段时只能获知 checkout 的提交。不要把它当作运行产物的证明。
+1. 核对服务器运行版本与本机 Git 状态。执行 `bash scripts/evolution/snapshot.sh`。最近 24 小时的两站汇总保存在 Mac 的 `~/.cassia-evolution/runs/<时间戳>/`。主机上 SQLite 以只读模式打开。没有 release 字段时，从运行中的控制面主进程工作目录读取 Git 提交。无法确认则显示 unknown。发布前另行验证镜像和实际产物。
 2. 读取 `~/.cassia-evolution/reports/` 和 `~/.cassia-evolution/ledger.jsonl`，对比历史数据、失败信号、方向建议和近期变更。避免把重叠的 24 小时窗口相加。优先复现用户受影响的问题，选一项可衡量改进，写明基线和验收条件。
 3. 使用本机 `~/.cassia-evolution/reference` 和 `~/.cassia-evolution/candidate` 两个独立工作树。前者用于对照，后者为 `evolution/daily` 分支。首先检查两个工作树状态、与测试站版本的祖先关系和用户分支的新提交。不要覆盖本地修改。首次安装复用了相同锁文件的本机依赖副本。分支切换若改变依赖需重新安装。两台开发实例按需启动，串行使用本地测试端口。Instabox 作为可选 Linux 验证机，项目路径为 /data/workspace/cassia。
 4. 在候选树实现最小变更并增加回归测试。比较相同夹具、样本数和版本。没有证据就保留原版本，记录失败原因。提交到本地分支，发布前检查与实际运行版本的完整差异。

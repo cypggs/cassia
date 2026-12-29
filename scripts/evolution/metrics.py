@@ -88,11 +88,27 @@ turns, zero_cost, micros, inputs, outputs, reads, writes = db.execute("""
     FROM usage_records WHERE record_type='llm_turn' AND created_at>=? AND created_at<?
 """, (since * 1000, now * 1000)).fetchone()
 
+def controller_version():
+    if health.get("release"):
+        return health["release"]
+    # Older releases may run in a separate worktree while ~/cassia stays pinned.
+    try:
+        pid = subprocess.check_output(
+            ["systemctl", "show", "cassia-socket", "-p", "MainPID", "--value"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        if pid.isdigit() and int(pid) > 1:
+            return subprocess.check_output(
+                ["git", "-C", f"/proc/{pid}/cwd", "rev-parse", "HEAD"],
+                text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return "unknown"
+
+
 data = {
     "from_epoch": since,
     "until_epoch": now,
-    "controller": health.get("release") or subprocess.check_output(
-        ["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip(),
+    "controller": controller_version(),
     "provider": health["sandboxProvider"],
     "status_events": counts("""select json_extract(payload,'$.agentStatus'), count(*) from events
         where ts>=? and ts<? and json_extract(payload,'$.type')='statusUpdate'

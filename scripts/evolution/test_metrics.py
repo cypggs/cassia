@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 class MetricsTest(unittest.TestCase):
-    def collect(self, records, events=()):
+    def collect(self, records, events=(), release="fixture"):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
             folder = home / "cassia/socket-server/.workspace"
@@ -29,11 +29,18 @@ class MetricsTest(unittest.TestCase):
             db.commit()
             db.close()
             output = io.StringIO()
-            health = io.BytesIO(b'{"sandboxProvider":"local","release":"fixture"}')
+            health = io.BytesIO(json.dumps(dict(sandboxProvider="local", release=release)).encode())
             with patch("pathlib.Path.home", return_value=home), patch("time.time", return_value=86401), \
                     patch("urllib.request.urlopen", return_value=health), contextlib.redirect_stdout(output):
                 runpy.run_path(str(pathlib.Path(__file__).with_name("metrics.py")))
             return json.loads(output.getvalue())
+
+    def test_legacy_release_uses_running_worktree(self):
+        with patch("subprocess.check_output", side_effect=["123", "running-sha"]) as run:
+            self.assertEqual(self.collect([], release=None)["controller"], "running-sha")
+            self.assertIn("/proc/123/cwd", run.call_args.args[0])
+        with patch("subprocess.check_output", side_effect=OSError):
+            self.assertEqual(self.collect([], release=None)["controller"], "unknown")
 
     def test_empty_window(self):
         data = self.collect([(999, "llm_turn", 0, 1, 0, 0, 0),

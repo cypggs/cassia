@@ -31,15 +31,7 @@
 | 2 | **模型三件套：provider 名 + API key + 模型 ID** | ✅ | 见下方说明 | agent 第一次 LLM 调用就无声死掉（最难排查的坑，见 7.3） |
 | 3 | **访问地址** | ✅ | 域名（推荐，自动 HTTPS）或公网 IP（纯 HTTP） | 决定 `NEXT_PUBLIC_SOCKET_URL`（构建时 baked 进前端）和 Caddy 站点地址，**必须在 build 之前定死** |
 | 4 | **服务器** | ✅ | 任意能跑 Docker（含 compose ≥ 2.23）或 Node 22 的 Linux | 方式 A/B/C 的选择依据 |
-**问模型时的引导话术**（复制给用户）：
-> Cassia 的 agent 需要一个模型 provider。请提供三项：
-> 1. **provider 名**：pi 内置的 provider id（`deepseek` / `anthropic` / `openai` / `openrouter` /
->    `moonshotai` / `ant-ling` / `kimi-coding` 等，完整列表见 socket-server/src/index.ts 的
->    `pickApiKeys()`）。不在列表里的 provider 要先在代码里加一行 key 转发（见 7.3 第 2 条）。
-> 2. **API key**：该 provider 的密钥，只存服务器 `.env`。
-> 3. **模型 ID**：想用的具体模型，如 `deepseek-flash`、`claude-sonnet-4-5`、`Ling-3.1-flash`。
->
-> 不知道选什么就给 DeepSeek（平台 deepseek.com，模型 `deepseek-flash`，便宜够用）。
+向用户确认 provider、模型 ID 和是否已在可信服务器配置密钥。不要在聊天中索取密钥原文。支持的 provider 见 `socket-server/src/model-relay.ts` 中的 routes。systemd 安装的密钥管理见[检查与轮换](21-local-sandbox.md#模型密钥检查与轮换)。
 **⚠️ 模型配置的硬规则（部署文档历史上最大的坑）：**
 ```bash
 PI_MODEL=deepseek/deepseek-flash        # ✅ 必须带 provider 前缀，provider/model 格式
@@ -83,7 +75,7 @@ cp .env.example .env && chmod 600 .env
 E2B_API_KEY=...                       # 信息 1
 PI_MODEL=deepseek/deepseek-flash      # 信息 2，⚠️ provider/model 前缀格式，见第 0 节硬规则
 PI_PROVIDER=deepseek                  # 信息 2
-DEEPSEEK_API_KEY=...                  # 信息 2 的 key（变量名要与 provider 对应，见 pickApiKeys 列表）
+DEEPSEEK_API_KEY=...                  # 信息 2 的 key（变量名要与 provider 对应，见 model-relay.ts）
 E2B_TEMPLATE=cassia                   # 第 1 节构建的模板名（默认桌面版；纯终端换 cassia-lite）
 NEXT_PUBLIC_SOCKET_URL=https://your-domain.com   # 信息 3，构建时 baked 进前端
 # CORS_ORIGIN=https://your-domain.com            # 有域名时建议同域，取消注释
@@ -170,7 +162,7 @@ pnpm 过滤安装后若缺根目录 devDep（如跑 e2e 脚本的 socket.io-clie
 socket-server 侧设 `AGENT_RUNTIME_URL=http://localhost:8330` + `WORKSPACE=<会话目录>`；
 runtime 和 socket-server 若在两侧（如一个在容器一个在本机），`WORKSPACE` 必须是
 同一条路径（用同名 bind mount 对齐），否则文件附件读写会对不上。
-pi 直接用宿主机的 `~/.pi/agent/auth.json` 认证，秒级反馈。
+使用独立的测试 HOME，并给控制面配置测试凭据。
 注意：stock compose 会强制清空 `AGENT_RUNTIME_URL`（设计为生产必须走 E2B），
 本机模式请按方式 C 起 socket-server，或自行写 override。
 **不推荐用于生产**：会话之间不隔离，agent 算力就是你服务器的算力。
@@ -184,36 +176,11 @@ pi 直接用宿主机的 `~/.pi/agent/auth.json` 认证，秒级反馈。
 2. 反代是否放行了 `/socket.io/*` 的 WebSocket 升级（Caddy 自带；nginx 需要
    `deploy/nginx-00-websocket-map.conf` 那两段 map 配置）
 3. `curl "https://地址/socket.io/?EIO=4&transport=polling"` 应返回 `{"sid":...}`
-### 7.3 会话创建了、沙箱也起来了，但 agent 零输出（无声死掉）
-**这是最容易踩也最难查的故障，按顺序排查：**
-1. **看 socket-server 启动日志的前几行**，它一眼定模式、定 key：
-   ```
-   socket-server on :4000  model=<MODEL>
-   runtime: e2b (template=cassia-lite)     ← 应是 e2b；显示 local 说明 AGENT_RUNTIME_URL 泄漏
-   ⚠️ 没有任何 provider key ...             ← 出现这行 = key 没进 socket-server 进程环境
-   ```
-2. **确认你的 provider key 在转发白名单里**。key 由 socket-server 的
-   `pickApiKeys()`（socket-server/src/index.ts）挑出来、随 WebSocket attach 下发给沙箱。
-   内置：`DEEPSEEK_API_KEY` `ANTHROPIC_API_KEY` `OPENAI_API_KEY` `MOONSHOT_API_KEY`
-   `OPENROUTER_API_KEY` `ZAI_API_KEY` `PI_API_KEY` `ANT_LING_API_KEY`。
-   用别的 provider → 在该列表加一行 `'<YOUR>_API_KEY'`，重建 socket 镜像。
-3. **确认 PI_MODEL 是 `provider/model` 前缀格式**（第 0 节硬规则）。裸 ID → pi 猜
-   provider 失败 → 回退 opencode → 「No API key found for opencode」→ 零输出。
-4. **进沙箱手动复现**（把 `<sandboxId>` 换成日志里的）：
-   ```bash
-   e2b sandbox exec <sandboxId> -- bash -lc \
-     'ANT_LING_API_KEY=... pi -p "只回复OK" --model ant-ling/Ling-3.1-flash --no-extensions'
-   ```
-   - 手动能跑、走 runtime 不能跑 → 看上一节的 1/2/3。
-   - 手动也报 key/provider 错 → key 或模型名本身有问题，回到第 0 节和用户核对。
-5. **看沙箱内 runtime 日志**（start.sh tee 到沙箱内，控制面看不到）：
-   ```bash
-   e2b sandbox exec <sandboxId> -- tail -50 /home/user/agent-runtime.log
-   ```
-   `[pi <session>] rpc ready` 之后无任何事件 = LLM 调用没成功；有 stderr 行 = pi 的报错原文。
-6. **沙箱镜像的模型目录可能不含最新模型**（pi-ai 的 providers/data 是按版本发布的）。
-   前缀写法（`ant-ling/Ling-3.1-flash`）绕过目录查找，自定义模型 ID 直接透传，
-   所以优先用前缀格式而不是裸 ID 赌它在目录里。
+### 7.3 会话已创建但模型无输出
+
+1. 在控制面检查 `PI_MODEL` 的 `provider/model` 格式、对应凭据是否已加载、模型网关是否可达。避免输出凭据原文。
+2. 核对控制面、运行时镜像与模板版本。旧镜像需要重建。模型请求通过控制面转发，沙箱无需供应商密钥。新增 provider 时需要适配受限路由、认证协议和 Pi 配置，补足隔离测试。
+3. 通过正常会话验证首段流式回复及一次无副作用的工具调用。检查 4xx、5xx、超时及中继状态，保留脱敏诊断。不要把真实密钥传给沙箱排障。
 ### 7.4 画面面板黑屏（桌面模板）
 - sandboxUpdate 事件里有没有 `vnc`/`webRTCUrl`？没有 → 确认 `E2B_TEMPLATE=cassia`
   （桌面版），lite 模板没有画面通道。

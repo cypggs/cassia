@@ -13,17 +13,27 @@ flock -n 9
 cd "$base"
 test -z "$(git status --porcelain)"
 git merge-base --is-ancestor HEAD "$rev"
-# The UI lane is limited to the reviewed chat presentation files.
-bad=$(git diff --name-only HEAD "$rev" | grep -Ev '^(agent-runtime/(src/translate|test/translate\.test)\.ts|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+# Only release descendants of the audited controller + runtime pair.
+secure=2fc73f90f2083b4efd0d2e5e49bc094a29aeb0e3
+git merge-base --is-ancestor "$secure" "$rev"
+# The provider switcher is never executed here. Admit only the reviewed versions.
+case "$(git rev-parse "$rev:deploy/local-sandbox/select.sh")" in
+  7b1a0abe938d79e47f77b18989909715e48bad04|9cd99955d0897f1557e34543599623ba87e4bf05) ;;
+  *) exit 1 ;;
+esac
+files=$(git diff --name-only "$secure" "$rev")
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/local-sandbox/select\.sh|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats)\.ts|components/(Timeline|ReplyHeader)\.tsx|app/globals\.css|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
-# Runtime images are released independently. Only admit the previously
-# tested translator, and ensure its compiled artifact is actually running.
-if ! git diff --quiet HEAD "$rev" -- agent-runtime/src; then
-  test "$(git rev-parse "$rev:agent-runtime/src/translate.ts")" = 9476221d1bc5f5a8a997a37caefaffd02eb1ea2e
-  runtime_digest=$(cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
-    podman exec cassia-desktop sha256sum /opt/cassia/runtime/translate.js)
-  test "${runtime_digest%% *}" = a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71
-fi
+# The sandbox image is released independently. Check the running artifacts too.
+test "$(git rev-parse "$rev:agent-runtime/src")" = e36fedabe0ec529e54da322bd1699c93fd351cd3
+(cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
+  podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
+35e4b9be5ef7e68c7adfed44b12ed3df220b3c23c62b5555c510783ae6bcd436  index.js
+710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js
+df15f2835d1d254f14e0618f0407535d38654beafe56776cfa16e84e3caa30fa  model-relay.js
+8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
+a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71  translate.js
+DIGESTS
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
   ln -s "$base/socket-server/.workspace" "$release/socket-server/.workspace"

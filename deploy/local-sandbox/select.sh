@@ -36,6 +36,18 @@ else
   fi
   printf '[Service]\n' > "$backup/next"
 fi
+# Upgraded hosts can have host-only model credentials in this drop-in
+# instead of the base unit. Preserve only canonical model credential paths.
+if [[ -f $backup/previous ]]; then
+  for key in DEEPSEEK_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY MOONSHOT_API_KEY KIMI_API_KEY OPENROUTER_API_KEY ZAI_API_KEY; do
+    entry="LoadCredential=$key:/etc/cassia-model/$key"
+    if grep -Fxq "$entry" "$backup/previous"; then
+      test -s "/etc/cassia-model/$key"
+      printf '%s\n' "$entry" >> "$backup/next"
+    fi
+  done
+fi
+printf '%s\n' 'UnsetEnvironment=RUNTIME_AUTH_TOKEN ANTHROPIC_API_KEY DEEPSEEK_API_KEY PI_API_KEY OPENAI_API_KEY MOONSHOT_API_KEY KIMI_API_KEY OPENROUTER_API_KEY ZAI_API_KEY' >> "$backup/next"
 # EnvironmentFile entries take precedence over Environment entries from drop-ins.
 printf 'SANDBOX_PROVIDER=%s\n' "$mode" > "$dir/$mode.env"
 printf 'EnvironmentFile=%s/%s.env\n' "$dir" "$mode" >> "$backup/next"

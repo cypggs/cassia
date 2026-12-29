@@ -148,7 +148,7 @@ CADDY_ADDRESS=your-domain.com NEXT_PUBLIC_SOCKET_URL=https://your-domain.com \
   - `127.0.0.1:49983` → envd（E2B 文件/命令协议；控制面用官方 `e2b` SDK 的 `Sandbox.connect(..., { debug: true, sandboxUrl })` 直连，**不走 E2B 云 API、不需要 E2B key**）
   - `127.0.0.1:15901` → websockify/VNC
 - **画面安全代理**：浏览器拿不到裸 `127.0.0.1` 端口。控制面把本地画面包装成带一次性随机 UUID 路径的同站地址 `/sessions/<scope>/screen/<uuid>`（`wss://你的域名/sessions/...`），由控制面做服务端 WS 中继；实例级鉴权只留在服务端。
-- **加固与限额**：容器以非特权 `user` 跑桌面和 pi，`--read-only`、`--cap-drop=all`（仅留 `chown/setuid/setgid/dac_override` 给管理进程）、`no-new-privileges`，限额 2 核 / 3 GiB / 512 进程；不挂载宿主机代码目录、密钥目录或容器 socket。独立 nftables 表 `inet cassia_sandbox` 只允许 root 和控制面用户连三个回环端口，并阻断沙箱进程向宿主机、内网与云元数据网段（`169.254.0.0/16` 等）主动发起连接。`RUNTIME_AUTH_TOKEN` 保存在 `/etc/cassia-sandbox/runtime.env`（仅 root 可读，600），运行时经 `EnvironmentFile` 注入。
+- **加固与限额**：容器以非特权 `user` 跑桌面和 pi，`--read-only`、`--cap-drop=all`（仅留 `chown/setuid/setgid/dac_override` 给管理进程）、`no-new-privileges`，限额 2 核 / 3 GiB / 512 进程；不挂载宿主机代码目录、密钥目录或容器 socket。独立 nftables 表 `inet cassia_sandbox` 只允许 root 和控制面用户连三个回环端口，并阻断沙箱进程向宿主机、内网与云元数据网段（`169.254.0.0/16` 等）主动发起连接。控制面用 Ed25519 签名一次性挑战，容器只接收验签公钥。
 - **数据持久化**：home 放在命名卷 `cassia-home` 里，容器重启、控制面重启、代码升级都不丢。切换 provider 或升级镜像前先备份该卷。
 
 **为什么更快（广州同机实测，2026-12-27）**：控制面与沙箱同机走回环，省去了跨机房网络与云端 API 调度。同一广州观测点、同一 Kimi 网关 `anthropic/k3.2-flash`、同一桌面镜像，各测 8 次取中位数（完整样本与口径见 [docs/21-local-sandbox.md](docs/21-local-sandbox.md)）：
@@ -214,7 +214,7 @@ export E2B_API_KEY=e2b_...
 | Anthropic 官方 | `PI_MODEL=anthropic/claude-sonnet-4-5`、`PI_PROVIDER=anthropic`、`ANTHROPIC_API_KEY=sk-ant-...` |
 | OpenAI / OpenRouter / Moonshot / Kimi Coding / Z.AI | 对应设 `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `MOONSHOT_API_KEY` / `KIMI_API_KEY` / `ZAI_API_KEY`，`PI_MODEL` 带对应 provider 前缀 |
 
-模型 key 只存在控制面 `.env.production`（600），在 WebSocket `attach` 时下发给沙箱内 runtime，**不烤进镜像，也不写进云端沙箱的环境变量**。`MCP_SERVERS`（JSON）可选，provision 时写入沙箱 `~/.pi/agent/mcp.json`，设计见 [docs/12-mcp-design.md](docs/12-mcp-design.md)。
+模型密钥由宿主机控制面持有。systemd 安装使用 `LoadCredential`，Pi 只获得回环地址和会话标识，控制面验证当前任务、模型和目标后再添加上游凭据。升级需同步更新控制面与沙箱镜像。参见[检查与轮换](docs/21-local-sandbox.md#模型密钥检查与轮换)。`MCP_SERVERS`（JSON）可选，provision 时写入沙箱 `~/.pi/agent/mcp.json`，设计见 [docs/12-mcp-design.md](docs/12-mcp-design.md)。
 
 ## 本地开发（开发者）
 
