@@ -1119,7 +1119,7 @@ export function useCassia() {
   )
 
   return {
-    connected, features, sessions, sessionId, events, status, activeJob,
+    getSocket, connected, features, sessions, sessionId, events, status, activeJob,
     approvalAudits, pendingApprovalCount, memoryFiles, memoryRevision,
     spaces, activeSpace, activeSpaceRuns, schedules, scheduleRuns,
     stickySharedSandbox, highlightEventId, clearHighlight,

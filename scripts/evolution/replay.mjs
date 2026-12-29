@@ -52,6 +52,8 @@ try {
   const session = await s.timeout(5000).emitWithAck('get_main_session', {})
   const sessionId = session.id
   assert.ok(sessionId)
+  const query = p => s.timeout(4000).emitWithAck('insights',p)
+  assert.equal((await query({op:'enable',enabled:true})).enabled,true)
   await s.timeout(5000).emitWithAck('join_session', { sessionId })
   for (const n of [1, 2, 3, 4]) {
     let answer
@@ -108,6 +110,16 @@ try {
   const historyRows = diff.events.filter(e => !e.noPersistent)
   console.log('Resume at last event:', historyRows.length, 'persistent rows')
   assert.equal(historyRows.length, 0)
+  const {rows} = await query({op:'list'})
+  assert.equal(rows.length,4)
+  assert.deepEqual(rows.map(x=>x.state),['ended','failed','ended','ended'])
+  assert.equal(rows.reduce((n,r)=>n+r.calls,0),4)
+  assert.equal(rows.reduce((n,r)=>n+r.usage?.output||n,0),
+    history.events.filter(e=>e.type==='usageReport').reduce((n,e)=>n+e.output,0))
+  const {trace} = await query({op:'trace',id:rows[1].id})
+  assert.ok(trace.issues.includes('modelError'))
+  assert.doesNotMatch(JSON.stringify({rows,trace}),/private-fixture|test-turn-/)
+  console.log('PASS Insights inferred 4 model requests and reconciled Pi output')
   assert.equal(requests, 4)
   console.log('PASS four main-chat turns including error recovery through Pi and loopback model')
 } finally {

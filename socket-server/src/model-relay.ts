@@ -57,7 +57,8 @@ export class ModelRelay {
   private remaining = 0
   private active?: { id: string; abort: AbortController }
   constructor(private model: string, private send: (f: Frame) => void,
-    private env: NodeJS.ProcessEnv = process.env, private transport = fetch) {}
+    private env: NodeJS.ProcessEnv = process.env, private transport = fetch,
+    private observe?: (event: import('./insights.js').Inference) => void) {}
 
   begin() {
     this.until = Date.now() + 3 * 3600_000
@@ -100,6 +101,8 @@ export class ModelRelay {
         headers['anthropic-version'] = '2023-06-01'
         if (typeof beta === 'string' && /^[a-z0-9., -]{1,1024}$/i.test(beta)) headers['anthropic-beta'] = beta
       } else headers.authorization = 'Bearer ' + key
+      this.observe?.({id, phase:'start', messages:Array.isArray(input.messages) ? input.messages.length :
+        Array.isArray(input.input) ? input.input.length : undefined})
       this.remaining--
       const response = await this.transport(url, {
         method: 'POST', headers, body: JSON.stringify(input), redirect: 'error', signal: abort.signal,
@@ -111,6 +114,7 @@ export class ModelRelay {
       // Never forward upstream headers, error bodies, or a reflected credential
       // split across transport chunks. SSE records consist of complete lines.
       const decoder = new TextDecoder()
+      let first = true
       let tail = ''
       for await (const chunk of response.body) {
         if (abort.signal.aborted) throw new Error()
@@ -120,6 +124,7 @@ export class ModelRelay {
         if (!end) continue
         const text = tail.slice(0, end)
         if (text.includes(key)) throw new Error()
+        if (first) { this.observe?.({id, phase:'data'}); first = false }
         this.send({ type: 'model_response', id, text })
         tail = tail.slice(end)
       }

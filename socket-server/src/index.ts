@@ -1,3 +1,4 @@
+import { openInsights } from './insights.js'
 import { ReplySamples } from '../../shared/src/reply-stats.js'
 import { TurnObserver, evolutionReply } from './evolution.js'
 import { createHash } from 'node:crypto'
@@ -138,6 +139,7 @@ const RUNTIME_AUTH_TOKEN =
   process.env.RUNTIME_AUTH_TOKEN || crypto.randomUUID()
 
 const store = await createStore()
+const insights = openInsights(MODEL, PROVIDER)
 const evolutionDir = process.env.CASSIA_EVOLUTION_DIR
 // 重启时把遗留的挂起审批单按 fail-closed 标记为超时拒绝
 await store.expirePendingApprovals().catch((e) =>
@@ -260,6 +262,7 @@ const lastPromptAssembly = new Map<string, BridgePromptAssemblyReport>()
 const pendingPromptGets = new Map<string, (snap: BridgePromptSnapshot) => void>()
 
 function attachPromptBridgeHandlers(sessionId: string, bridge: RuntimeBridge): void {
+  insights?.bind(sessionId,bridge)
   bridge.on('prompt_assembly', (report: BridgePromptAssemblyReport) => {
     lastPromptAssembly.set(sessionId, report)
   })
@@ -685,6 +688,7 @@ const commercial: Commercial = createCommercial({
 })
 
 const stage4 = new Stage4Manager({
+  insights,
   store,
   commercial,
   spacesEnabled: SPACES_ENABLED,
@@ -757,6 +761,7 @@ function emit(sessionId: string, event: AgentEvent): void {
   if (event.type === 'chat') replySamples.observe(event, MODEL)
   const latency = turnObserver?.observe(sessionId, event)
   if (latency !== undefined) console.log('[evolution] first_text_ms=' + latency)
+  insights?.observe(sessionId,event)
   store.append(sessionId, event)
   io.to(sessionId).emit('event', { sessionId, event })
 }
@@ -1036,6 +1041,10 @@ function attachStage3BridgeHandlers(
   })
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
+    if (req.tool === 'cassia_insights') {
+      bridge.toolRpcResponse(req.callId, insights?.query(userSandboxKey(ownerUserId),sessionId,req.args ?? {}) ?? {ok:false})
+      return
+    }
     // Stage 5 凭据注入：不经过 stage4，直接走保险箱通道（解密→写沙箱文件，明文不出控制面）
     if (VAULT_ENABLED && req.tool === 'vault_inject') {
       const name = sanitizeSecretName(req.args?.name)
@@ -1843,6 +1852,7 @@ function announceLegacyRunning(sessionId: string, l: LegacyLive): void {
     shared: false,
     vncUrl: l.screen ? undefined : vncUrl, webRTCUrl,
   }
+  insights?.observe(sessionId,event)
   store.append(sessionId, event)
   io.to(sessionId).emit('event', { sessionId, event: l.screen ? { ...event, vncUrl: l.screen.url } : event })
 }
@@ -2116,6 +2126,7 @@ io.on('connection', (socket) => {
   }
 
   const features: ServerFeatures = {
+    insights: !!insights,
     evolution: !!evolutionDir,
     sharedSandbox: SHARED_SANDBOX,
     mainSideChat: MAIN_SIDE_CHAT,
@@ -2127,6 +2138,9 @@ io.on('connection', (socket) => {
     promptPipeline: PROMPT_PIPELINE_ENABLED,
   }
   socket.emit('server_features', features)
+  socket.on('insights', (p, ack) => {
+    if (typeof ack === 'function') ack(insights?.request(userKey,p) ?? {ok:false})
+  })
 
   // 首次登录自动创建该用户唯一的 main session（幂等、并发安全）
   if (MAIN_SIDE_CHAT) {
@@ -2329,6 +2343,7 @@ io.on('connection', (socket) => {
     }
     const deleted = await store.deleteSession(p.sessionId)
     if (!deleted) return ack?.(false)
+    insights?.forget(userKey,p.sessionId)
     if (userId) io.to(`user:${userId}`).emit('session_deleted', { sessionId: p.sessionId })
     else io.emit('session_deleted', { sessionId: p.sessionId })
     ack?.(true)
@@ -2457,14 +2472,15 @@ io.on('connection', (socket) => {
       }
       return
     }
+    const queuedAt = Date.now()
     const enqueuedEpoch = abortTracker.epoch(p.sessionId)
     if (!STEER_CONTROL_PLANE) {
-      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch, queuedAt)
       return
     }
     await eventQueue.enqueue(p.sessionId, 'prompt', async () => {
       if (abortTracker.isAborted(p.sessionId, enqueuedEpoch)) return
-      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch)
+      await deliverMessage(p.sessionId, p.text, true, p.attachments, undefined, enqueuedEpoch, queuedAt)
     })
   })
 
@@ -3498,6 +3514,7 @@ async function deliverMessage(
   attachments?: Attachment[],
   precomputedHandoffs?: ChatEvent[],
   sinceEpoch?: number,
+  queuedAt = Date.now(),
 ): Promise<void> {
   const cancelEpoch = sinceEpoch ?? abortTracker.epoch(sessionId)
   if (abortTracker.isAborted(sessionId, cancelEpoch)) return
@@ -3532,8 +3549,10 @@ async function deliverMessage(
       jobId = job.jobId
       emitJobSnapshot(sessionId, job)
     }
+    const eventId = nid()
+    insights?.begin(userSandboxKey(owner), sessionId, session.kind ?? 'side', eventId, queuedAt, handoffs.length)
     emit(sessionId, {
-      id: nid(),
+      id: eventId,
       type: 'chat',
       timestamp: Date.now(),
       sender: 'user',
@@ -3563,7 +3582,13 @@ async function deliverMessage(
       bridge,
       () => {
         if (isCancelled()) return false
-        return bridge?.prompt(promptText) ?? false
+        const ok = bridge?.prompt(promptText) ?? false
+        if (ok) {
+          insights?.ready(sessionId)
+          const report = lastPromptAssembly.get(sessionId)
+          if (report) insights?.context(sessionId,report)
+        }
+        return ok
       },
       30,
       isCancelled,

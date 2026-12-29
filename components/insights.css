@@ -1,0 +1,60 @@
+.ci{flex:1;min-height:0;display:flex;flex-direction:column;color:var(--fg);font-size:13px;font-variant-numeric:tabular-nums}
+.ci header,.ci-line,.ci footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ci header{padding:12px 20px;border-bottom:1px solid var(--line);font-size:15px}
+.ci-push{flex:1}
+.ci-scroll{min-height:0;overflow:auto}
+.ci main{max-width:1060px;margin:auto;padding:24px 32px 60px}
+.ci button,.ci select{font:inherit;font-size:13px;cursor:pointer;background:transparent;color:var(--fg);padding:6px 10px;border-radius:7px;border:1px solid var(--line)}
+.ci select{max-width:180px;background:var(--panel)}
+.ci button:hover,.ci button.pick{background:var(--panel-2);color:var(--accent)}
+.ci button.pick{border-color:var(--accent)}
+.ci input{flex:1;min-width:80px;accent-color:var(--accent)}
+.ci header i,.ci-legend i{display:inline-block;border-radius:50%;height:8px;width:8px;background:var(--dim);margin-right:7px}
+.ci [aria-checked=true] i{background:var(--ok)}
+.ci small,.ci p,.ci footer{color:color-mix(in srgb,var(--fg) 35%,var(--dim));font-size:12px;line-height:1.75}
+.ci footer{margin-top:28px;justify-content:space-between}
+.ci h3{font-size:14px;font-weight:550;margin:22px 0 12px}
+.ci h3 small{margin-left:6px;font-weight:400}
+.ci h2{font-size:20px;overflow-wrap:anywhere}
+.ci .ci-line h3{margin:14px 0}
+.ci-empty{padding:80px 12px;text-align:center;color:var(--dim)}
+.ci-metrics,.ci-grid{display:grid;gap:14px;grid-template-columns:repeat(5,1fr)}
+.ci-metrics{margin:22px 0 0;padding:20px 0;border-block:1px solid var(--line)}
+.ci-metrics b{display:block;font-size:clamp(17px,1.6vw,23px);font-weight:550;margin:4px 0;letter-spacing:-.5px}
+.ci-grid{grid-template-columns:1fr 1fr;gap:38px;margin-bottom:18px}
+.ci-trend,.ci-stack{display:flex;height:62px;border-bottom:1px solid var(--line)}
+.ci-trend div{flex:1;display:flex;align-items:end;justify-content:center}
+.ci-trend i{width:80%;max-width:30px;background:var(--accent);border-radius:3px 3px 0 0}
+.ci-trend div:hover{background:var(--panel-2)}
+.ci-stack{height:10px;overflow:hidden;border-radius:4px;margin:20px 0 12px}
+.ci-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px}
+.ci i[data-kind]{background:var(--dim)}
+.ci i[data-kind=model]{background:var(--accent)}
+.ci i[data-kind=tool],.ci i[data-kind=reply]{background:var(--ok)}
+.ci i[data-kind=sandbox],.ci i[data-kind=agent]{background:#aa94ec}
+.ci i[data-kind=approval],.ci i[data-kind=queue]{background:var(--warn)}
+.ci-notes button,.ci-note{display:block;padding:8px;margin:6px 0;border:none;background:var(--panel-2);border-radius:6px;text-align:left}
+.ci-notes b{color:var(--warn);padding:0 6px}
+.ci .ci-row,.ci-step{display:grid;align-items:center;gap:12px;grid-template-columns:minmax(0,1fr) auto 130px 85px 84px;border:none;border-top:1px solid var(--line);border-radius:0;width:100%;text-align:right;padding:12px 4px}
+.ci-row div,.ci-step div{text-align:left;overflow:hidden}
+.ci-row strong,.ci-row small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ci [data-state=error],.ci [data-state=failed],.ci [role=alert]{color:var(--err)}
+.ci [data-state=live]{color:var(--ok)}
+.ci-table{overflow:auto}
+.ci table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}
+.ci th,.ci td{padding:10px;border-bottom:1px solid var(--line)}
+.ci-step{grid-template-columns:32% 1fr 80px;padding:7px 0;overflow-wrap:anywhere}
+.ci-step small{display:block;font-size:11px}
+.ci-step .ci-track{position:relative;height:100%;overflow:visible;background:repeating-linear-gradient(to right,var(--line) 0 1px,transparent 1px 25%)}
+.ci-track i{position:absolute;top:calc(50% - 5px);height:10px;border-radius:4px;min-width:3px}
+@media(max-width:1050px){
+.ci main{padding:16px}
+.ci-metrics{grid-template-columns:repeat(3,1fr)}
+.ci .ci-row{grid-template-columns:minmax(0,1fr) auto 72px;gap:5px}
+.ci-row>small,.ci-row>span:nth-child(2){display:none}
+.ci-grid{grid-template-columns:1fr;gap:0}
+.ci-step{grid-template-columns:36% 1fr 67px;gap:7px}
+.ci header{padding:9px;font-size:13px}
+.ci button,.ci select{padding:5px 7px}
+.ci select{max-width:120px}
+}

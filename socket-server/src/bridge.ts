@@ -147,8 +147,9 @@ export class RuntimeBridge extends EventEmitter {
     const relay = new ModelRelay(this.opts.model || '', frame => {
       if (ws.readyState !== WebSocket.OPEN) return
       if (ws.bufferedAmount > 24 * 1024 * 1024) return ws.terminate()
+      if (frame.end) this.emit('inference', {id:frame.id, phase:'end', status:frame.status})
       ws.send(JSON.stringify(frame))
-    })
+    }, process.env, fetch, e => this.emit('inference', e))
     this.relay = relay
     const signed = !!hostCredential('CASSIA_SIGNING_KEY')
     const attach = (proof?: string) => {

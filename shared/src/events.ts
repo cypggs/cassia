@@ -438,6 +438,7 @@ export interface SendToMainResult {
 
 /** 控制面运行时特性开关（前端据此无重建适配回滚） */
 export interface ServerFeatures {
+  insights?: boolean
   /** Test-site evolution summaries and topic suggestions. */
   evolution?: boolean
   sharedSandbox: boolean

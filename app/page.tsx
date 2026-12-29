@@ -8,6 +8,8 @@ import { AUTH_ENABLED, insforge } from '@/lib/commercial/insforge'
 import { setSocketToken } from '@/lib/commercial/authToken'
 import { I18nProvider, LangToggle, useI18n } from '@/lib/i18n'
 import { ThemeToggle } from '@/lib/theme'
+import dynamic from 'next/dynamic'
+const Insights = dynamic(() => import('@/components/Insights'), {ssr:false})
 import { TaskList } from '@/components/TaskList'
 import { Timeline } from '@/components/Timeline'
 import { ComputerPanel } from '@/components/ComputerPanel'
@@ -180,7 +182,7 @@ function Workspace({
   const [mobileSide, setMobileSide] = useState(false)
   const [mobilePc, setMobilePc] = useState(false)
   /** 中栏视图模式：对话（默认）| 交互空间（Space）| 定时任务/Hook 管理器；右侧电脑面板始终常驻不卸载 */
-  const [centerView, setCenterView] = useState<'chat' | 'space' | 'schedules'>('chat')
+  const [centerView, setCenterView] = useState<'chat' | 'space' | 'schedules' | 'insights'>('chat')
 
   useEffect(() => {
     const el = layoutRef.current
@@ -478,7 +480,7 @@ function Workspace({
       className={
         ['layout',
           sideCollapsed && 'side-collapsed',
-          rightCollapsed && 'right-collapsed',
+          (rightCollapsed || centerView === 'insights') && 'right-collapsed',
           mobileSide && 'm-side-open',
           mobilePc && 'm-pc-open',
         ].filter(Boolean).join(' ')
@@ -499,6 +501,12 @@ function Workspace({
         onOpenHit={(sid, eventId) => handleOpenSession(sid, eventId)}
         onOpenSpace={handleOpenSpace}
         onNewSpacePrompt={handleNewSpacePrompt}
+        insightsActive={centerView === 'insights'}
+        onInsights={os.features.insights ? () => {
+          setMobileSide(false)
+          os.closeSpace()
+          setCenterView('insights')
+        } : undefined}
         onOpenSchedules={handleOpenSchedules}
         onNew={handleNewSide}
         onRename={os.renameSession}
@@ -544,7 +552,7 @@ function Workspace({
             ☰
           </button>
           <span className="mb-brand">
-            {centerView === 'space' && os.activeSpace
+            {centerView === 'insights' ? 'Insights' : centerView === 'space' && os.activeSpace
               ? os.activeSpace.title
               : centerView === 'schedules'
                 ? t('schedules.nav')
@@ -565,7 +573,10 @@ function Workspace({
           </button>
         </div>
 
-        {centerView === 'space' && os.activeSpace ? (
+        {centerView === 'insights' ? (
+          <Insights getSocket={os.getSocket} sessions={os.sessions} onOpen={handleOpenSession}
+            back={() => setCenterView('chat')} />
+        ) : centerView === 'space' && os.activeSpace ? (
           <SpaceView
             space={os.activeSpace}
             runs={os.activeSpaceRuns}
@@ -768,7 +779,7 @@ function Workspace({
         consoleClose={os.consoleClose}
       />
 
-      {rightCollapsed && (
+      {rightCollapsed && centerView !== 'insights' && (
         <button
           className="side-expand pc-expand"
           title={t('nav.expandComputer')}

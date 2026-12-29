@@ -22,6 +22,7 @@ export function TaskList({
   activeSpaceId,
   schedules,
   schedulesActive,
+  insightsActive, onInsights,
   onOpen,
   onOpenHit,
   onOpenSpace,
@@ -51,6 +52,8 @@ export function TaskList({
   activeSpaceId?: string | null
   schedules?: ScheduledTaskRecord[]
   schedulesActive?: boolean
+  insightsActive?: boolean
+  onInsights?(): void
   onOpen(id: string): void
   onOpenHit(sessionId: string, eventId?: string): void
   onOpenSpace?(spaceId: string): void
@@ -155,7 +158,7 @@ export function TaskList({
         data-archived={isArchived ? '1' : '0'}
         className={[
           'task',
-          s.id === current && !activeSpaceId && !schedulesActive && 'on',
+          s.id === current && !activeSpaceId && !schedulesActive && !insightsActive && 'on',
           isArchived && 'archived',
         ]
           .filter(Boolean)
@@ -309,7 +312,7 @@ export function TaskList({
             tabIndex={0}
             data-session-id={mainSession.id}
             data-session-kind="main"
-            className={mainSession.id === current && !activeSpaceId && !schedulesActive ? 'main-chat-card on' : 'main-chat-card'}
+            className={mainSession.id === current && !activeSpaceId && !schedulesActive && !insightsActive ? 'main-chat-card on' : 'main-chat-card'}
             onClick={() => onOpen(mainSession.id)}
             onKeyDown={(e) => e.key === 'Enter' && onOpen(mainSession.id)}
           >
@@ -415,6 +418,13 @@ export function TaskList({
               </div>
             )}
 
+            {onInsights && (
+              <div className="stage4-nav-block">
+                <button data-nav="insights" className={insightsActive ? 'schedules-nav-btn on' : 'schedules-nav-btn'} onClick={onInsights}>
+                  <span><svg width="15" height="13" viewBox="0 0 18 14" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden><path d="M0 8h4l3-6 4 10 3-6h4"/></svg> Insights</span>
+                </button>
+              </div>
+            )}
             {/* Stage 4：定时任务与条件型 Hook 管理入口 */}
             {schedulerEnabled !== false && onOpenSchedules && (
               <div className="stage4-nav-block">

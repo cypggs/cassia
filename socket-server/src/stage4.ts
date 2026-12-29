@@ -59,6 +59,7 @@ export interface BackgroundRunResult {
 }
 
 export interface Stage4Deps {
+  insights?: import('./insights.js').Insights
   store: CoreStore
   commercial: Commercial
   spacesEnabled: boolean
@@ -1094,6 +1095,20 @@ export class Stage4Manager {
     existingHandle?: RuntimeHandle,
     spaceRun?: SpaceRunRecord,
   ): Promise<BackgroundRunResult> {
+    const insights = this.deps.insights
+    insights?.begin(userSandboxKey(owner), workerId, spaceRun ? 'space' : 'schedule')
+    try {
+      const result = await this.dispatchWorker(owner,workerId,prompt,existingHandle,spaceRun)
+      insights?.finish(workerId,result.ok ? 'ended' : 'failed')
+      return result
+    } catch (err) {
+      insights?.finish(workerId,'failed')
+      throw err
+    }
+  }
+
+  private async dispatchWorker(owner: string | null, workerId: string, prompt: string,
+    existingHandle?: RuntimeHandle, spaceRun?: SpaceRunRecord): Promise<BackgroundRunResult> {
     const handle = existingHandle ?? (await this.deps.ensureSandboxHandle(owner, workerId))
     return this.deps.trackBackgroundRun(owner, workerId, async () => {
       // A background prompt (including HTML-supplied text) cannot register jobs
@@ -1142,6 +1157,7 @@ export class Stage4Manager {
       schedulerEnabled: false,
     })
 
+    this.deps.insights?.bind(workerId,bridge)
     const assistantParts = new Map<string, string>()
     let settled = false
     let promptSent = false
@@ -1174,7 +1190,7 @@ export class Stage4Manager {
         }
         if (promptSent) return
         promptSent = true
-        bridge.prompt(prompt)
+        if (bridge.prompt(prompt)) this.deps.insights?.ready(workerId)
       })
 
       bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
@@ -1199,6 +1215,7 @@ export class Stage4Manager {
       })
 
       bridge.on('event', (ev: AgentEvent) => {
+        this.deps.insights?.observe(workerId,ev)
         if (ev.type === 'chat' && ev.sender === 'assistant') {
           assistantParts.set(ev.id, ev.content)
         } else if (ev.type === 'usageReport') {

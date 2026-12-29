@@ -617,6 +617,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
     extensions.push(MEMORY_CONTEXT_EXTENSION)
   }
   extensions.push(...BASE_EXTENSIONS)
+  const insights = fileURLToPath(new URL('../pi-extension/insights.ts', import.meta.url))
+  if (!sessionId.startsWith('bg-') && existsSync(insights)) extensions.push(insights)
   if (spacesEnabled && existsSync(SPACE_TOOLS_EXTENSION)) {
     extensions.push(SPACE_TOOLS_EXTENSION)
   }

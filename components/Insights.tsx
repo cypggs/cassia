@@ -1,0 +1,222 @@
+'use client'
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Socket } from 'socket.io-client'
+import type { SessionSummary } from '@cassia/shared'
+import { compare, lanesWithOther, stats, tokens, type InsightQuery, type InsightResponse,
+  type InsightTrace, type TraceRow, type Issue } from '../shared/src/insights'
+import { useI18n } from '@/lib/i18n'
+import './insights.css'
+
+const ms = (n?: number|null) => n == null ? '—' : n < 1000 ? n+' ms' : (n/1000).toFixed(2)+' s'
+const count = (n?: number) => n == null ? '—' : n.toLocaleString()
+const cost = (n?: number) => n == null ? '—' : '$'+Number(n.toPrecision(4))
+const time = (n:number) => new Date(n).toLocaleString(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})
+const ratio = (n:number,d:number) => d ? n+' / '+d : '—'
+
+function useLabels(){
+  const zh = useI18n().lang === 'zh'
+  const l = (a:string,b:string) => zh ? a : b
+  const words: Record<string,string> = {
+    main:'主聊',side:'旁聊',space:'空间任务',schedule:'定时任务',queue:'排队与准备',sandbox:'连接沙箱',
+    model:'模型',tool:'工具',agent:'子智能体',approval:'审批',other:'其他间隔',steer:'插话',reply:'首字',
+    context:'上下文',ended:'已结束',failed:'失败',live:'运行中',aborted:'已停止',interrupted:'记录中断',
+    unknown:'未验收',pass:'通过',fail:'未通过',cut:'中断',error:'错误',ok:'完成',
+  }
+  const tips: Record<Issue,string> = {
+    failed:l('失败或记录中断，检查最后一步和服务状态','Failed or interrupted. Inspect the last step.'),
+    empty:l('结束时没有可见答复，核实交付物','No visible answer. Check deliverables.'),
+    rejected:l('验收未通过，复查交付标准','Rejected. Review acceptance criteria.'),
+    repeat:l('相同工具参数重复出现，检查能否复用结果','Repeated arguments. Consider reusing results.'),
+    retry:l('失败后原样重试，先检查失败原因','Identical retry after error. Check the cause first.'),
+    stalled:l('有至少 15 秒未归因间隔，检查事件或调度','Unattributed gap ≥15s. Check dispatch and events.'),
+    slowStart:l('首个动作等待至少 10 秒，检查首个模型请求和沙箱','First action ≥10s. Check initial model and sandbox.'),
+    toolError:l('工具报错，检查参数与前置条件','Tool errors. Check inputs and prerequisites.'),
+    contextLimit:l('上下文层被截断，精简长指令','Truncated context. Trim long instructions.'),
+    modelError:l('模型请求出错，检查响应码与重试','Model error. Inspect status and retries.'),
+  }
+  return {l,tips,word:(k:string)=>zh ? words[k] ?? k : k}
+}
+
+type Props = {getSocket:()=> Socket|null; sessions:SessionSummary[]; onOpen:(id:string,event?:string)=>void; back:()=>void}
+export default function Insights({getSocket,sessions,onOpen,back}:Props) {
+  const {l,word,tips} = useLabels()
+  const [rows,setRows] = useState<TraceRow[]>([])
+  const [enabled,setEnabled] = useState<boolean>()
+  const [days,setDays] = useState(7)
+  const [sid,setSid] = useState('')
+  const [issue,setIssue] = useState<Issue>()
+  const [id,setId] = useState('')
+  const [trace,setTrace] = useState<InsightTrace>()
+  const [error,setError] = useState(false)
+  const [limit,setLimit] = useState(30)
+  const [tab,setTab] = useState(false)
+  const seq = useRef(0)
+  const ask = useCallback(async (p: InsightQuery) => {
+    const request = ++seq.current
+    try {
+      const res: InsightResponse = await getSocket()?.timeout(6000).emitWithAck('insights',p)
+      if (request !== seq.current) return
+      if (!res?.ok) throw Error()
+      setError(false)
+      setEnabled(res.enabled)
+      if (res.rows) setRows(res.rows)
+      if (res.trace) setTrace(res.trace)
+      return true
+    } catch { if (request === seq.current) setError(true) }
+  },[getSocket])
+  const refresh = useCallback(()=>ask(id ? {op:'trace',id} : {op:'list',days}),[ask,id,days])
+  useEffect(()=>{
+    void refresh()
+    const interval = setInterval(()=>{ if(!document.hidden) void refresh() }, id ? 2000 : 6000)
+    return ()=>{ clearInterval(interval); seq.current++ }
+  },[refresh])
+  const title = (r:TraceRow) => sessions.find(s=>s.id===r.session)?.title || word(r.source)
+  const filtered = rows.filter(r=>!sid || r.session === sid)
+  const list = filtered.filter(r=>!issue || r.issues.includes(issue))
+  const s = stats(filtered)
+  const runs = compare(filtered)
+  const total = Object.values(s.totals).reduce((a,b)=>a+b,0)
+  const issues = (Object.keys(s.findings) as Issue[]).sort((a,b)=>s.findings[b]!-s.findings[a]!)
+  const periods = days===1 ? 24 : days
+  const step = 86400000*days/periods
+  const now = Date.now()
+  const buckets = Array.from({length:periods},(_,i)=>{
+    const start = now-(periods-i)*step
+    return {start,...stats(filtered.filter(r=>r.start>=start && r.start<start+step))}
+  })
+  const peak = Math.max(1,...buckets.map(b=>b.p50 ?? 0))
+  const options = new Map(rows.filter(r=>!r.session.startsWith('bg-')).map(r=>[r.session,title(r)]))
+  const go = (next:string)=>{setTrace(undefined);setId(next)}
+  const report = [
+    [l('任务','Tasks'),s.n,s.live+' '+word('live')],
+    [l('首次动作','First action'),ms(s.firstP50),'P50 · n='+s.firstN],
+    [l('总耗时中位数','Duration P50'),ms(s.p50),'P95 · '+ms(s.p95)],
+    [l('验收通过','Verified'),ratio(s.passed,s.judged),l('未验收 ','Unrated ')+(s.n-s.judged)],
+    ['Tokens',s.metered ? count(s.tokens) : '—',s.priced ? cost(s.knownUsd)+' · '+s.priced+'/'+s.n : l('费用未知','Cost unknown')],
+  ]
+  return <div className="ci">
+    <header>
+      <button onClick={()=>id ? go('') : back()} aria-label={l('返回','Back')}>←</button>
+      <strong>Cassia Insights</strong>
+      <div className="ci-push"/>
+      <button onClick={()=>void refresh()} aria-label={l('刷新','Refresh')}>↻</button>
+      <button role="switch" aria-checked={!!enabled} disabled={enabled==null} onClick={async()=>{
+        if(await ask({op:'enable',enabled:!enabled})) void refresh()
+      }}><i/>{enabled ? l('采集中','Recording') : l('开启采集','Record')}</button>
+    </header>
+    <div className="ci-scroll" key={id}><main>
+      {error && <p role="alert">{l('记录暂不可用或已删除，请刷新。','Unavailable or removed. Refresh to retry.')}</p>}
+      {id ? trace && <Replay r={trace} title={title(trace)} ask={ask} open={()=>onOpen(trace.session,trace.event)}/> : <>
+        <div className="ci-line">
+          <button className={!tab?'pick':''} onClick={()=>setTab(false)}>{l('执行概览','Overview')}</button>
+          <button className={tab?'pick':''} onClick={()=>setTab(true)}>{l('对照评估','Compare')}</button>
+          <div className="ci-push"/>
+          <select aria-label={l('会话','Session')} value={sid} onChange={e=>{setSid(e.target.value);setIssue(undefined)}}>
+            <option value="">{l('全部会话','All sessions')}</option>
+            {Array.from(options,([v,label])=><option value={v} key={v}>{label}</option>)}
+          </select>
+          <select aria-label={l('时间','Window')} value={days} onChange={e=>{setDays(+e.target.value);setIssue(undefined);setSid('')}}>
+            {[1,7,30].map(n=><option value={n} key={n}>{n===1?'24 h':n+l(' 天',' days')}</option>)}
+          </select>
+        </div>
+        {enabled===false && <p className="ci-note">{l('采集已关。开启后仅记录新任务的步骤与指标，不复制对话、命令、输出或推理原文。','Off. Record new task metrics only. No transcripts, commands, outputs or private reasoning.')}</p>}
+        {!filtered.length ? <div className="ci-empty">{enabled==null ? '…' : enabled ? l('当前范围没有任务。发送一条消息，再来查看执行轨迹。','No traces in this window. Send a message to begin.') : l('开启采集，了解一次任务如何完成。','Enable recording to see how tasks run.')}</div> :
+        tab ? <>
+          <h3>{l('对照组与实验组','Control and treatment')}</h3>
+          <p>{l('在任务回放中标记 A 或 B。请使用相同任务、模型和验收标准。分组只做描述性比较。','Assign A or B in replay. Match tasks, models and criteria. Descriptive only.')}</p>
+          <div className="ci-table"><table><thead><tr>{[l('分组','Group'),'N','P50','P95',l('首动作','First'),l('失败','Failed'),l('验收通过','Verified'),l('平均用量','Avg tokens')].map(x=><th key={x}>{x}</th>)}</tr></thead>
+          <tbody>{[{version:'A',...runs.A},{version:'B',...runs.B},...runs.releases].map((x,i)=>
+            <tr key={i}><td title={x.version}>{x.version.slice(0,10)}</td><td>{x.n}</td><td>{ms(x.p50)}</td><td>{ms(x.p95)}</td><td>{ms(x.firstP50)}</td><td>{x.failed}</td><td>{ratio(x.passed,x.judged)}</td><td>{x.metered ? count(Math.round(x.tokens/x.metered)) : '—'}</td></tr>)}</tbody></table></div>
+          <p>{l('下方版本行按控制面发布版本统计。空值代表没有样本，验收只计算手动标记。','Release rows use the controller version. Dashes mean no data. Only explicit verdicts count.')}</p>
+        </> : <>
+          <div className="ci-metrics">{report.map(([k,v,d])=><div key={k}><small>{k}</small><b>{v}</b><small>{d}</small></div>)}</div>
+          <div className="ci-grid">
+            <div><h3>{l('耗时趋势','Duration trend')} <small>P50 · {days===1?'1 h':'24 h'}</small></h3>
+              <div className="ci-trend">{buckets.map((x,i)=><div key={i} title={time(x.start)+' · n='+x.n+' · '+ms(x.p50)}><i style={{height:x.n ? Math.max(4,90*(x.p50||0)/peak)+'%' : 2,opacity:x.n ? 1 : .16}}/></div>)}</div>
+              <small>{time(buckets[0].start)} → {l('现在','Now')}</small>
+            </div>
+            <div><h3>{l('时间分布','Duration share')}</h3>
+              <div className="ci-stack">{lanesWithOther.map(k=><i key={k} data-kind={k} style={{flex:s.totals[k]}}/>)}</div>
+              <div className="ci-legend">{lanesWithOther.filter(k=>s.totals[k]).sort((a,b)=>s.totals[b]-s.totals[a]).map(k=><span key={k}><i data-kind={k}/>{word(k)} {Math.round(s.totals[k]*100/total)}%</span>)}</div>
+            </div>
+          </div>
+          {!!issues.length && <div className="ci-notes">{issues.map(k=><button key={k} className={issue===k?'pick':''} onClick={()=>setIssue(issue===k ? undefined : k)}><b>{s.findings[k]}</b> {tips[k]}</button>)}</div>}
+        </>}
+        <h3>{l('执行轨迹','Traces')} <small>{list.length}</small> {issue && <button onClick={()=>setIssue(undefined)}>{l('清除筛选','Reset')} ×</button>}</h3>
+        {list.slice(0,limit).map(r=><button data-trace={r.id} className="ci-row" key={r.id} onClick={()=>go(r.id)}>
+          <div><strong>{title(r)}</strong><small>{time(r.start)} · {word(r.source)} · {r.version.slice(0,7)}</small></div>
+          <span>{r.cohort} {r.verdict!=='unknown' && word(r.verdict)} {r.issues.length ? '△ '+r.issues.length : ''}</span>
+          <small>{r.calls} LLM · {r.tools} {l('工具','tools')}</small>
+          <span data-state={r.state}>{word(r.state)}</span><b>{ms(r.ms)}</b>
+        </button>)}
+        {limit<list.length && <button onClick={()=>setLimit(limit+30)}>{l('加载更多','More')}</button>}
+        <footer>{l('仅本机保存，最长 30 天或最近 2,000 轮。关闭后保留已有记录。开放模式下所有访客共享。','Local only · 30 days or 2,000 turns. Turning off retains records. Shared in open mode.')}
+          {!!rows.length && <button onClick={async()=>{
+            if(confirm(l('永久清除全部 Insights 记录和标记？不影响聊天。','Permanently remove all Insights data and grades? Chats are kept.')) && await ask({op:'clear'})) {
+              setSid('');setIssue(undefined);void refresh()
+            }
+          }}>{l('清除记录','Clear')}</button>}
+        </footer>
+      </>}
+    </main></div>
+  </div>
+}
+function Replay({r,title,open,ask}:{r:InsightTrace;title:string;open:()=>void;ask:(q:InsightQuery)=>Promise<unknown>}) {
+  const {l,word,tips} = useLabels()
+  const [cursor,setCursor] = useState<number>()
+  const [play,setPlay] = useState(false)
+  const end = cursor ?? r.ms
+  useEffect(()=>{
+    if (!play) return
+    const t = setInterval(()=>setCursor(c=>Math.min(r.ms,(c??0)+Math.max(50,r.ms/200))),50)
+    return ()=>clearInterval(t)
+  },[play,r.ms])
+  useEffect(()=>{ if (end>=r.ms) setPlay(false) },[end,r.ms])
+  const u = r.usage
+  return <>
+    <div className="ci-line">
+      <span data-state={r.state}>{word(r.state)}</span>
+      <small>{time(r.start)} · {r.model} · {r.version.slice(0,9)} · {r.sandbox}</small>
+      {r.event && <button onClick={open}>{l('定位对话','Open turn')} ↗</button>}
+    </div>
+    <h2>{title}</h2>
+    <div className="ci-metrics">{[[l('总耗时','Duration'),ms(r.ms)],[l('首个动作','First action'),ms(r.firstAction)],[l('首字','First text'),ms(r.firstText)],['Tokens',count(tokens(r))],['USD',cost(u?.usd) ?? '—']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}</div>
+    <div className="ci-line">
+      <h3>{l('执行回放','Replay')}</h3>
+      <button disabled={!r.ms || r.state==='live'} onClick={()=>{if(end>=r.ms)setCursor(0);setPlay(!play)}}>{play?'Ⅱ':'▶'}</button>
+      <input aria-label={l('回放进度','Position')} type="range" min="0" max={r.ms} value={end} onChange={e=>{setPlay(false);setCursor(+e.target.value)}}/>
+      <small>{ms(Math.round(end))}</small>
+    </div>
+    <div className="ci-water">
+      {r.steps.map((s,i)=>{
+        const marker = ['steer','context','reply'].includes(s.lane)
+        const stop = marker ? s.at : Math.min(end,s.end ?? r.ms)
+        const shown = s.at<=end
+        const complete = s.end!=null && s.end<=end
+        const first = s.firstByte!=null && s.firstByte<=end ? s.firstByte-s.at : undefined
+        const label = [s.messages!=null ? s.messages+l(' 条消息',' msgs') : '', first!=null ? l('首包 ','First ')+ms(first) : '',
+          complete && s.code ? 'HTTP '+s.code : '',s.repeatOf!=null ? '↻ #'+(s.repeatOf+1) : '',
+          complete && s.runtimeMs!=null ? 'Pi '+ms(s.runtimeMs):''].filter(Boolean).join(' · ')
+        return <div className="ci-step" key={i} style={{visibility:shown?'visible':'hidden'}}>
+          <div><span data-state={complete?s.state:''}>{i+1} · {s.name || word(s.lane)} {complete && s.state!=='ok' ? word(s.state??'') : ''}</span><small>+{ms(s.at)} {label}</small></div>
+          <div className="ci-track"><i data-kind={s.lane} style={{left:100*s.at/(r.ms||1)+'%',width:100*(stop-s.at)/(r.ms||1)+'%'}}/></div>
+          <b>{marker?'·':ms(Math.round(stop-s.at))}</b>
+        </div>
+      })}
+    </div>
+    <p>{l('最长未归因间隔','Largest gap')} {ms(r.gap)} · {l('模型请求','LLM')} {r.calls} · {l('工具错误','Tool errors')} {r.errors}/{r.tools} · {l('重复','Repeats')} {r.repeats} · {l('重试','Retries')} {r.retries} · {l('插话','Steers')} {r.steers}</p>
+    {r.dropped>0 && <p role="alert">{l('记录达到上限，部分步骤未展示。','Step limit reached. Partial trace.')}</p>}
+    {r.issues.map(i=><div className="ci-note" key={i}>{tips[i]}</div>)}
+    <h3>{l('上下文与用量','Context and usage')}</h3>
+    <p>{l('交接','Handoffs')} {r.handoffs} · {l('系统提示词估算','Est. prompt')} {count(r.context?.tokens)} · {l('层数','Layers')} {count(r.context?.layers)} · {l('截断','Truncated')} {count(r.context?.truncated)} · {l('组装','Assembly')} {ms(r.context?.ms)}</p>
+    <p>{l('输入','Input')} {count(u?.input)} · {l('输出','Output')} {count(u?.output)} · {l('缓存读','Cache read')} {count(u?.read)} · {l('缓存写','Cache write')} {count(u?.write)} · {u?.usd==null && l('定价未知','Price unknown')}</p>
+    {r.state!=='live' && <div className="ci-line">
+      <h3>{l('结果验收','Verdict')}</h3>
+      {(['unknown','pass','fail'] as const).map(v=><button key={v} className={r.verdict===v?'pick':''} onClick={()=>ask({op:'grade',id:r.id,verdict:v})}>{word(v)}</button>)}
+      <div className="ci-push"/>
+      {(['A','B'] as const).map(c=><button key={c} className={r.cohort===c?'pick':''} onClick={()=>ask({op:'grade',id:r.id,cohort:r.cohort===c?'':c})}>{c}</button>)}
+    </div>}
+    <footer>Trace · {r.id}</footer>
+  </>
+}
