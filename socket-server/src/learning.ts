@@ -299,12 +299,24 @@ export class Learning {
     const alternative =
       '用紧凑的正则做参数提取。严格拒绝歧义、未知参数、未要求只回复或只返回、非 2 至 5 项、重复字段。无需解释。'
     let feedback = this.live ? alternative : ''
+    // If a complete rewrite exceeded the budget, narrow a public false positive instead.
+    const previous = this.db
+      .prepare("SELECT json_extract(data,'$.reason') reason FROM trials ORDER BY rowid DESC LIMIT 1")
+      .get()
+    let refine: string | undefined
+    if (this.live && previous?.reason === 'noProgram' && this.live.code.length < 3000) {
+      const negatives = examples.filter((x) => x.expected === null)
+      const prior = await this.score(this.live.code, negatives, signal)
+      if (prior.complete && prior.raw < negatives.length) refine = this.live.code
+    }
     const candidates: RecordRow[] = []
     for (let i = 0; i < 2; i++) {
       signal.throwIfAborted()
       this.refreshDay()
       if (this.cfg.used >= this.cfg.limit) break
+      const parent = i === 0 ? refine : undefined
       const trial: Trial = {
+        method: parent ? 'guard' : 'parser',
         id: randomUUID(),
         version: '',
         at: Date.now(),
@@ -323,7 +335,10 @@ export class Learning {
       this.cfg.used++
       this.save(r)
       // Only the public specification, provider-generated code and public fixture feedback can leave.
-      const code = await this.propose(system, contract + '\n' + feedback, {
+      const task = parent
+        ? '只写简单布尔函数 s=>...。判断字符串是否包含“一次”和“op=summary”以及“只回复”或“只返回”，且不含“解释”，仅有一个 op=。无需解析字段或提取数据。'
+        : contract + '\n' + feedback
+      const code = await this.propose(system, task, {
         signal,
         maxTokens: 4096,
         lowEffort: true,
@@ -341,12 +356,13 @@ export class Learning {
         this.save(r)
         break
       }
-      const source = code
+      const proposal = code
         .trim()
         .replace(/^\x60{3}(?:js|javascript)?\s*/i, '')
         .replace(/\s*\x60{3}$/, '')
         .trim()
         .replace(/;$/, '')
+      const source = parent ? 's=>(' + proposal + ')(s)===true?(' + parent + ')(s):null' : proposal
       trial.version = digest(source)
       trial.bytes = Buffer.byteLength(source)
       if (!trial.bytes || trial.bytes > 4096) {

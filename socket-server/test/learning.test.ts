@@ -285,3 +285,34 @@ test('paired evidence requires the same release and text, never reuses a baselin
   assert.equal(r?.unmetered, 1)
   assert(!JSON.stringify(r).includes(scheduled))
 })
+
+test('after an empty rewrite, narrow a public false positive and compare with the prior version', async () => {
+  const prompts: string[] = []
+  const proposals = [
+    policy,
+    null,
+    's=>s.includes("一次")&&s.includes("op=summary")&&/只回复|只返回/.test(s)&&!s.includes("解释")',
+  ]
+  const { l } = harness(async (_, text, opts) => {
+    prompts.push(text)
+    opts?.onUsage?.({ tokens: 104 })
+    return proposals.shift() ?? null
+  })
+  l.request({ ...configure, limit: 1 })
+  await idle(l)
+  const first = l.state().active
+  assert(first)
+  for (const limit of [2, 3]) {
+    l.request({ op: 'configure', limit, key })
+    l.request({ op: 'run', key })
+    await idle(l)
+  }
+  assert.equal(l.state().trials[1].reason, 'noProgram')
+  assert.equal(l.state().trials[0].method, 'guard')
+  assert.notEqual(l.state().active, first)
+  assert(!prompts[2].includes(policy))
+  assert(!prompts.some((p) => p.includes(current) || p.includes(scheduled)))
+  assert(l.request({ op: 'rollback', key }).ok)
+  assert.equal(l.state().active, first)
+  assert.equal(l.state().used, 3)
+})

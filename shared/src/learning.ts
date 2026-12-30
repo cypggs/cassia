@@ -1,5 +1,6 @@
 export type Trial = {
   id: string
+  method?: 'guard' | 'parser'
   rawBlind?: number
   realTotal?: number
   realPassed?: number

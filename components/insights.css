@@ -765,7 +765,7 @@
 /* Learning view polish — all selectors scoped under .ci-learning */
 .ci .ci-learning { container-type: inline-size; min-width: 0; line-height: 1.5; }
 .ci .ci-learning button { white-space: nowrap; flex: none; }
-.ci .ci-learning .ci-lhead { margin: 0 0 10px; flex-wrap: nowrap; gap: 8px; }
+.ci .ci-learning .ci-lhead { margin: 14px 0 10px; flex-wrap: nowrap; gap: 8px; }
 .ci .ci-learning .ci-lhead h3 { margin: 0; min-width: 0; font-size: 14px; font-weight: 600; line-height: 1.35; }
 .ci .ci-learning .ci-lkey { margin: 0 0 10px; flex-wrap: nowrap; gap: 8px; }
 .ci .ci-learning .ci-lkey input { min-width: 0; padding: 5px 8px; }
@@ -790,7 +790,10 @@
 .ci .ci-learning .ci-lcompare h3 small { margin-left: 6px; font-weight: 400; }
 .ci .ci-learning .ci-lcompare .ci-lmetrics { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 14px; margin: 0; padding: 0; border: 0; }
 .ci .ci-learning .ci-lcompare .ci-lmetrics b { font-size: 15px; line-height: 1.35; white-space: normal; overflow-wrap: break-word; }
-.ci .ci-learning .ci-lcompare .ci-lnote { margin: 0; }
+.ci .ci-learning .ci-lcompare .ci-lnote { margin: 8px 0 0; }
+.ci .ci-learning .ci-lcompare .ci-lnote + .ci-lnote { margin-top: 2px; }
+.ci .ci-learning .ci-lmetrics > div:last-child { grid-column: auto; }
+.ci .ci-learning .ci-lmetrics > div:last-child small { white-space: normal; }
 
 .ci .ci-learning .ci-ltable table { width: 100%; }
 .ci .ci-learning .ci-ltable th { padding: 8px; font-size: 11.5px; font-weight: 500; line-height: 1.35; color: var(--dim); text-align: left; white-space: nowrap; }

@@ -12,7 +12,14 @@ type Op =
   | { op: 'rollback' }
 type Reply = { ok: true; state: LearningState } | { ok: false }
 
-const ms = (n?: number) => (n == null ? '—' : n < 1000 ? Math.round(n) + ' ms' : (n / 1000).toFixed(2) + ' s')
+const ms = (n?: number) =>
+  n == null
+    ? '—'
+    : n < 1000
+      ? Math.round(n) + ' ms'
+      : n < 60000
+        ? (n / 1000).toFixed(2) + ' s'
+        : Math.floor(n / 60000) + ' min ' + Math.floor((n / 1000) % 60) + ' s'
 const num = (n?: number) => (n == null ? '—' : n.toLocaleString())
 const cost = (n: number) => '$' + Number(n.toPrecision(4))
 const kb = (n: number) => (n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB')
@@ -192,7 +199,7 @@ export default function Learning({
     l('独立盲测', 'Blind test'),
     l('体积', 'Size'),
     l('复用 / 回退', 'Hits / fallback'),
-    l('耗时', 'Elapsed'),
+    l('探索耗时', 'Elapsed'),
   ]
   const h = state.history
   const audit = state.evidence
@@ -215,7 +222,7 @@ export default function Learning({
         </p>
       )}
       <div className="ci-line ci-lhead">
-        <h3>{l('一次查完统计数字', 'Read metrics in one call')}</h3>
+        <h3>{l('一次查询，直接回答', 'Read metrics in one call')}</h3>
         <div className="ci-push" />
         <button disabled={busy} onClick={() => void send({ op: 'state' })}>
           {l('刷新', 'Refresh')}
@@ -266,7 +273,7 @@ export default function Learning({
             {state.enabled ? l('学习已开启', 'Learning on') : l('开启学习', 'Enable learning')}
           </button>
           <label className="ci-llimit">
-            {l('每日最多模型请求', 'Daily model cap')}
+            {l('每日上限', 'Daily cap')}
             <input
               type="number"
               min={1}
@@ -485,7 +492,7 @@ export default function Learning({
           v={state.missingTokens && !state.totalTokens ? '—' : num(state.totalTokens)}
           d={
             state.missingTokens
-              ? l('另有 ' + state.missingTokens + ' 次用量未知', state.missingTokens + ' unknown usages')
+              ? l('其中 ' + state.missingTokens + ' 次用量未知', state.missingTokens + ' unknown usages')
               : l('累计模型 Token', 'Total model tokens')
           }
         />
@@ -546,6 +553,9 @@ export default function Learning({
                   <tr key={t.id}>
                     <td title={t.version}>
                       {t.version.slice(0, 10) || '—'}
+                      {t.method === 'guard' && (
+                        <small className="ci-lsub">{l('收窄触发范围', 'Refine eligibility')}</small>
+                      )}
                       <small className="ci-lsub">{time(t.at)}</small>
                     </td>
                     <td>
