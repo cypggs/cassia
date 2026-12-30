@@ -22,26 +22,32 @@ case "$(git rev-parse "$rev:deploy/local-sandbox/select.sh")" in
   *) exit 1 ;;
 esac
 # Deployment files are reviewed separately and never executed by this release script.
-test "$(git rev-parse "$rev:deploy")" = 5edd61ac6218ec42b0d921e9a5ec264e7a8d1d55
+test "$(git rev-parse "$rev:deploy")" = 9bbb7ad2837f92b567cbf8816af4eec02f3db7f9
+test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
+test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|cassia-sandbox\.service))|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = b35d680c5ae065f211d37f929e5cd216872ab379
-test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = d9eb6100a2b17953d7b0982cc18c89202e03d530
+test "$(git rev-parse "$rev:agent-runtime/src")" = 1e407c3688a5bc6973355fbf988f453637b0d367
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a7991392d5eff35bf19a19de38253ffafe16ddb2
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
-91776c98241374b93daf447058f884c34b02200b84ba37004d6cedf84f9157cd  index.js
+69c82dc1f8d22f68a2419af808366f241b9680350dcfedbd7fe5421d790c4069  index.js
 6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
-cb27b66f5a0d43d843e14fb654e204f274e22c054be96e1532c94b6234a855d4  ../pi-extension/persistent-shell.ts
+1884f67b3be3e5b277e176bc69e4c7afe802ff056c0b5ec33994a7a5d8f4c8de  ../pi-extension/persistent-shell.ts
 710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js
-df15f2835d1d254f14e0618f0407535d38654beafe56776cfa16e84e3caa30fa  model-relay.js
+ab076f57de260ddbbfebbc28873f4a11d633f35d07eca2743df57aa38035efec  model-relay.js
 8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
 a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71  translate.js
 7818200649ac2faa679b76a3b56cfca3dd772c5fcc203a9cbdd855f1090f0190  prompt-assembly.js
 545d6801a5181db885a250364e1c51c1ed7c9971ce334d9e9bfef09449c4a9d1  session-prompt.js
 e65fc8288f78936062438f852fc3e44ad8e515ca3cb5cc8094f1467bc02aefa1  ../pi-extension/schedule-tools.ts
 1c0aff881bd48b478aaa5e8e9e7755930ed0d94ae296be184ae7d3ae8abcece2  ../node_modules/@cassia/shared/src/schedules.js
+ad0b259d1113ac9e5e33e299c99bb785df7f61dba899b95d14c5b702de8b6cb2  ../pi-extension/browser-guard.ts
+ae5ef2af0e1f7aca04e5595454be795c2f47071411c269aec05c4c1f77b368f8  ../node_modules/@cassia/shared/src/approval.js
+1e3c003e1f503bcd529e106023b0014f4c5b869f2b7900d6893c53b85c7ad361  /opt/cassia-desktop/bin/chromium.sh
+9d73f62913e73c5e3e3ef857cb3a466427ebe86761100338ae3ca633ac1607dc  /opt/cassia-desktop/bin/relogin.cjs
 DIGESTS
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
