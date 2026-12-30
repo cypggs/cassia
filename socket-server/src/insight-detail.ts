@@ -87,8 +87,9 @@ export async function projectStep(
     const s = r.steps[i],
       ids = refs[i]
     if (ids.length) return (await read(ids)).filter(tool)
-    if (refs.some(row => row.length)) return []
-    // Legacy tools: use only unambiguous starts and ends, never pair by ordinal.
+    if (refs.some((row) => row.length)) return []
+    // Legacy tool bursts share a clock. Require the complete matching group in
+    // event order, plus consistent names, status, start/end times and durations.
     if (!s.end || s.state === 'cut') return []
     const events = (await read([], r.start + s.at - 250, r.start + s.end + 250)).filter(tool)
     const groups = new Map<string, ToolUsedEvent[]>()
@@ -117,16 +118,32 @@ export async function projectStep(
         Math.abs(b.timestamp - r.start - s.end!) < 100
       )
     })
-    if (matches.length !== 1) return []
-    const hit = matches[0]
     const peers = r.steps.filter(
       (x) =>
-        x.name === s.name &&
-        x.end != null &&
-        Math.abs(hit[0].timestamp - r.start - x.at) < 100 &&
-        Math.abs(hit.at(-1)!.timestamp - r.start - x.end) < 100,
+        x.name === s.name && x.end != null && Math.abs(x.at - s.at) < 100 && Math.abs(x.end - s.end!) < 100,
     )
-    if (peers.length !== 1) return []
+    if (peers.length !== matches.length || !peers.length || result.truncated) return []
+    for (const [j, peer] of peers.entries()) {
+      const group = matches[j],
+        last = group.at(-1)!
+      if (
+        j &&
+        peer.at === peers[j - 1].at &&
+        peer.end === peers[j - 1].end &&
+        peer.runtimeMs === peers[j - 1].runtimeMs
+      )
+        return []
+      if (
+        (peer.state === 'error') !== (last.status === 'error') ||
+        peer.state === 'cut' ||
+        Math.abs(group[0].timestamp - r.start - peer.at) >= 100 ||
+        Math.abs(last.timestamp - r.start - peer.end!) >= 100 ||
+        (peer.runtimeMs != null && last.durationMs != null && last.durationMs !== peer.runtimeMs)
+      )
+        return []
+    }
+    const hit = matches[peers.indexOf(s)]
+    if (!hit) return []
     result.note = 'legacy'
     return hit
   }
@@ -151,12 +168,20 @@ export async function projectStep(
       if (!isCall(s.lane) && s.lane !== 'steer') continue
       for (const id of i > index ? refs[i].slice(0, 1) : refs[i]) ids.add(id)
     }
+    let historicalReads = 0
     const rows = ids.size ? await read([...ids]) : []
     const byId = new Map(rows.map((e) => [e.id, e]))
     for (let i = prev + 1; i < r.steps.length; i++) {
       const s = r.steps[i]
       if (i > index && s.lane === 'model') break
       const events = refs[i].flatMap((id) => byId.get(id) ?? [])
+      if (isCall(s.lane) && !ids.size && !refs.some((row) => row.length)) {
+        if (historicalReads++ >= 3) {
+          result.truncated = true
+          continue
+        }
+        events.push(...(await calls(i)))
+      }
       if (isCall(s.lane) && events.some(tool)) {
         const v = callDetail(events.filter(tool))
         const text = i < index ? (mask(v.input ?? '') === '[redacted]' ? '[redacted]' : v.output) : v.input
@@ -168,9 +193,9 @@ export async function projectStep(
             if (i < index && e.steer && e.sender === 'user') add(input, e.content)
           }
     }
-    if (!refs.some(row => row.length) && step.end != null && !output.length) {
+    if (!refs.some((row) => row.length) && step.end != null && !output.length) {
       const old = await read([], r.start + step.at, r.start + step.end)
-      const visible = old.filter(e => e.type === 'chat' && e.sender === 'assistant' && !e.origin)
+      const visible = old.filter((e) => e.type === 'chat' && e.sender === 'assistant' && !e.origin)
       if (visible.length === 1 && visible[0].type === 'chat') {
         result.note = 'legacy'
         add(output, visible[0].content)
@@ -188,6 +213,21 @@ export async function projectStep(
     )
   } else {
     const rows = refs[index].length ? await read(refs[index]) : []
+    if (step.lane === 'reply' && !refs.some((row) => row.length)) {
+      const model = r.steps
+        .slice(0, index)
+        .reverse()
+        .find((s) => s.lane === 'model')
+      if (model?.end != null) {
+        const visible = (await read([], r.start + model.at, r.start + model.end)).filter(
+          (e) => e.type === 'chat' && e.sender === 'assistant' && !e.origin,
+        )
+        if (visible.length === 1) {
+          rows.push(visible[0])
+          result.note = 'legacy'
+        }
+      }
+    }
     for (const e of rows) {
       if (e.type === 'chat' && !e.origin) add(e.sender === 'user' ? input : output, e.content)
       if (e.type === 'approvalUpdate') {

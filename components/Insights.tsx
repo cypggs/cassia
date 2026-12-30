@@ -896,7 +896,13 @@ function Replay({
               <span>USD {cost(detail.usage?.usd)}</span>
             </>
           )}
-          <small>{l('点选步骤查看明细', 'Select a step for details')}</small>
+          {selected == null ? (
+            <small>{l('点选步骤查看明细', 'Select a step for details')}</small>
+          ) : (
+            <button type="button" onClick={() => select(undefined)}>
+              {l('收起详情', 'Collapse')}
+            </button>
+          )}
         </div>
       )}
       {selected != null && r.steps[selected] && (
