@@ -26,4 +26,6 @@ table inet cassia_private {
 RULES
 [[ /proc/self/fd/8 -ef /proc/$pid/ns/net ]]
 [[ $(desktop inspect -f '{{.State.Pid}}' cassia-desktop) == "$pid" ]]
-desktop exec --user root cassia-desktop touch /run/cassia-isolated
+# Enter the service account's delegated cgroup before the OCI exec.
+runuser -u cassia-sbx -- env XDG_RUNTIME_DIR="/run/user/$uid" systemd-run --user --wait --collect --pipe \
+  /usr/bin/podman exec --user root cassia-desktop touch /run/cassia-isolated

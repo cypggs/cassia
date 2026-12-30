@@ -22,7 +22,7 @@ case "$(git rev-parse "$rev:deploy/local-sandbox/select.sh")" in
   *) exit 1 ;;
 esac
 # Deployment files are reviewed separately and never executed by this release script.
-test "$(git rev-parse "$rev:deploy")" = 9bbb7ad2837f92b567cbf8816af4eec02f3db7f9
+test "$(git rev-parse "$rev:deploy")" = 52799a775cdbdeaf267607ff1a9dec9652b06805
 test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
 test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
