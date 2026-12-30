@@ -160,11 +160,14 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const columns = [
     'P50',
     'P95',
-    l('首动作', 'First'),
+    l('首动作 P50', 'First action P50'),
+    l('首字 P50/P95', 'First text P50/P95'),
     l('失败', 'Failed'),
     l('验收通过', 'Verified'),
     l('平均用量', 'Avg tokens'),
   ]
+  const textSummary = (x: { textP50: number | null; textP95: number | null; textN: number }) =>
+    x.textN ? `${ms(x.textP50)} / ${ms(x.textP95)} · n=${x.textN}` : '— · n=0'
   const delta = runs.A.p50 != null && runs.B.p50 != null ? runs.B.p50 - runs.A.p50 : null
   const tokenDelta =
     runs.A.metered && runs.B.metered
@@ -202,9 +205,14 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
     setId(next)
     setHighlight(undefined)
   }
-  const report = [
+  const report: [string, string | number, string, [string, string, string, string]?][] = [
     [l('任务', 'Tasks'), s.n + s.live, s.live + ' ' + word('live') + ' · ' + s.failed + ' ' + word('failed')],
-    [l('首次动作', 'First action'), ms(s.firstP50), 'P50 · n=' + s.firstN],
+    [
+      l('首次动作', 'First action'),
+      ms(s.firstP50),
+      l('动作 P50 · n=', 'Action P50 · n=') + s.firstN,
+      [l('首字', 'First text'), 'P50 ' + ms(s.textP50), 'P95 ' + ms(s.textP95), 'n=' + s.textN],
+    ],
     [l('总耗时中位数', 'Duration P50'), ms(s.p50), 'P95 · ' + ms(s.p95)],
     [l('验收通过', 'Verified'), ratio(s.passed, s.judged), l('未验收 ', 'Unrated ') + (s.n - s.judged)],
     [
@@ -383,6 +391,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                                 ms(x.p50),
                                 ms(x.p95),
                                 ms(x.firstP50),
+                                textSummary(x),
                                 x.failed,
                                 ratio(x.passed, x.judged),
                                 x.metered ? count(Math.round(x.tokens / x.metered)) : '—',
@@ -408,11 +417,19 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
               ) : (
                 <>
                   <div className="ci-metrics">
-                    {report.map(([k, v, d]) => (
+                    {report.map(([k, v, d, extra]) => (
                       <div key={k}>
                         <small>{k}</small>
                         <b>{v}</b>
                         <small>{d}</small>
+                        {extra && (
+                          <small style={{ display: 'flex', flexWrap: 'wrap', columnGap: 6 }}>
+                            <span style={{ whiteSpace: 'nowrap' }}>{extra[0]}</span>{' '}
+                            <span style={{ whiteSpace: 'nowrap' }}>{extra[1]}</span>{' '}
+                            <span style={{ whiteSpace: 'nowrap' }}>{extra[2]}</span>{' '}
+                            <span style={{ whiteSpace: 'nowrap' }}>{extra[3]}</span>
+                          </small>
+                        )}
                       </div>
                     ))}
                   </div>

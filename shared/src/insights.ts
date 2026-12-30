@@ -130,6 +130,13 @@ export function stats(rows: TraceRow[]) {
     .map((r) => r.ms)
     .sort((a, b) => a - b)
   const starts = done.flatMap((r) => r.firstAction ?? []).sort((a, b) => a - b)
+  const texts = done
+    .flatMap((r) =>
+      r.state === 'ended' && typeof r.firstText === 'number' && Number.isFinite(r.firstText) && r.firstText >= 0
+        ? [r.firstText === 0 ? 0 : r.firstText]
+        : [],
+    )
+    .sort((a, b) => a - b)
   const quantile = (a: number[], q: number) => a[Math.ceil(a.length * q) - 1] ?? null
   const judged = done.filter((r) => r.verdict !== 'unknown')
   const totals = Object.fromEntries(
@@ -149,6 +156,9 @@ export function stats(rows: TraceRow[]) {
     p95: quantile(durations, 0.95),
     firstP50: quantile(starts, 0.5),
     firstN: starts.length,
+    textP50: quantile(texts, 0.5),
+    textP95: quantile(texts, 0.95),
+    textN: texts.length,
     tokens: done.reduce((n, r) => n + (tokens(r) ?? 0), 0),
     metered: done.filter((r) => r.usage).length,
     knownUsd: done.reduce((n, r) => n + (r.usage?.usd ?? 0), 0),

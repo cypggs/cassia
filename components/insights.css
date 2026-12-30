@@ -443,7 +443,10 @@
 .ci-table td small {
   display: none;
 }
-@container (max-width: 660px) {
+.ci-table :is(th, td):nth-child(6) {
+  white-space: normal;
+}
+@container (max-width: 840px) {
   .ci-table table,
   .ci-table tbody {
     display: block;
@@ -477,6 +480,10 @@
   .ci-table td:nth-child(2) {
     color: var(--dim);
     text-align: right;
+  }
+  .ci-table td:nth-child(6) {
+    order: 1;
+    grid-column: 1 / -1;
   }
   .ci-table td small {
     display: block;
