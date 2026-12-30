@@ -13,6 +13,8 @@ async function query(payload) {
 try {
   const initial = await query({ op: 'list' })
   const sample = initial.rows.filter((r) => r.state !== 'live' && r.state !== 'interrupted').slice(0, 10)
+  // Never silently pass a batch containing only failed sandbox attachments.
+  const failedBeforeModel = sample.filter((r) => r.state === 'failed' && !r.calls).length
   assert.ok(sample.length, 'No settled sample in the last 30 days')
   let calls = 0,
     matched = 0,
@@ -53,11 +55,13 @@ try {
   }
   console.log({
     enabled: initial.enabled,
+    failedBeforeModel,
     verifiedTimelines: sample.length,
     calls,
     reconciled: matched,
     partial,
   })
+  assert.ok(matched, 'No model usage could be reconciled in the latest sample')
 } finally {
   s.disconnect()
 }
