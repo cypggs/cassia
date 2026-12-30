@@ -4,6 +4,7 @@ import {
   computeNextRunAt,
   detectNoReportMarker,
   isOnceScheduleExpr,
+  isRemindScheduleExpr,
   MAX_CHECK_SCRIPT_BYTES,
   MAX_SCHEDULE_PROMPT_BYTES,
   MAX_SPACE_DATA_BYTES,
@@ -533,15 +534,18 @@ export class Stage4Manager {
       return {
         ok: false,
         code: 'invalid',
-        error: '调度表达式不合法（支持 5 段 cron 如 "* * * * *" / "0 * * * *"、周期 "every 1m" / "every 1h" / "every 30s" 或一次性 "once 1m" / "once 30s" / "once 1h"）',
+        error: '调度表达式不合法（支持 5 段 cron 如 "* * * * *" / "0 * * * *"、周期 "every 1m" / "every 1h" / "every 30s"、一次性执行 "once 1m" / "once 30s" / "once 1h" 或纯提醒 "remind 20s" / "remind 1m" / "remind 2h"）',
       }
     }
-    if (kind === 'hook' && parsed.type === 'once') {
+    if (kind === 'hook' && (parsed.type === 'once' || parsed.type === 'remind')) {
       return {
         ok: false,
         code: 'invalid',
-        error: '条件型 Hook 不支持一次性表达式（once），请使用 kind="cron" 或改用周期表达式',
+        error: '条件型 Hook 不支持一次性表达式（once/remind），请使用 kind="cron" 或改用周期表达式',
       }
+    }
+    if (parsed.type === 'remind' && (input.checkScript?.trim() || input.verifyScript?.trim())) {
+      return { ok: false, code: 'invalid', error: '纯提醒（remind）不支持 checkScript 或 verifyScript' }
     }
     const prompt = redactSecretString(String(input.prompt ?? '').trim(), Number.MAX_SAFE_INTEGER)
     if (!prompt) return { ok: false, code: 'invalid', error: '任务指令不能为空' }
@@ -619,8 +623,8 @@ export class Stage4Manager {
     if (patch.scheduleExpr !== undefined) {
       const parsed = parseScheduleExpr(patch.scheduleExpr)
       if (!parsed) return { ok: false, code: 'invalid', error: '调度表达式不合法' }
-      if (cur.kind === 'hook' && parsed.type === 'once') {
-        return { ok: false, code: 'invalid', error: '条件型 Hook 不支持一次性表达式（once）' }
+      if (cur.kind === 'hook' && (parsed.type === 'once' || parsed.type === 'remind')) {
+        return { ok: false, code: 'invalid', error: '条件型 Hook 不支持一次性表达式（once/remind）' }
       }
       nextExpr = parsed.normalized
     }
@@ -637,6 +641,17 @@ export class Stage4Manager {
     }
     if (cur.kind === 'hook' && patch.checkScript !== undefined && !patch.checkScript?.trim()) {
       return { ok: false, code: 'invalid', error: '条件型 Hook 的 checkScript 不能为空' }
+    }
+    if (isRemindScheduleExpr(nextExpr)) {
+      const nextCheckScript = patch.checkScript !== undefined ? patch.checkScript?.trim() || undefined : cur.checkScript
+      const nextVerifyScript = patch.verifyScript !== undefined ? patch.verifyScript?.trim() || undefined : cur.verifyScript
+      if (nextCheckScript || nextVerifyScript) {
+        return { ok: false, code: 'invalid', error: '纯提醒（remind）不支持 checkScript 或 verifyScript' }
+      }
+      const nextPrompt = patch.prompt !== undefined
+        ? redactSecretString(String(patch.prompt).trim(), MAX_SCHEDULE_PROMPT_BYTES)
+        : cur.prompt
+      if (!nextPrompt) return { ok: false, code: 'invalid', error: '提醒文案不能为空' }
     }
 
     const now = Date.now()
@@ -713,8 +728,8 @@ export class Stage4Manager {
         if (this.runningTaskIds.has(task.id)) continue
         const parsed = parseScheduleExpr(task.scheduleExpr)
         if (!parsed) continue
-        if (task.kind === 'hook' && parsed.type === 'once') continue
-        const isOnce = parsed.type === 'once'
+        if (task.kind === 'hook' && (parsed.type === 'once' || parsed.type === 'remind')) continue
+        const isOnce = parsed.type === 'once' || parsed.type === 'remind'
         const nextRunAt = isOnce ? null : computeNextRunAt(task.scheduleExpr, now, task.timezone)
         if (!isOnce && nextRunAt == null) continue
         // 先在存储中原子领取：周期任务推进 next_run_at，一次性任务直接暂停并清空 next_run_at，
@@ -756,6 +771,80 @@ export class Stage4Manager {
     let runningId: string | undefined
 
     try {
+      // ── 0. 显式纯提醒（kind=cron + scheduleExpr=remind Ns/Nm/Nh）：固定文案原样直达主聊天 ──
+      // 不启动沙箱、模型或脚本工具，不做 LLM 改写/今昔对比，不增加 wakeCount，agentAwakened=false。
+      if (isRemindScheduleExpr(task.scheduleExpr)) {
+        const current = await this.deps.store.getScheduledTask(task.id, owner)
+        if (!current || !scheduleStillCurrent(task, current, trigger, oneShotClaimed) ||
+            current.prompt !== task.prompt || current.scheduleExpr !== task.scheduleExpr) {
+          return { ok: false, code: 'not_found', error: '任务已暂停、删除或修改' }
+        }
+        task = current
+        const content = redactSecretString(task.prompt, MAX_SCHEDULE_PROMPT_BYTES)
+        const summary = sanitizeSpaceSummaryText(content, 260)
+        const runId = nid()
+        const runningRun: ScheduledTaskRunRecord = {
+          id: runId,
+          taskId: task.id,
+          userId: owner ?? undefined,
+          triggerType: trigger,
+          status: 'running',
+          agentAwakened: false,
+          startedAt,
+        }
+        await this.deps.store.createScheduledTaskRun(runningRun)
+        runningId = runId
+        this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: runningRun })
+
+        // 投递前复核归属、删除/暂停/重排及内容修改，防止已失效的旧提醒发出
+        const latest = await this.deps.store.getScheduledTask(task.id, owner)
+        if (!latest || ownerOf(latest.userId) !== owner ||
+            !scheduleStillCurrent(task, latest, trigger, oneShotClaimed) ||
+            latest.prompt !== task.prompt || latest.scheduleExpr !== task.scheduleExpr) {
+          const suppressedRun = await this.deps.store.updateScheduledTaskRun(runId, {
+            status: 'suppressed',
+            agentAwakened: false,
+            nowThenVerdict: 'obsolete_suppressed',
+            nowThenReason: '任务已删除、暂停、重新安排或修改，取消旧提醒',
+            summary: '已取消旧提醒（未投递）',
+            finishedAt: Date.now(),
+          })
+          const updatedTask = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
+            lastRunStatus: 'suppressed',
+            lastRunSummary: suppressedRun?.summary ?? '已取消旧提醒',
+          })
+          if (updatedTask) this.deps.emitToUser(owner, 'schedule_updated', { task: updatedTask })
+          if (suppressedRun) this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: suppressedRun })
+          return { ok: true, run: suppressedRun, task: updatedTask }
+        }
+
+        const { event } = await this.deps.postReportToMain(owner ?? undefined, {
+          origin: {
+            kind: 'scheduled',
+            sourceTitle: task.title,
+            sourceTaskId: task.id,
+          },
+          content,
+        })
+        const reportedRun = await this.deps.store.updateScheduledTaskRun(runId, {
+          status: 'reported',
+          agentAwakened: false,
+          nowThenVerdict: 'skipped',
+          nowThenReason: '纯提醒原文直达主聊天，未启动沙箱、模型或工具',
+          reportEventId: event.id,
+          summary,
+          finishedAt: Date.now(),
+        })
+        const updatedTask = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
+          lastRunAt: startedAt,
+          lastRunStatus: 'reported',
+          lastRunSummary: summary,
+        })
+        if (updatedTask) this.deps.emitToUser(owner, 'schedule_updated', { task: updatedTask })
+        if (reportedRun) this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: reportedRun })
+        return { ok: true, run: reportedRun, task: updatedTask }
+      }
+
       const handle = await this.deps.ensureSandboxHandle(owner, `schedule:${task.id}`)
 
       const current = await this.deps.store.getScheduledTask(task.id, owner)

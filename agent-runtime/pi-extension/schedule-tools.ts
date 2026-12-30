@@ -51,33 +51,29 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: 'schedule_create',
-    label: '创建定时任务/条件 Hook',
-    description:
-      '为用户创建定时任务（kind="cron"，支持一次性延时 `once Ns/Nm/Nh`、周期 `every` 与 5 段 cron）或条件触发型 Hook（kind="hook"，仅支持周期表达式，不支持 `once`）。' +
-      '一次性提醒/延时任务请使用 `kind="cron"` 且 `scheduleExpr="once <N><s|m|h>"`（如 `once 30s`、`once 1m`、`once 2h`），到点领取时控制面自动暂停并保留历史，绝不要用周期任务并在 prompt 中要求自行删除来模拟单次提醒；' +
-      '条件型 Hook 按频率在共享沙箱内跑轻量 `checkScript`，仅当脚本输出发生变化时才唤醒 Agent（不烧 token）。' +
-      '汇报结果会自动发回用户的主聊天（main），发送前做「今昔对比」检查，理由已消失则静默取消。',
-    promptSnippet: 'schedule_create: 创建一次性提醒（once Ns/Nm/Nh）、周期定时任务（cron/every）或条件型 Hook（变化才唤醒，汇报回主聊天）',
+    label: '创建定时任务/纯提醒/条件 Hook',
+    description: '创建提醒或定时任务，结果发回主聊天。固定文案用 remind 原文直达，不启动模型或工具。需要到时执行操作用 once。仅用户明确需要重复时用 every 或 5 段 cron。',
+    promptSnippet: 'schedule_create: remind 单次提醒、once 延时执行、every/cron 周期任务、hook 条件监控',
     promptGuidelines: [
-      '当用户希望「N 秒/分钟/小时后提醒我或只执行一次」时，建 kind="cron" 并使用 `once <N><s|m|h>`（如 `once 1m`、`once 30s`、`once 2h`）；控制面领取时自动暂停并保留历史，切勿用 `every`/cron 并在指令里让任务自行删除自己',
-      '当用户希望「监控某文件/指标变化时通知我」优先建 kind="hook" 并提供轻量只读 `checkScript`（不烧 token；hook 仅支持周期表达式，不支持 `once`）',
-      '当用户希望「每小时/每天/每分钟定时做某事并汇报」建 kind="cron" 并使用标准 5 段 cron 或 `every Nm`/`every Nh`',
+      '例：一分钟后提醒我喝水 → kind="cron", scheduleExpr="remind 1m", prompt="喝水"。不传脚本。',
+      '延后查资料、执行或分析用 once 1m。单次任务自动暂停，禁止用周期任务自删模拟。',
+      '条件监控用 hook、周期表达式和轻量只读 checkScript，输出变化才唤醒。',
     ],
     parameters: Type.Object({
       title: Type.String({ description: '任务名称（简短清晰）' }),
       kind: Type.Union([Type.Literal('cron'), Type.Literal('hook')], {
-        description: 'cron=定时触发（支持一次性 once 与周期 cron/every）；hook=轻量脚本轮询、输出变化才唤醒 Agent（不支持 once）',
+        description: 'cron=定时触发（支持纯提醒 remind、一次性执行 once 与周期 cron/every）；hook=轻量脚本轮询、输出变化才唤醒 Agent（不支持 once/remind）',
       }),
       scheduleExpr: Type.String({
-        description: '调度表达式：一次性延时（仅 kind="cron"，如 "once 30s"、"once 1m"、"once 2h"，正整数且满足 10s 下限与上限约束）、5 段 cron（如 "* * * * *"、"0 * * * *"）或周期（"every 1m"、"every 1h"、"every 30s"）',
+        description: '调度表达式：纯文案提醒 "remind 20s"/"remind 1m"/"remind 2h"（仅 kind="cron"，原样发送 prompt 不调模型）；一次性 Agent 执行 "once 30s"/"once 1m"/"once 2h"（仅 kind="cron"，到点唤醒模型）；5 段 cron（如 "* * * * *"）或周期（"every 1m"、"every 30s"）；s/m/h 正整数且满足 10s 下限与上限约束',
       }),
       timezone: Type.Optional(Type.String({ description: 'IANA 时区，默认 UTC（如 Asia/Shanghai）' })),
-      prompt: Type.String({ description: '唤醒 Agent 时执行的任务指令' }),
+      prompt: Type.String({ description: 'remind 纯提醒时为要原样发送给用户的固定短文案；once/every/cron/hook 时为唤醒 Agent 执行的任务指令' }),
       checkScript: Type.Optional(
-        Type.String({ description: 'kind="hook" 必填：在共享沙箱执行的轻量只读检查脚本，输出指纹变化才唤醒 Agent' }),
+        Type.String({ description: 'kind="hook" 必填：在共享沙箱执行的轻量只读检查脚本，输出指纹变化才唤醒 Agent（remind 禁止使用）' }),
       ),
       verifyScript: Type.Optional(
-        Type.String({ description: '可选：汇报发出前用于「今昔对比」复核的轻量脚本（hook 默认复用 checkScript）' }),
+        Type.String({ description: '可选：汇报发出前用于「今昔对比」复核的轻量脚本（hook 默认复用 checkScript；remind 禁止使用）' }),
       ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -101,17 +97,17 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: 'schedule_update',
     label: '更新/暂停定时任务',
-    description: '暂停（status="paused"）、恢复/重新安排（status="active"，对已暂停的一次性 once 任务显式启用时会重新安排下一次单次触发）或修改已有定时任务/Hook 的配置。',
-    promptSnippet: 'schedule_update: 暂停、恢复/重新启用或修改定时任务与 Hook',
+    description: '暂停（status="paused"）、恢复/重新安排（status="active"，对已暂停的 once/remind 显式启用时会重新安排下一次单次触发）或修改已有定时任务/纯提醒/Hook 的配置；纯提醒（remind）不可搭配 checkScript/verifyScript。',
+    promptSnippet: 'schedule_update: 暂停、恢复/重新启用或修改定时任务、remind 纯提醒与 Hook',
     parameters: Type.Object({
       taskId: Type.String({ description: '任务 ID' }),
       status: Type.Optional(Type.Union([Type.Literal('active'), Type.Literal('paused')])),
       title: Type.Optional(Type.String()),
       scheduleExpr: Type.Optional(Type.String({
-        description: '调度表达式：仅 kind="cron" 支持一次性 "once Ns/Nm/Nh"；cron 与 hook 均支持 5 段 cron 或 "every ..."',
+        description: '调度表达式：仅 kind="cron" 支持纯提醒 "remind Ns/Nm/Nh"（原文直发）与一次性执行 "once Ns/Nm/Nh"（唤醒 Agent）；cron 与 hook 均支持 5 段 cron 或 "every ..."',
       })),
       timezone: Type.Optional(Type.String()),
-      prompt: Type.Optional(Type.String()),
+      prompt: Type.Optional(Type.String({ description: 'remind 任务为修改后要原样发送的固定文案；其余为新的 Agent 任务指令' })),
       checkScript: Type.Optional(Type.String()),
       verifyScript: Type.Optional(Type.String()),
     }),

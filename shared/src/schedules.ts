@@ -6,7 +6,8 @@ import { sha256Hex } from './approval.js'
  * 设计要点：
  *   1. 支持标准 5 段 Cron（如 `* * * * *`、`0 * * * *`、`*\/5 * * * *`、`0 9 * * 1-5`）、
  *      直观周期语法（`every 1m`、`every 1h`、`every 30s`、`@hourly`、`@daily`）
- *      及一次性延时语法（`once 30s`、`once 1m`、`once 2h`，仅 `kind='cron'`，领取时原子暂停）；
+ *      一次性延时语法（`once 30s`、`once 1m`、`once 2h`，仅 `kind='cron'`，领取时原子暂停后执行 Agent），
+ *      以及显式纯提醒语法（`remind 20s`、`remind 1m`、`remind 2h`，仅 `kind='cron'`，领取时原子暂停并把 `prompt` 原文直达主聊天，不启动沙箱/模型/工具）；
  *   2. 条件型 Hook 通过轻量脚本在共享沙箱中轮询，输出指纹（SHA-256）无变化时不唤醒 Agent，零 token；
  *   3. 汇报回 main session 前强制经过「今昔对比（Now-vs-Then）」检查：
  *      若理由已消失（脚本回归基线 / 验证条件失效 / Agent 判定 `[NO_REPORT]` / 主聊已处理），静默取消不打扰。
@@ -88,6 +89,7 @@ export interface ScheduleRunNowResult {
 export type ParsedSchedule =
   | { type: 'interval'; intervalMs: number; normalized: string }
   | { type: 'once'; delayMs: number; normalized: string }
+  | { type: 'remind'; delayMs: number; normalized: string }
   | { type: 'cron'; fields: [string, string, string, string, string]; normalized: string }
 
 function validateCronField(field: string, min: number, max: number, allowSeven = false): boolean {
@@ -194,7 +196,7 @@ function parsePositiveInterval(
   return null
 }
 
-/** 校验并规范化调度表达式（5 段 cron、`every Ns/Nm/Nh/Nd`、`once Ns/Nm/Nh` 或 `@hourly/@daily/@every_minute`） */
+/** 校验并规范化调度表达式（5 段 cron、`every Ns/Nm/Nh/Nd`、`once Ns/Nm/Nh`、`remind Ns/Nm/Nh` 或 `@hourly/@daily/@every_minute`） */
 export function parseScheduleExpr(raw: string): ParsedSchedule | null {
   const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ')
   if (!trimmed || trimmed.length > 256) return null
@@ -217,11 +219,12 @@ export function parseScheduleExpr(raw: string): ParsedSchedule | null {
     return { type: 'interval', intervalMs: dur.ms, normalized: `every ${dur.n}${dur.unit}` }
   }
 
-  const once = lower.match(/^once\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/)
-  if (once) {
-    const dur = parsePositiveInterval(once[1], once[2], false)
+  const single = lower.match(/^(once|remind)\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/)
+  if (single) {
+    const dur = parsePositiveInterval(single[2], single[3], false)
     if (!dur) return null
-    return { type: 'once', delayMs: dur.ms, normalized: `once ${dur.n}${dur.unit}` }
+    const type = single[1] === 'remind' ? 'remind' : 'once'
+    return { type, delayMs: dur.ms, normalized: `${type} ${dur.n}${dur.unit}` }
   }
 
   const fields = trimmed.split(' ')
@@ -292,9 +295,15 @@ function getDateParts(ms: number, tz: string, fmt?: Intl.DateTimeFormat): DatePa
   return { minute, hour, day, month, dow }
 }
 
-/** 判断调度表达式是否为一次性延时任务（`once Ns/Nm/Nh`） */
+/** 判断调度表达式是否为一次性任务（`once` 单次执行 Agent 或 `remind` 单次纯提醒，领取时均原子暂停并清空 nextRunAt） */
 export function isOnceScheduleExpr(expr: string): boolean {
-  return parseScheduleExpr(expr)?.type === 'once'
+  const type = parseScheduleExpr(expr)?.type
+  return type === 'once' || type === 'remind'
+}
+
+/** 判断调度表达式是否为显式纯提醒（`remind Ns/Nm/Nh`，原样直发 prompt，绝不按内容猜测） */
+export function isRemindScheduleExpr(expr: string): boolean {
+  return parseScheduleExpr(expr)?.type === 'remind'
 }
 
 /** 计算 `fromMs` 之后的下一次触发时间戳（ms epoch），无效表达式返回 null */
@@ -304,7 +313,7 @@ export function computeNextRunAt(expr: string, fromMs = Date.now(), timezone = '
   if (parsed.type === 'interval') {
     return fromMs + parsed.intervalMs
   }
-  if (parsed.type === 'once') {
+  if (parsed.type === 'once' || parsed.type === 'remind') {
     return fromMs + parsed.delayMs
   }
   const tz = normalizeTimezone(timezone)
