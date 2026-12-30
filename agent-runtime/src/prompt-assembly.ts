@@ -102,7 +102,7 @@ export function defaultCapabilities(opts: {
   caps.push({ id: 'steer', title: '插话', desc: '任务运行中用户可随时改方向/补充/叫停' })
   if (opts.memoryFiles !== false) caps.push({ id: 'memory', title: '记忆与人格文件', desc: '共享 home 的 L1 五文件，每轮注入最新版' })
   if (opts.spacesEnabled !== false) caps.push({ id: 'spaces', title: 'Spaces', desc: '生成交互式空间并回写结果' })
-  if (opts.schedulerEnabled !== false) caps.push({ id: 'scheduler', title: '定时任务', desc: 'cron/条件 Hook 主动汇报回主聊天' })
+  if (opts.schedulerEnabled !== false) caps.push({ id: 'scheduler', title: '定时任务', desc: '单次提醒用 once 1m（延迟按需调整），禁止用周期任务自删模拟。重复任务用 every、cron 或条件 Hook，汇报到主聊天' })
   if (opts.vaultEnabled !== false) caps.push({ id: 'vault', title: '凭据保险箱', desc: 'vault_inject 受控注入，明文不进上下文' })
   if (opts.sharedSandbox) caps.push({ id: 'file-guard', title: '共享文件防护', desc: '多会话同文件并发写检测与提示' })
   if (opts.hasDisplay) caps.push({ id: 'browser', title: '浏览器', desc: '接管常驻 Chromium（CDP 9222），用完断开不关闭' })

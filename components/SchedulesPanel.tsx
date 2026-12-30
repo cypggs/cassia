@@ -72,7 +72,8 @@ export function SchedulesPanel({
   const [runningId, setRunningId] = useState<string | null>(null)
   const [filterTaskId, setFilterTaskId] = useState<string | null>(null)
 
-  const exprValid = !!parseScheduleExpr(scheduleExpr)
+  const parsed = parseScheduleExpr(scheduleExpr)
+  const exprValid = parsed && !(kind === 'hook' && parsed.normalized.startsWith('once '))
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -175,7 +176,7 @@ export function SchedulesPanel({
                     className={kind === 'hook' ? 'audit-filter on' : 'audit-filter'}
                     onClick={() => {
                       setKind('hook')
-                      if (scheduleExpr === 'every 1h') setScheduleExpr('every 30s')
+                      if (scheduleExpr === 'every 1h' || parsed?.normalized.startsWith('once ')) setScheduleExpr('every 30s')
                     }}
                   >
                     ⚡ {t('schedules.kindHook')}
@@ -185,7 +186,7 @@ export function SchedulesPanel({
             </div>
 
             <label className="schedule-field">
-              <span>{t('schedules.formExpr')}</span>
+              <span>{t(kind === 'cron' ? 'schedules.formExpr' : 'schedules.hookExpr')}</span>
               <div className="schedule-expr-row">
                 <input
                   type="text"
@@ -196,14 +197,14 @@ export function SchedulesPanel({
                   required
                 />
                 <div className="schedule-presets">
-                  {(['* * * * *', 'every 1m', '0 * * * *', 'every 30s'] as const).map((p) => (
+                  {([...(kind === 'cron' ? ['once 1m'] : []), '* * * * *', 'every 1m', '0 * * * *', 'every 30s'] as const).map((p) => (
                     <button
                       type="button"
                       key={p}
                       className="preset-chip"
                       onClick={() => setScheduleExpr(p)}
                     >
-                      {p}
+                      {p === 'once 1m' ? t('schedules.once') : p}
                     </button>
                   ))}
                 </div>
@@ -295,7 +296,7 @@ export function SchedulesPanel({
                           void onUpdate(task.id, { status: active ? 'paused' : 'active' })
                         }
                       >
-                        {active ? `⏸ ${t('schedules.pause')}` : `▶ ${t('schedules.resume')}`}
+                        {active ? `⏸ ${t('schedules.pause')}` : `▶ ${t(task.scheduleExpr.startsWith('once ') ? 'schedules.rearm' : 'schedules.resume')}`}
                       </button>
                       <button
                         className="session-bar-btn"

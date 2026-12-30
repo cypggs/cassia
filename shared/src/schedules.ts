@@ -4,8 +4,9 @@ import { sha256Hex } from './approval.js'
  * 定时任务（Cron）+ 条件型 Hook + 主动汇报协议与确定性调度计算（CAS-280 Stage 4）。
  *
  * 设计要点：
- *   1. 支持标准 5 段 Cron（如 `* * * * *`、`0 * * * *`、`*\/5 * * * *`、`0 9 * * 1-5`）
- *      及直观间隔语法（`every 1m`、`every 1h`、`every 30s`、`@hourly`、`@daily`）；
+ *   1. 支持标准 5 段 Cron（如 `* * * * *`、`0 * * * *`、`*\/5 * * * *`、`0 9 * * 1-5`）、
+ *      直观周期语法（`every 1m`、`every 1h`、`every 30s`、`@hourly`、`@daily`）
+ *      及一次性延时语法（`once 30s`、`once 1m`、`once 2h`，仅 `kind='cron'`，领取时原子暂停）；
  *   2. 条件型 Hook 通过轻量脚本在共享沙箱中轮询，输出指纹（SHA-256）无变化时不唤醒 Agent，零 token；
  *   3. 汇报回 main session 前强制经过「今昔对比（Now-vs-Then）」检查：
  *      若理由已消失（脚本回归基线 / 验证条件失效 / Agent 判定 `[NO_REPORT]` / 主聊已处理），静默取消不打扰。
@@ -86,6 +87,7 @@ export interface ScheduleRunNowResult {
 
 export type ParsedSchedule =
   | { type: 'interval'; intervalMs: number; normalized: string }
+  | { type: 'once'; delayMs: number; normalized: string }
   | { type: 'cron'; fields: [string, string, string, string, string]; normalized: string }
 
 function validateCronField(field: string, min: number, max: number, allowSeven = false): boolean {
@@ -166,7 +168,33 @@ function matchCronField(field: string, value: number, min: number, max: number, 
   return false
 }
 
-/** 校验并规范化调度表达式（5 段 cron 或 `every Ns/Nm/Nh/Nd` 或 `@hourly/@daily/@every_minute`） */
+function parsePositiveInterval(
+  numRaw: string,
+  unitRaw: string,
+  allowDays: boolean,
+): { unit: 's' | 'm' | 'h' | 'd'; ms: number; n: number } | null {
+  const n = Number(numRaw)
+  if (!Number.isInteger(n) || n <= 0) return null
+  if (unitRaw.startsWith('s')) {
+    if (n < MIN_SCHEDULE_INTERVAL_SEC || n > 86_400) return null
+    return { unit: 's', ms: n * 1_000, n }
+  }
+  if (unitRaw.startsWith('m')) {
+    if (n > 1440) return null
+    return { unit: 'm', ms: n * 60_000, n }
+  }
+  if (unitRaw.startsWith('h')) {
+    if (n > 168) return null
+    return { unit: 'h', ms: n * 3_600_000, n }
+  }
+  if (allowDays && unitRaw.startsWith('d')) {
+    if (n > 31) return null
+    return { unit: 'd', ms: n * 86_400_000, n }
+  }
+  return null
+}
+
+/** 校验并规范化调度表达式（5 段 cron、`every Ns/Nm/Nh/Nd`、`once Ns/Nm/Nh` 或 `@hourly/@daily/@every_minute`） */
 export function parseScheduleExpr(raw: string): ParsedSchedule | null {
   const trimmed = String(raw ?? '').trim().replace(/\s+/g, ' ')
   if (!trimmed || trimmed.length > 256) return null
@@ -184,29 +212,16 @@ export function parseScheduleExpr(raw: string): ParsedSchedule | null {
 
   const every = lower.match(/^every\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/)
   if (every) {
-    const n = Number(every[1])
-    if (!Number.isInteger(n) || n <= 0) return null
-    const unitRaw = every[2]
-    let unit: 's' | 'm' | 'h' | 'd'
-    let multMs: number
-    if (unitRaw.startsWith('s')) {
-      unit = 's'
-      multMs = 1_000
-      if (n < MIN_SCHEDULE_INTERVAL_SEC || n > 86_400) return null
-    } else if (unitRaw.startsWith('m')) {
-      unit = 'm'
-      multMs = 60_000
-      if (n > 1440) return null
-    } else if (unitRaw.startsWith('h')) {
-      unit = 'h'
-      multMs = 3_600_000
-      if (n > 168) return null
-    } else {
-      unit = 'd'
-      multMs = 86_400_000
-      if (n > 31) return null
-    }
-    return { type: 'interval', intervalMs: n * multMs, normalized: `every ${n}${unit}` }
+    const dur = parsePositiveInterval(every[1], every[2], true)
+    if (!dur) return null
+    return { type: 'interval', intervalMs: dur.ms, normalized: `every ${dur.n}${dur.unit}` }
+  }
+
+  const once = lower.match(/^once\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/)
+  if (once) {
+    const dur = parsePositiveInterval(once[1], once[2], false)
+    if (!dur) return null
+    return { type: 'once', delayMs: dur.ms, normalized: `once ${dur.n}${dur.unit}` }
   }
 
   const fields = trimmed.split(' ')
@@ -277,12 +292,20 @@ function getDateParts(ms: number, tz: string, fmt?: Intl.DateTimeFormat): DatePa
   return { minute, hour, day, month, dow }
 }
 
+/** 判断调度表达式是否为一次性延时任务（`once Ns/Nm/Nh`） */
+export function isOnceScheduleExpr(expr: string): boolean {
+  return parseScheduleExpr(expr)?.type === 'once'
+}
+
 /** 计算 `fromMs` 之后的下一次触发时间戳（ms epoch），无效表达式返回 null */
 export function computeNextRunAt(expr: string, fromMs = Date.now(), timezone = 'UTC'): number | null {
   const parsed = parseScheduleExpr(expr)
   if (!parsed) return null
   if (parsed.type === 'interval') {
     return fromMs + parsed.intervalMs
+  }
+  if (parsed.type === 'once') {
+    return fromMs + parsed.delayMs
   }
   const tz = normalizeTimezone(timezone)
   const fmt =

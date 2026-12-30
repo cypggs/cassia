@@ -585,3 +585,123 @@ test('Stage4Manager Scheduler: cron executes & stops after pause; hook wakes ONL
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Stage4Manager Scheduler: once tasks fire once, pause atomically at claim, never auto-repeat across restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-s4-once-')), dbPath = join(dir, 'test.db')
+  const opened: SqliteStore[] = []
+  let store!: SqliteStore
+  const openStore = () => { store = new SqliteStore(dbPath); opened.push(store); return store }; openStore()
+  const wakes = new Map<string, number>()
+  const makeMgr = (st: SqliteStore) => new Stage4Manager({
+    store: st, commercial: makeFakeCommercial(), spacesEnabled: true, schedulerEnabled: true, model: 'test/model',
+    sharedSandbox: true, approvalGate: true, memoryFiles: true, approvalTimeoutMs: 60_000, runtimeAuthToken: 'tok',
+    ensureSandboxHandle: async () => makeFakeHandle(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    trackBackgroundRun: async (_o, _w, fn) => fn(),
+    postReportToMain: async (uid, r) => {
+      const main = await st.ensureMainSession(uid)
+      const ev: ChatEvent = { id: nid(), type: 'chat', timestamp: Date.now(), sender: 'assistant', messageType: 'text', content: r.content, origin: r.origin }
+      st.append(main.id, ev); return { main, event: ev }
+    },
+    emitToUser() {},
+    runBackgroundAgentOverride: async ({ prompt }) => {
+      const id = prompt.match(/taskId=([A-Za-z0-9_-]+)/)?.[1] ?? ''
+      wakes.set(id, (wakes.get(id) ?? 0) + 1)
+      return prompt.includes('FAIL once') ? { ok: false, text: '', error: 'boom' } : { ok: true, text: '提醒已送达' }
+    },
+  })
+  let mgr = makeMgr(store)
+  const runsOf = (id: string) => store.listScheduledTaskRuns(id, 'user-a'), taskOf = (id: string) => store.getScheduledTask(id, 'user-a')
+  const settle = async (check: () => Promise<boolean>) => {
+    for (let i = 0; i < 100; i++) {
+      if (await check()) { await new Promise((r) => setTimeout(r, 25)); return }
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.fail('scheduled tasks did not settle')
+  }
+  const waitIdle = async (id: string, n: number) => {
+    await settle(async () => {
+      const runs = await runsOf(id), t = await taskOf(id)
+      return runs.length >= n && runs.every((r) => r.status !== 'running') && !!t?.lastRunStatus && t.lastRunStatus !== 'running'
+    })
+    return runsOf(id)
+  }
+  const waitAllSettled = () => settle(async () => {
+    const runs = await store.listRecentScheduledRunsByUser('user-a', 100), tasks = await store.listScheduledTasks('user-a')
+    return runs.every((r) => r.status !== 'running') && tasks.every((t) => t.lastRunStatus !== 'running')
+  })
+  const addOnce = (prompt: string, expr = 'once 1m') => mgr.createScheduledTask('user-a', { title: prompt, kind: 'cron', scheduleExpr: expr, prompt })
+  const assertPausedCleared = async (id: string) => {
+    const t = await taskOf(id); assert.equal(t?.status, 'paused'); assert.equal(t?.nextRunAt ?? null, null)
+  }
+
+  try {
+    // 1. Expression contract: positive integer s/m/h with `every` bounds; hook rejects once (create & update)
+    const base = 1_800_000_000_000
+    assert.equal(parseScheduleExpr('once 1m')?.normalized, 'once 1m'); assert.ok(parseScheduleExpr('once 30s') && parseScheduleExpr('once 2h'))
+    assert.equal(computeNextRunAt('once 1m', base), base + 60_000)
+    for (const bad of ['once 0m', 'once -1m', 'once 3s', 'once 1.5m', 'once 1d', 'once']) assert.equal(parseScheduleExpr(bad), null, bad)
+    for (const bad of ['once 0m', 'once 3s']) assert.equal((await addOnce('bad', bad)).ok, false, bad)
+    assert.equal((await mgr.createScheduledTask('user-a', {
+      title: 'hook-once', kind: 'hook', scheduleExpr: 'once 1m', prompt: 'x', checkScript: 'cat ~/m' })).ok, false)
+    const hk = await mgr.createScheduledTask('user-a', {
+      title: 'hook-every', kind: 'hook', scheduleExpr: 'every 1m', prompt: 'x', checkScript: 'cat ~/m', status: 'paused' })
+    assert.equal((await mgr.updateScheduledTask('user-a', hk.task!.id, { scheduleExpr: 'once 1m' })).ok, false)
+    assert.equal((await taskOf(hk.task!.id))?.scheduleExpr, 'every 1m')
+
+    // 2. Creation + before due: active with ~60s nextRunAt, never fires early
+    const ok = await addOnce('ok once')
+    const per = await mgr.createScheduledTask('user-a', { title: 'periodic', kind: 'cron', scheduleExpr: 'every 1m', prompt: 'tick' })
+    const okId = ok.task!.id, perId = per.task!.id, okDue = ok.task!.nextRunAt!
+    assert.deepEqual([ok.ok, ok.task!.kind, ok.task!.status, ok.task!.scheduleExpr], [true, 'cron', 'active', 'once 1m'])
+    assert.ok(okDue > Date.now() + 30_000 && okDue <= Date.now() + 60_000)
+    assert.equal(await mgr.tickScheduler(Math.min(okDue, per.task!.nextRunAt!) - 1_000), 0)
+    assert.equal((await runsOf(okId)).length, 0)
+
+    // 3. Due: atomic claim pauses + clears nextRunAt; fires once under concurrent ticks; periodic unaffected
+    const dueTick = Math.max(okDue, per.task!.nextRunAt!) + 1_000
+    await Promise.all([mgr.tickScheduler(dueTick), makeMgr(store).tickScheduler(dueTick)])
+    await assertPausedCleared(okId)
+    const okRuns = await waitIdle(okId, 1)
+    assert.deepEqual([okRuns.length, okRuns[0].status, wakes.get(okId)], [1, 'reported', 1])
+    await waitIdle(perId, 1)
+    const per1 = await taskOf(perId)
+    assert.equal(per1?.status, 'active'); assert.ok(per1?.nextRunAt! > dueTick)
+    await mgr.tickScheduler(per1!.nextRunAt! + 1_000); await waitIdle(perId, 2)
+    assert.equal((await taskOf(perId))?.status, 'active')
+    assert.equal(wakes.get(okId), 1); assert.equal((await runsOf(okId)).length, 1)
+
+    // 4. Failure: also pauses at claim and never auto-retries on later ticks
+    const fail = await addOnce('FAIL once'), failId = fail.task!.id
+    await mgr.tickScheduler(fail.task!.nextRunAt! + 1_000); await assertPausedCleared(failId)
+    const failRuns = await waitIdle(failId, 1)
+    assert.deepEqual([failRuns.length, failRuns[0].status, wakes.get(failId)], [1, 'failed', 1])
+    const laterTick = fail.task!.nextRunAt! + 600_000
+    await mgr.tickScheduler(laterTick); await waitAllSettled()
+    assert.equal(wakes.get(failId), 1); assert.equal((await runsOf(failId)).length, 1)
+
+    // 5. Restart on same SQLite file: fired once tasks (success & failure) never re-fire; pending once & periodic still work
+    const pending = await addOnce('pending once'), pendingId = pending.task!.id, perWakesBefore = wakes.get(perId) ?? 0
+    await waitAllSettled(); await store.close(); mgr = makeMgr(openStore())
+    const restartTick = laterTick + 120_000
+    assert.ok(restartTick > pending.task!.nextRunAt!)
+    await mgr.tickScheduler(restartTick); await waitIdle(pendingId, 1); await waitAllSettled()
+    await assertPausedCleared(pendingId)
+    assert.deepEqual([wakes.get(pendingId), wakes.get(okId), wakes.get(failId)], [1, 1, 1])
+    assert.equal((await runsOf(okId)).length, 1); assert.equal((await runsOf(failId)).length, 1)
+    assert.ok(!(await store.listDueScheduledTasks(restartTick + 86_400_000)).some((t) => t.id === okId || t.id === failId))
+    const perAfterRestart = await taskOf(perId)
+    assert.equal(perAfterRestart?.status, 'active'); assert.ok(perAfterRestart?.nextRunAt! > restartTick)
+    assert.ok((wakes.get(perId) ?? 0) > perWakesBefore)
+
+    // 6. Only explicit manual re-enable reschedules; fires once more and pauses again; history retained
+    const re = await mgr.updateScheduledTask('user-a', okId, { status: 'active' })
+    assert.deepEqual([re.ok, re.task?.status], [true, 'active']); assert.ok(re.task!.nextRunAt! > Date.now() + 30_000)
+    await mgr.tickScheduler(re.task!.nextRunAt! - 1_000); assert.equal(wakes.get(okId), 1)
+    await mgr.tickScheduler(re.task!.nextRunAt! + 1_000); await assertPausedCleared(okId)
+    const reRuns = await waitIdle(okId, 2)
+    assert.deepEqual([reRuns.length, reRuns.every((r) => r.status === 'reported'), wakes.get(okId)], [2, true, 2])
+  } finally {
+    for (const s of opened) { try { await s.close() } catch {} }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

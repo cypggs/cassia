@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
+import { isOnceScheduleExpr, MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -1400,25 +1400,42 @@ export class PgStore implements Store {
       const cur = await q('SELECT * FROM scheduled_tasks WHERE id = $1 FOR UPDATE', [id])
       if (!cur.rows.length) return undefined
       const row = cur.rows[0] as PgScheduledTaskRow
-      if (patch.expectedDueAt !== undefined &&
-          (row.status !== 'active' || (row.next_run_at == null ? null : Number(row.next_run_at)) !== patch.expectedDueAt)) {
+      const claiming = patch.expectedDueAt !== undefined
+      if (claiming) {
+        const rowDueAt = row.next_run_at == null ? null : Number(row.next_run_at)
+        if (row.status !== 'active' || rowDueAt !== patch.expectedDueAt) {
+          return undefined
+        }
+        if (patch.expectedScheduleExpr !== undefined && row.schedule_expr !== patch.expectedScheduleExpr) {
+          return undefined
+        }
+      }
+      const oneShotClaim = claiming && isOnceScheduleExpr(row.schedule_expr)
+      if (oneShotClaim && row.kind === 'hook') {
         return undefined
       }
+      const nextStatus = oneShotClaim ? 'paused' : row.status
+      const nextNextRunAt = oneShotClaim
+        ? null
+        : patch.nextRunAt !== undefined
+          ? patch.nextRunAt
+          : row.next_run_at
       const upd = await q(
         `UPDATE scheduled_tasks
-         SET last_check_hash = $2, last_check_output = $3, last_check_at = $4,
-             check_count = $5, wake_count = $6, last_run_at = $7, next_run_at = $8,
-             last_run_status = $9, last_run_summary = $10, updated_at = $11
+         SET status = $2, last_check_hash = $3, last_check_output = $4, last_check_at = $5,
+             check_count = $6, wake_count = $7, last_run_at = $8, next_run_at = $9,
+             last_run_status = $10, last_run_summary = $11, updated_at = $12
          WHERE id = $1 RETURNING *`,
         [
           id,
+          nextStatus,
           patch.lastCheckHash !== undefined ? patch.lastCheckHash : row.last_check_hash,
           patch.lastCheckOutput !== undefined ? patch.lastCheckOutput : row.last_check_output,
           patch.lastCheckAt !== undefined ? patch.lastCheckAt : row.last_check_at,
           Number(row.check_count) + (patch.checkCountDelta ?? 0),
           Number(row.wake_count) + (patch.wakeCountDelta ?? 0),
           patch.lastRunAt !== undefined ? patch.lastRunAt : row.last_run_at,
-          patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at,
+          nextNextRunAt,
           patch.lastRunStatus !== undefined ? patch.lastRunStatus : row.last_run_status,
           patch.lastRunSummary !== undefined ? patch.lastRunSummary : row.last_run_summary,
           now,

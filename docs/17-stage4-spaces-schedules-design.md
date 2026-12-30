@@ -54,6 +54,7 @@
 
 - **调度在控制面（`socket-server/src/stage4.ts`）**：每 10s（可配 `SCHEDULER_TICK_MS`）扫描 `scheduled_tasks` 中 `status = 'active'` 且 `next_run_at <= now` 的任务；在数据库事务中核对激活状态与本次到期时间后再推进 `next_run_at`，同一进程按 `runningTaskIds` 防重入。暂停会阻止后续自动派发并拦下在途汇报，已经执行的动作不会撤销。手动运行仍可用。
 - **执行进共享沙箱**：
+  - **一次性提醒**使用 `kind="cron"` 和 `scheduleExpr="once 1m"`。例如在聊天里说「一分钟后提醒我喝水」，或在定时任务面板选择「1 分钟后，仅一次」。计时从启用时开始，到期后由下一次扫描领取。控制面在领取时暂停任务并清空下次执行时间，保留记录。即使执行失败或领取后服务重启，也不会自动重试。若需要再次安排，可手动重新定时。此前的周期任务保留原有语义，升级时不会根据标题猜测用途。
   - **定时任务（`kind='cron'`）**：支持标准 5 段 Cron（`* * * * *`、`0 * * * *`、`*/5 * * * *`、`0 9 * * 1-5`）、别名（`@every_minute` / `@hourly` / `@daily`）及直观间隔（`every 1m` / `every 1h` / `every 30s`）；到点唤醒用户共享沙箱并起临时后台 `pi` worker（加入 `UserSandboxLive.backgroundWorkers` 引用计数，防空闲回收中断，结束后 `closeSession` 清理进程）。
   - **条件型 Hook（`kind='hook'`）**：通过 `RuntimeHandle.execCommand()` 在共享沙箱内以非特权 `user` 跑轻量 `checkScript`（应选用只读命令）（不注入模型 API Key，不启动 `pi`），计算输出规范化指纹 `SHA-256(退出码 + 规范化输出前 4000 字符，优先取 stdout，失败且 stdout 为空时取 stderr)`：
     1. 首次轮询记录初始基线（`status='baseline'`，`agentAwakened=false`，**0 token**）；

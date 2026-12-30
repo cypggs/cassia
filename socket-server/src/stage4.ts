@@ -3,6 +3,7 @@ import {
   classifyToolApproval,
   computeNextRunAt,
   detectNoReportMarker,
+  isOnceScheduleExpr,
   MAX_CHECK_SCRIPT_BYTES,
   MAX_SCHEDULE_PROMPT_BYTES,
   MAX_SPACE_DATA_BYTES,
@@ -141,6 +142,20 @@ function validateSafeScript(script: string): string | null {
   }
   if (redactSecretString(trimmed, trimmed.length) !== trimmed) return '脚本不能包含明文凭据'
   return null
+}
+
+// A claimed one-shot is already paused. A later rearm or edit invalidates this delivery.
+function scheduleStillCurrent(
+  previous: ScheduledTaskRecord,
+  current: ScheduledTaskRecord,
+  trigger: ScheduledRunTrigger,
+  claimed = false,
+) {
+  if (trigger === 'manual') return true
+  if (!claimed) return current.status === 'active'
+  return current.status === 'paused' && current.nextRunAt == null &&
+    previous.scheduleExpr === current.scheduleExpr && previous.prompt === current.prompt &&
+    previous.checkScript === current.checkScript && previous.verifyScript === current.verifyScript
 }
 
 export class Stage4Manager {
@@ -518,7 +533,14 @@ export class Stage4Manager {
       return {
         ok: false,
         code: 'invalid',
-        error: '调度表达式不合法（支持 5 段 cron 如 "* * * * *" / "0 * * * *" 或 "every 1m" / "every 1h" / "every 30s"）',
+        error: '调度表达式不合法（支持 5 段 cron 如 "* * * * *" / "0 * * * *"、周期 "every 1m" / "every 1h" / "every 30s" 或一次性 "once 1m" / "once 30s" / "once 1h"）',
+      }
+    }
+    if (kind === 'hook' && parsed.type === 'once') {
+      return {
+        ok: false,
+        code: 'invalid',
+        error: '条件型 Hook 不支持一次性表达式（once），请使用 kind="cron" 或改用周期表达式',
       }
     }
     const prompt = redactSecretString(String(input.prompt ?? '').trim(), Number.MAX_SAFE_INTEGER)
@@ -597,6 +619,9 @@ export class Stage4Manager {
     if (patch.scheduleExpr !== undefined) {
       const parsed = parseScheduleExpr(patch.scheduleExpr)
       if (!parsed) return { ok: false, code: 'invalid', error: '调度表达式不合法' }
+      if (cur.kind === 'hook' && parsed.type === 'once') {
+        return { ok: false, code: 'invalid', error: '条件型 Hook 不支持一次性表达式（once）' }
+      }
       nextExpr = parsed.normalized
     }
     const nextTz = patch.timezone !== undefined ? normalizeTimezone(patch.timezone) : cur.timezone
@@ -615,9 +640,10 @@ export class Stage4Manager {
     }
 
     const now = Date.now()
+    const isOnce = isOnceScheduleExpr(nextExpr)
     const recomputeNext =
       patch.scheduleExpr !== undefined ||
-      patch.timezone !== undefined ||
+      (patch.timezone !== undefined && !isOnce) ||
       (patch.status === 'active' && cur.status !== 'active')
     const nextRunAt =
       nextStatus === 'paused'
@@ -685,16 +711,27 @@ export class Stage4Manager {
         // Never run anonymous jobs after switching to authenticated mode or vice versa.
         if (Boolean(task.userId) !== this.deps.commercial.enabled) continue
         if (this.runningTaskIds.has(task.id)) continue
-        const nextRunAt = computeNextRunAt(task.scheduleExpr, now, task.timezone)
-        if (nextRunAt == null) continue
-        // 先推进 next_run_at，确保并发或长耗时不会在下一个 tick 重入同一窗口
+        const parsed = parseScheduleExpr(task.scheduleExpr)
+        if (!parsed) continue
+        if (task.kind === 'hook' && parsed.type === 'once') continue
+        const isOnce = parsed.type === 'once'
+        const nextRunAt = isOnce ? null : computeNextRunAt(task.scheduleExpr, now, task.timezone)
+        if (!isOnce && nextRunAt == null) continue
+        // 先在存储中原子领取：周期任务推进 next_run_at，一次性任务直接暂停并清空 next_run_at，
+        // 确保并发、失败或重启都不会自动重复触发
         const claimed = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
-          nextRunAt, now, expectedDueAt: task.nextRunAt ?? null,
+          nextRunAt,
+          now,
+          expectedDueAt: task.nextRunAt ?? null,
+          expectedScheduleExpr: task.scheduleExpr,
         })
         if (!claimed) continue
+        if (isOnce) {
+          this.deps.emitToUser(ownerOf(claimed.userId), 'schedule_updated', { task: claimed })
+        }
         triggered++
         const trigger: ScheduledRunTrigger = task.kind === 'hook' ? 'hook_change' : 'cron'
-        void this.executeScheduledTask(claimed, trigger, false).catch((e) =>
+        void this.executeScheduledTask(claimed, trigger, false, isOnce).catch((e) =>
           console.error(`[scheduler] task=${task.id} 执行异常:`, e),
         )
       }
@@ -708,6 +745,7 @@ export class Stage4Manager {
     task: ScheduledTaskRecord,
     trigger: ScheduledRunTrigger,
     forceWake: boolean,
+    oneShotClaimed = false,
   ): Promise<ScheduleRunNowResult> {
     if (this.runningTaskIds.has(task.id)) {
       return { ok: false, code: 'already_running', error: '任务已在运行中' }
@@ -721,7 +759,7 @@ export class Stage4Manager {
       const handle = await this.deps.ensureSandboxHandle(owner, `schedule:${task.id}`)
 
       const current = await this.deps.store.getScheduledTask(task.id, owner)
-      if (!current || (trigger !== 'manual' && current.status !== 'active')) {
+      if (!current || !scheduleStillCurrent(task, current, trigger, oneShotClaimed)) {
         return { ok: false, code: 'not_found', error: '任务已暂停或删除' }
       }
       task = current
@@ -837,7 +875,7 @@ export class Stage4Manager {
       }
 
       const active = await this.deps.store.getScheduledTask(task.id, owner)
-      if (!active || (trigger !== 'manual' && active.status !== 'active')) {
+      if (!active || !scheduleStillCurrent(task, active, trigger, oneShotClaimed)) {
         return { ok: false, code: 'not_found', error: '任务已暂停或删除' }
       }
       const runId = nid()
@@ -858,9 +896,10 @@ export class Stage4Manager {
       this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: runningRun })
 
       // ── 3. 在共享沙箱内唤醒后台 Agent 执行任务 ──
+      const isOnce = isOnceScheduleExpr(task.scheduleExpr)
       const promptLines = [
-        `你正在执行用户的${task.kind === 'hook' ? '条件触发型 Hook' : '定时任务'}「${task.title}」（taskId=${task.id}）。`,
-        `触发方式：${trigger === 'manual' ? '手动触发' : task.kind === 'hook' ? '条件变化触发' : '定时到点触发'}`,
+        `你正在执行用户的${task.kind === 'hook' ? '条件触发型 Hook' : isOnce ? '一次性定时任务' : '定时任务'}「${task.title}」（taskId=${task.id}）。`,
+        `触发方式：${trigger === 'manual' ? '手动触发' : task.kind === 'hook' ? '条件变化触发' : isOnce ? '一次性定时到点触发' : '定时到点触发'}`,
         `触发时间：${new Date(startedAt).toISOString()}`,
       ]
       if (task.kind === 'hook' && triggerOutput !== undefined) {
@@ -904,6 +943,7 @@ export class Stage4Manager {
         task,
         owner,
         trigger,
+        oneShotClaimed,
         startedAt,
         draftReport: bg.text,
         handle,
@@ -970,18 +1010,36 @@ export class Stage4Manager {
       return { ok: true, run: reportedRun, task: updatedTask }
     } catch (e) {
       const msg = sanitizeSpaceSummaryText(e instanceof Error ? e.message : String(e), 260)
+      let failedRun: ScheduledTaskRunRecord | undefined
       if (runningId) {
-        const run = await this.deps.store.updateScheduledTaskRun(runningId, {
+        failedRun = await this.deps.store.updateScheduledTaskRun(runningId, {
           status: 'failed', error: msg, finishedAt: Date.now(),
         })
-        if (run) this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run })
+        if (failedRun) this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: failedRun })
+      } else {
+        const exists = await this.deps.store.getScheduledTask(task.id, owner)
+        if (exists) {
+          failedRun = await this.deps.store.createScheduledTaskRun({
+            id: nid(),
+            taskId: task.id,
+            userId: owner ?? undefined,
+            triggerType: trigger,
+            status: 'failed',
+            agentAwakened: false,
+            error: msg,
+            startedAt,
+            finishedAt: Date.now(),
+          })
+          this.deps.emitToUser(owner, 'schedule_run_updated', { taskId: task.id, run: failedRun })
+        }
       }
       const updatedTask = await this.deps.store.updateScheduledTaskRuntimeState(task.id, {
+        ...(runningId ? {} : { lastRunAt: startedAt }),
         lastRunStatus: 'failed',
         lastRunSummary: msg,
       })
       if (updatedTask) this.deps.emitToUser(owner, 'schedule_updated', { task: updatedTask })
-      return { ok: false, code: 'error', error: msg, task: updatedTask }
+      return { ok: false, code: 'error', error: msg, run: failedRun, task: updatedTask }
     } finally {
       this.runningTaskIds.delete(task.id)
     }
@@ -1000,6 +1058,7 @@ export class Stage4Manager {
     task: ScheduledTaskRecord
     owner: string | null
     trigger: ScheduledRunTrigger
+    oneShotClaimed?: boolean
     startedAt: number
     draftReport: string
     handle: RuntimeHandle
@@ -1012,7 +1071,7 @@ export class Stage4Manager {
     if (!latestTask) {
       return { deliver: false, reason: '任务在执行期间已被删除，取消汇报' }
     }
-    if (opts.trigger !== 'manual' && latestTask.status !== 'active') {
+    if (!scheduleStillCurrent(opts.task, latestTask, opts.trigger, opts.oneShotClaimed)) {
       return { deliver: false, reason: '任务在执行期间已被暂停，取消汇报' }
     }
 
@@ -1073,7 +1132,7 @@ export class Stage4Manager {
     }
 
     const current = await this.deps.store.getScheduledTask(opts.task.id, opts.owner)
-    if (!current || (opts.trigger !== 'manual' && current.status !== 'active') ||
+    if (!current || (!scheduleStillCurrent(opts.task, current, opts.trigger, opts.oneShotClaimed)) ||
         current.prompt !== opts.task.prompt || current.checkScript !== opts.task.checkScript ||
         current.verifyScript !== opts.task.verifyScript) {
       return { deliver: false, reason: '任务已暂停、删除或修改，取消旧汇报' }

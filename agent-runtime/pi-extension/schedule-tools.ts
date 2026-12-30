@@ -53,22 +53,23 @@ export default function (pi: ExtensionAPI): void {
     name: 'schedule_create',
     label: '创建定时任务/条件 Hook',
     description:
-      '为用户创建定时任务（kind="cron"）或条件触发型 Hook（kind="hook"）。' +
-      '定时任务按 cron（如 `* * * * *`、`0 * * * *`、`0 9 * * *`）或间隔（`every 1m`、`every 1h`）定时唤醒 Agent；' +
+      '为用户创建定时任务（kind="cron"，支持一次性延时 `once Ns/Nm/Nh`、周期 `every` 与 5 段 cron）或条件触发型 Hook（kind="hook"，仅支持周期表达式，不支持 `once`）。' +
+      '一次性提醒/延时任务请使用 `kind="cron"` 且 `scheduleExpr="once <N><s|m|h>"`（如 `once 30s`、`once 1m`、`once 2h`），到点领取时控制面自动暂停并保留历史，绝不要用周期任务并在 prompt 中要求自行删除来模拟单次提醒；' +
       '条件型 Hook 按频率在共享沙箱内跑轻量 `checkScript`，仅当脚本输出发生变化时才唤醒 Agent（不烧 token）。' +
       '汇报结果会自动发回用户的主聊天（main），发送前做「今昔对比」检查，理由已消失则静默取消。',
-    promptSnippet: 'schedule_create: 创建定时任务（cron）或轻量脚本轮询的条件型 Hook（变化才唤醒，汇报回主聊天）',
+    promptSnippet: 'schedule_create: 创建一次性提醒（once Ns/Nm/Nh）、周期定时任务（cron/every）或条件型 Hook（变化才唤醒，汇报回主聊天）',
     promptGuidelines: [
-      '当用户希望「监控某文件/指标变化时通知我」优先建 kind="hook" 并提供轻量只读 `checkScript`（不烧 token）',
+      '当用户希望「N 秒/分钟/小时后提醒我或只执行一次」时，建 kind="cron" 并使用 `once <N><s|m|h>`（如 `once 1m`、`once 30s`、`once 2h`）；控制面领取时自动暂停并保留历史，切勿用 `every`/cron 并在指令里让任务自行删除自己',
+      '当用户希望「监控某文件/指标变化时通知我」优先建 kind="hook" 并提供轻量只读 `checkScript`（不烧 token；hook 仅支持周期表达式，不支持 `once`）',
       '当用户希望「每小时/每天/每分钟定时做某事并汇报」建 kind="cron" 并使用标准 5 段 cron 或 `every Nm`/`every Nh`',
     ],
     parameters: Type.Object({
       title: Type.String({ description: '任务名称（简短清晰）' }),
       kind: Type.Union([Type.Literal('cron'), Type.Literal('hook')], {
-        description: 'cron=定时触发；hook=轻量脚本轮询、输出变化才唤醒 Agent',
+        description: 'cron=定时触发（支持一次性 once 与周期 cron/every）；hook=轻量脚本轮询、输出变化才唤醒 Agent（不支持 once）',
       }),
       scheduleExpr: Type.String({
-        description: '调度频率：5 段 cron（如 "* * * * *"、"0 * * * *"）或间隔（"every 1m"、"every 1h"、"every 30s"）',
+        description: '调度表达式：一次性延时（仅 kind="cron"，如 "once 30s"、"once 1m"、"once 2h"，正整数且满足 10s 下限与上限约束）、5 段 cron（如 "* * * * *"、"0 * * * *"）或周期（"every 1m"、"every 1h"、"every 30s"）',
       }),
       timezone: Type.Optional(Type.String({ description: 'IANA 时区，默认 UTC（如 Asia/Shanghai）' })),
       prompt: Type.String({ description: '唤醒 Agent 时执行的任务指令' }),
@@ -100,13 +101,15 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: 'schedule_update',
     label: '更新/暂停定时任务',
-    description: '暂停（status="paused"）、恢复（status="active"）或修改已有定时任务/Hook 的配置。',
-    promptSnippet: 'schedule_update: 暂停、恢复或修改定时任务与 Hook',
+    description: '暂停（status="paused"）、恢复/重新安排（status="active"，对已暂停的一次性 once 任务显式启用时会重新安排下一次单次触发）或修改已有定时任务/Hook 的配置。',
+    promptSnippet: 'schedule_update: 暂停、恢复/重新启用或修改定时任务与 Hook',
     parameters: Type.Object({
       taskId: Type.String({ description: '任务 ID' }),
       status: Type.Optional(Type.Union([Type.Literal('active'), Type.Literal('paused')])),
       title: Type.Optional(Type.String()),
-      scheduleExpr: Type.Optional(Type.String()),
+      scheduleExpr: Type.Optional(Type.String({
+        description: '调度表达式：仅 kind="cron" 支持一次性 "once Ns/Nm/Nh"；cron 与 hook 均支持 5 段 cron 或 "every ..."',
+      })),
       timezone: Type.Optional(Type.String()),
       prompt: Type.Optional(Type.String()),
       checkScript: Type.Optional(Type.String()),

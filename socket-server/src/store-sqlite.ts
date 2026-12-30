@@ -1,7 +1,7 @@
 import { collectRecentHandoffs } from './chat-assist.js'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
+import { isOnceScheduleExpr, MAX_SPACE_DATA_BYTES, nid, sanitizeSpaceData, sanitizeSpaceHtml } from '@cassia/shared'
 import type {
   AgentEvent,
   ApprovalAuditRecord,
@@ -1946,29 +1946,47 @@ export class SqliteStore implements Store {
         this.db.exec('COMMIT')
         return undefined
       }
-      if (patch.expectedDueAt !== undefined &&
-          (row.status !== 'active' || (row.next_run_at == null ? null : Number(row.next_run_at)) !== patch.expectedDueAt)) {
+      const claiming = patch.expectedDueAt !== undefined
+      if (claiming) {
+        const rowDueAt = row.next_run_at == null ? null : Number(row.next_run_at)
+        if (row.status !== 'active' || rowDueAt !== patch.expectedDueAt) {
+          this.db.exec('COMMIT')
+          return undefined
+        }
+        if (patch.expectedScheduleExpr !== undefined && row.schedule_expr !== patch.expectedScheduleExpr) {
+          this.db.exec('COMMIT')
+          return undefined
+        }
+      }
+      const oneShotClaim = claiming && isOnceScheduleExpr(row.schedule_expr)
+      if (oneShotClaim && row.kind === 'hook') {
         this.db.exec('COMMIT')
         return undefined
       }
+      const nextStatus = oneShotClaim ? 'paused' : row.status
       const nextHash = patch.lastCheckHash !== undefined ? patch.lastCheckHash : row.last_check_hash
       const nextOut = patch.lastCheckOutput !== undefined ? patch.lastCheckOutput : row.last_check_output
       const nextCheckAt = patch.lastCheckAt !== undefined ? patch.lastCheckAt : row.last_check_at
       const nextCheckCount = row.check_count + (patch.checkCountDelta ?? 0)
       const nextWakeCount = row.wake_count + (patch.wakeCountDelta ?? 0)
       const nextLastRunAt = patch.lastRunAt !== undefined ? patch.lastRunAt : row.last_run_at
-      const nextNextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : row.next_run_at
+      const nextNextRunAt = oneShotClaim
+        ? null
+        : patch.nextRunAt !== undefined
+          ? patch.nextRunAt
+          : row.next_run_at
       const nextLastStatus = patch.lastRunStatus !== undefined ? patch.lastRunStatus : row.last_run_status
       const nextLastSummary = patch.lastRunSummary !== undefined ? patch.lastRunSummary : row.last_run_summary
       this.db
         .prepare(
           `UPDATE scheduled_tasks
-           SET last_check_hash = ?, last_check_output = ?, last_check_at = ?,
+           SET status = ?, last_check_hash = ?, last_check_output = ?, last_check_at = ?,
                check_count = ?, wake_count = ?, last_run_at = ?, next_run_at = ?,
                last_run_status = ?, last_run_summary = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
+          nextStatus,
           nextHash,
           nextOut,
           nextCheckAt,
