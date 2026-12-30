@@ -37,7 +37,7 @@ test('buildSandboxModelsJson configures Anthropic-compatible custom model withou
 
   const parsed = JSON.parse(raw)
   assert.equal(parsed.providers.anthropic.baseUrl, 'http://127.0.0.1:8331')
-  assert.equal(parsed.providers.anthropic.apiKey, '$CASSIA_SESSION_ID')
+  assert.equal(parsed.providers.anthropic.apiKey, '$CASSIA_RELAY_CAP')
   assert.equal(parsed.providers.anthropic.models.length, 1)
 
   const model = parsed.providers.anthropic.models[0]
@@ -58,7 +58,7 @@ test('buildSandboxModelsJson overrides baseUrl only for built-in Claude models',
     providers: {
       anthropic: {
         baseUrl: 'http://127.0.0.1:8331',
-        apiKey: '$CASSIA_SESSION_ID',
+        apiKey: '$CASSIA_RELAY_CAP',
       },
     },
   })

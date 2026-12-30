@@ -18,6 +18,7 @@ cat > "$dir/local.cjs" <<'JS'
 const { Server } = require('node:net')
 const listen = Server.prototype.listen
 Server.prototype.listen = function (port, ...rest) {
+  if (typeof port === 'number' && rest[0] === undefined) rest[0] = '127.0.0.1'
   if (typeof port === 'number' && typeof rest[0] === 'function') rest.unshift('127.0.0.1')
   return listen.call(this, port, ...rest)
 }

@@ -3,11 +3,11 @@
  * 最小 ExtensionAPI mock 注册扩展，喂合成 tool_result，
  * 验证「真实事件 → 两阶段 notify 负载」全接线。
  * 模块级状态（wallStates/lastBlockedAt/sawReloginAttempt）跨用例持久，
- * 每个用例用唯一 URL 隔离；凭据文件用真实 home 路径造/删。
+ * 每个用例用唯一 URL 隔离；凭据文件用临时目录造/删。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import ext from '../../agent-runtime/pi-extension/browser-guard.js'
@@ -31,15 +31,17 @@ function mockPi() {
 
 const toolResult = (text: string) => ({ toolCallId: 't1', content: [{ type: 'text', text }] })
 const flush = () => new Promise((r) => setImmediate(r))
-const credPath = (host: string) => join(homedir(), '.cassia-vault', `${host}.env`)
-
 async function withCred(host: string, fn: () => void | Promise<void>) {
-  mkdirSync(join(homedir(), '.cassia-vault'), { recursive: true })
-  writeFileSync(credPath(host), 'LOGIN_USER=u\nLOGIN_PASS=p\n', { mode: 0o600 })
+  const dir = mkdtempSync(join(tmpdir(), 'cassia-bg-fixture-'))
+  const prev = process.env.CASSIA_VAULT_DIR
+  process.env.CASSIA_VAULT_DIR = dir
   try {
+    writeFileSync(join(dir, host + '.env'), 'LOGIN_USER=u\nLOGIN_PASS=p\n', {mode:0o600})
     await fn()
   } finally {
-    rmSync(credPath(host), { force: true })
+    if (prev == null) delete process.env.CASSIA_VAULT_DIR
+    else process.env.CASSIA_VAULT_DIR = prev
+    rmSync(dir, {recursive:true, force:true})
   }
 }
 

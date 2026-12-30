@@ -55,6 +55,7 @@ import { Translator } from './translate.js'
  *   {type:'console', data}  {type:'console_exit', code}
  */
 
+process.umask(0o077)
 const PORT = Number(process.env.PORT ?? 8330)
 const WORKSPACE_ROOT = process.env.WORKSPACE ?? process.cwd()
 /** 沙箱镜像里由 Dockerfile 注入 `/home/user`；本机开发未设时按 userId 落 WORKSPACE/shared/<userKey> */
@@ -98,6 +99,7 @@ interface PendingToolRpcEntry {
 }
 
 interface Agent {
+  relayCap?: string
   pi: PiClient
   translator: Translator
   clients: Set<WebSocket>
@@ -646,7 +648,10 @@ function spawnPi(sessionId: string, agent: Agent): void {
   if (existsSync(MCP_CONFIG)) extensions.push('builtin:mcp')
   if (TOOLS_ADJUST.includes('+codemode')) extensions.push('builtin:codemode')
 
+  // This capability expires with the Pi instance. It never carries a provider credential.
+  agent.relayCap = 'crly_' + randomBytes(32).toString('hex')
   const childEnv: Record<string, string> = {
+    CASSIA_RELAY_CAP: agent.relayCap,
     CASSIA_SESSION_ID: sessionId,
     CASSIA_APPROVAL_GATE: approvalEnabled ? '1' : '0',
     CASSIA_MEMORY_FILES: memoryEnabled ? '1' : '0',
@@ -1139,13 +1144,7 @@ logFlush.unref()
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({
-      ok: true,
-      workspace: WORKSPACE_ROOT,
-      sharedHome: SANDBOX_SHARED_HOME ?? null,
-      model: MODEL,
-      sessions: [...agents.keys()],
-    }))
+    res.end('{"ok":true}')
     return
   }
   res.writeHead(404).end()
@@ -1159,8 +1158,9 @@ const publicKey = process.env.CASSIA_RUNTIME_PUBLIC_KEY
 if ((publicKey && publicKey.asymmetricKeyType !== 'ed25519') ||
     (!publicKey && process.env.CASSIA_REQUIRE_SIGNATURE === '1')) throw new Error('Missing or invalid controller public key')
 
-const relay = modelServer(session => {
-  const agent = agents.get(session)
+const relay = modelServer(cap => {
+  if (!/^crly_[a-f0-9]{64}$/.test(cap)) return
+  const agent = [...agents.values()].find(a => a.relayCap === cap)
   if (!agent?.running || agent.disposed) return
   return [...agent.clients].reverse().find(ws => ws.readyState === ws.OPEN)
 })
@@ -1450,7 +1450,8 @@ wss.on('connection', (ws, req) => {
   })
 })
 
-server.listen(PORT, () => {
+// Development without a controller credential must stay local.
+server.listen(PORT, publicKey || process.env.RUNTIME_AUTH_TOKEN ? undefined : '127.0.0.1', () => {
   console.log(`agent-runtime on :${PORT}  workspace=${WORKSPACE_ROOT}  sharedHome=${SANDBOX_SHARED_HOME ?? '(local-per-user)'}  model=${MODEL}`)
 })
 

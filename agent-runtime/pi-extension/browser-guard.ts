@@ -5,7 +5,7 @@
  * 共享 home，后续任务天然亲和（Stage 1）。本扩展补齐 Muse Gemini 教训的
  * 另一半 —— agent 浏览时撞上登录墙的处理流水线（两阶段）：
  *
- *   1. 已保存登录优先：检测到登录墙时先查 ~/.cassia-vault/<host>.env
+ *   1. 已保存登录优先：检测到登录墙时先查 /tmp/cassia-vault/<host>.env
  *      （用户经保险箱 vault_inject 注入的 LOGIN_USER/LOGIN_PASS）。
  *      有凭据 → 通知「正在自动重登」，并在 promptSnippet 里引导 agent 跑
  *      relogin.cjs；观察后续 tool_result，确认重登被尝试。
@@ -15,7 +15,6 @@
  * 仅在 `CASSIA_BROWSER_GUARD !== '0'` 时启用（`BROWSER_GUARD=0` 一键回滚）。
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ExtensionAPI, ToolResultEvent } from '@earendil-works/pi-coding-agent'
 
@@ -75,8 +74,6 @@ function credPathsForHost(host: string): string[] {
     ...(envDir ? [join(envDir, `${host}.env`), join(envDir, host)] : []),
     join('/tmp/cassia-vault', `${host}.env`),
     join('/tmp/cassia-vault', host),
-    join(homedir(), '.cassia-vault', `${host}.env`),
-    join(homedir(), '.cassia-vault', host),
   ]
 }
 

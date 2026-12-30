@@ -48,8 +48,8 @@ export function sanitizeBaseUrlForLog(env: NodeJS.ProcessEnv = process.env): str
 /**
  * 为沙箱内 pi 生成 `~/.pi/agent/models.json`。
  *
- * Pi resolves CASSIA_SESSION_ID at request time. This value is not a
- * credential and has no authority outside an active controller turn.
+ * Pi resolves a per-instance relay capability at request time. The
+ * controller separately authorizes each active turn.
  */
 export function buildSandboxModelsJson(
   model: string,
@@ -63,7 +63,7 @@ export function buildSandboxModelsJson(
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid relay port')
   const config: Record<string, unknown> = {
     baseUrl: `http://127.0.0.1:${port}${prefix}`,
-    apiKey: '$CASSIA_SESSION_ID',
+    apiKey: '$CASSIA_RELAY_CAP',
   }
   if (provider === 'anthropic' && modelId && !modelId.startsWith('claude-')) {
     config.models = [

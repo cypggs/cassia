@@ -15,12 +15,13 @@ ExecStartPre=+/usr/sbin/nft -f /etc/cassia-sandbox/guard.nft
 # unprivileged desktop user (CapEff=0) can use Chromium's native userns sandbox.
 # Reap orphaned PTYs after background agents exit. Keep the PID budget bounded.
 ExecStart=/usr/bin/podman run --init --name cassia-desktop --replace --rm --pull=never \
-  --network=slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns=119.29.29.29 --http-proxy=false \
+  --network=slirp4netns:port_handler=slirp4netns,allow_host_loopback=false,enable_ipv6=false --dns=119.29.29.29 --http-proxy=false \
   -p 127.0.0.1:18330:8330 -p 127.0.0.1:49983:49983 -p 127.0.0.1:15901:5901 \
   --security-opt=no-new-privileges --cap-drop=all --cap-add=chown,setuid,setgid,dac_override,sys_chroot \
   --memory=3g --memory-swap=3g --cpus=2 --pids-limit=512 --read-only \
   --volume=cassia-home:/home/user --env=CASSIA_RUNTIME_PUBLIC_KEY --env=CASSIA_REQUIRE_SIGNATURE=1 --log-driver=none \
-  localhost/cassia-local:installed
+  --entrypoint=/bin/bash localhost/cassia-local:installed -c 'until test -f /run/cassia-isolated; do sleep .1; done; exec /opt/cassia-desktop/start-ags.sh'
+ExecStartPost=+/usr/bin/bash /etc/cassia-sandbox/isolate.sh
 # Wait for both listeners before starting the dependent socket server at boot.
 ExecStartPost=+/usr/bin/curl --noproxy '*' --retry 12 --retry-delay 1 --retry-all-errors -fs --max-time 3 -o /dev/null http://127.0.0.1:18330/healthz
 ExecStartPost=+/usr/bin/curl --noproxy '*' --retry 12 --retry-delay 1 --retry-all-errors -fs --max-time 3 -o /dev/null http://127.0.0.1:49983/health

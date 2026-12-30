@@ -33,6 +33,10 @@ rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonSocket" "$PROFILE_DIR/
 SANDBOX_FLAGS=()
 if [[ "${CASSIA_CHROMIUM_NO_SANDBOX:-0}" == "1" ]] \
    || ! unshare -Ur --pid --fork --net chroot / true >/dev/null 2>&1; then
+  if [[ -f /run/cassia-isolated ]]; then
+    echo "[chromium] refusing unsandboxed local desktop" >&2
+    exit 1
+  fi
   echo "[chromium] native userns sandbox unavailable; falling back to --no-sandbox" >&2
   SANDBOX_FLAGS=(--no-sandbox --test-type)
 else
@@ -43,6 +47,8 @@ exec /usr/bin/chromium \
   "${SANDBOX_FLAGS[@]}" \
   --disable-dev-shm-usage \
   --disable-gpu \
+  --disable-extensions \
+  --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port=9222 \
   --user-data-dir=/home/user/.chromium \
   --window-position=0,0 \

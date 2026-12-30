@@ -29,7 +29,7 @@
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { createBashTool, type BashOperations } from '@earendil-works/pi-coding-agent'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as pty from 'node-pty'
@@ -81,12 +81,14 @@ export class PersistentShell implements BashOperations {
   private contentStarted = true
   private queue: Promise<unknown> = Promise.resolve()
   /** 命令脚本的投递目录（见文件头「文件投递」） */
-  private readonly scriptDir = join(tmpdir(), `pi-shell-${process.pid}`)
+  private readonly scriptDir = mkdtempSync(join(tmpdir(), `pi-shell-${process.pid}-`))
 
   constructor(private readonly cwd: string) {}
 
   private ensureTerm(): pty.IPty {
     if (this.term) return this.term
+    const env = { ...process.env }
+    delete env.CASSIA_RELAY_CAP
     const term = pty.spawn('/bin/bash', ['--norc', '-i'], {
       name: 'xterm-256color',
       cols: 220,
@@ -94,7 +96,7 @@ export class PersistentShell implements BashOperations {
       cwd: this.cwd,
       // Agent commands have a PTY but nobody to acknowledge a pager prompt.
       // Keep the interactive console independent of this tool-only setting.
-      env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' },
+      env: { ...env, GIT_PAGER: 'cat', PAGER: 'cat' },
     })
     term.onData((d) => this.onPtyData(d))
     term.onExit(({ exitCode }) => {
@@ -223,7 +225,6 @@ export class PersistentShell implements BashOperations {
     // heredoc 提前执行会产生多个完成标记（见文件头）。
     // 脚本第一行把序号变量拨到自己的序号：命令结束（或被 Ctrl-C 打断）时
     // PROMPT_COMMAND 展开的序号就是这条命令的，各命令的标记不会错位。
-    mkdirSync(this.scriptDir, { recursive: true })
     const seq = ++this.seq
     const script = join(this.scriptDir, `cmd-${seq}.sh`)
 

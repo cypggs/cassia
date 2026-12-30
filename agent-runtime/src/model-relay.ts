@@ -40,9 +40,8 @@ export function disconnectModel(ws: WebSocket) {
   }
 }
 
-/** Pi resolves its non-secret session id from models.json. This is a routing
- * label only. The controller decides whether an authorized turn is running. */
-export function modelServer(lookup: (session: string) => WebSocket | undefined) {
+/** Resolve a per-Pi capability before reading any request body. */
+export function modelServer(lookup: (capability: string) => WebSocket | undefined) {
   return createServer(async (req, res) => {
     if (req.method !== 'POST' || req.headers.origin || !/^application\/json\b/i.test(req.headers['content-type'] || '')) {
       fail(res, 403)
@@ -61,7 +60,7 @@ export function modelServer(lookup: (session: string) => WebSocket | undefined) 
         if (bytes > MAX_BYTES) { fail(res, 413); return }
         chunks.push(chunk)
       }
-      if (pending.size >= 32 || ws.readyState !== ws.OPEN) { fail(res, 503); return }
+      if (pending.size >= 32 || ws.readyState !== ws.OPEN || typeof label !== 'string' || lookup(label) !== ws) { fail(res, 503); return }
       const timer = setTimeout(() => res.destroy(), 610_000)
       pending.set(id, { ws, res, timer })
       res.once('close', () => {

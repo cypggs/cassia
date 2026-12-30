@@ -4,7 +4,7 @@
  *
  * 用法: node /opt/cassia-desktop/bin/relogin.cjs <url>
  *
- * 约定：凭据文件 ~/.cassia-vault/<host>.env（host = URL 域名，如 github.com），
+ * 约定：凭据文件 /tmp/cassia-vault/<host>.env（host = URL 域名，如 github.com），
  * 由用户存入保险箱后经 vault_inject 注入，内容为 KEY=VALUE 行：
  *   LOGIN_USER=you@example.com
  *   LOGIN_PASS=your-password
@@ -21,10 +21,8 @@
 'use strict'
 
 const { readFileSync } = require('node:fs')
-const { homedir } = require('node:os')
 const { join } = require('node:path')
 const { createRequire } = require('node:module')
-const { execSync } = require('node:child_process')
 
 async function main() {
   const url = process.argv[2]
@@ -36,10 +34,12 @@ async function main() {
   try {
     target = new URL(url)
   } catch {
-    console.error(`URL 不合法: ${url}`)
+    console.error("URL 不合法")
     process.exit(64)
   }
   const host = target.hostname
+  if (target.protocol !== 'https:' || target.port || target.username || target.password ||
+      !/^[a-z0-9-]+(?:[.][a-z0-9-]+)*$/i.test(host)) throw new Error('Untrusted credential origin')
 
   let creds = {}
   const envDir = process.env.CASSIA_VAULT_DIR
@@ -47,8 +47,6 @@ async function main() {
     ...(envDir ? [join(envDir, `${host}.env`), join(envDir, host)] : []),
     join('/tmp/cassia-vault', `${host}.env`),
     join('/tmp/cassia-vault', host),
-    join(homedir(), '.cassia-vault', `${host}.env`),
-    join(homedir(), '.cassia-vault', host),
   ]
   let credPath = candidates[0]
   let raw = null
@@ -81,22 +79,15 @@ async function main() {
 
   // playwright-core 全局安装（镜像内），用 createRequire + 全局路径解析
   const req = createRequire(__filename)
-  let root = null
-  try {
-    root = execSync('npm root -g').toString().trim()
-  } catch { /* 退回默认解析 */ }
-  let playwrightPath = 'playwright-core'
-  try {
-    playwrightPath = req.resolve('playwright-core', root ? { paths: [root] } : undefined)
-  } catch { /* 镜像内应有全局安装；解析失败让 import 报错暴露真因 */ }
+  const playwrightPath = req.resolve('playwright-core', {paths:['/usr/local/lib/node_modules']})
   const { chromium } = await import(playwrightPath)
 
   const browser = await chromium.connectOverCDP('http://localhost:9222')
   try {
     const ctx = browser.contexts()[0]
-    let page = ctx.pages().find((p) => p.url().startsWith(target.origin)) ?? ctx.pages()[0]
+    let page = ctx.pages().find((p) => p.url().split('/',3).join('/') === target.origin) ?? ctx.pages()[0]
     if (!page) page = await ctx.newPage()
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {})
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 })
     await page.waitForTimeout(1500)
 
     const hasVisiblePassword = () =>
@@ -110,10 +101,13 @@ async function main() {
       return
     }
 
+    if (new URL(page.url()).origin !== target.origin) throw new Error('Origin changed')
     const filled = await page.evaluate(
-      ([user, pass]) => {
+      ([user, pass, origin]) => {
+        if (location.origin !== origin) throw new Error('Origin changed')
         const pwd = [...document.querySelectorAll('input[type=password]')].find((el) => el.offsetParent !== null)
         if (!pwd) return false
+        if (pwd.form && new URL(pwd.form.action).origin !== origin) throw new Error('Form origin changed')
         const scope = pwd.form ?? pwd.closest('form') ?? document
         // 最简确定性策略：表单内第一个可见的非密码输入框当作用户名框
         const userEl = [...scope.querySelectorAll('input')].find(
@@ -132,13 +126,14 @@ async function main() {
         }
         return true
       },
-      [creds.LOGIN_USER, creds.LOGIN_PASS],
+      [creds.LOGIN_USER, creds.LOGIN_PASS, target.origin],
     )
     if (!filled) {
       console.log(JSON.stringify({ ok: true, relogin: 'not_needed', note: '提交前密码框已消失' }))
       return
     }
 
+    if (new URL(page.url()).origin !== target.origin) throw new Error('Origin changed')
     await page.keyboard.press('Enter')
     await page.waitForTimeout(3_000)
 
@@ -155,11 +150,11 @@ async function main() {
     const title = await page.title().catch(() => '')
     console.log(JSON.stringify({ ok: true, relogin: 'success', title }))
   } finally {
-    await browser.disconnect().catch(() => {})
+    await browser.close().catch(() => {})
   }
 }
 
 main().catch((e) => {
-  console.error(JSON.stringify({ ok: false, reason: 'script_error', note: e instanceof Error ? e.message : String(e) }))
+  console.error(JSON.stringify({ ok: false, reason: 'script_error', note: '无法安全完成重登，请手动接管' }))
   process.exit(1)
 })

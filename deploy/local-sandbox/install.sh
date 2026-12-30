@@ -46,6 +46,7 @@ install -d -m 700 "$dir"
 umask 077
 podman_sbx run --init --rm --network=none --entrypoint /usr/bin/test localhost/cassia-local:installed -f /opt/cassia/runtime/model-relay.js
 bash ./prepare-verifier.sh
+install -m 700 isolate.sh "$dir/isolate.sh"
 sed -e "s/@UID@/$uid/g" -e "s/@APP_UID@/$app_uid/g" guard.nft > "$dir/guard.nft"
 nft -c -f "$dir/guard.nft"
 sed "s/@UID@/$uid/g" cassia-sandbox.service > /etc/systemd/system/cassia-sandbox.service
