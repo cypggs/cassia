@@ -225,7 +225,7 @@ log '安装系统依赖…'
 apt-get update -qq
 base_pkgs=(git curl ca-certificates openssl python3 gnupg)
 if [[ $SANDBOX_PROVIDER == local ]]; then
-  apt-get install -y "${base_pkgs[@]}" podman uidmap slirp4netns nftables
+  apt-get install -y "${base_pkgs[@]}" podman catatonit uidmap slirp4netns nftables
   apt-get install -y fuse-overlayfs crun >/dev/null 2>&1 || true
 else
   apt-get install -y "${base_pkgs[@]}"
