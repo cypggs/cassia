@@ -82,6 +82,13 @@ type Turn = {
   modelStep?: Step
   assembledAt?: number
 }
+function readSummary(value: unknown): TraceRow {
+  const row: TraceRow = JSON.parse(String(value))
+  // Older collectors grouped a missing terminal event with execution failures.
+  if (row.state === 'interrupted') row.issues = row.issues.map(i => i === 'failed' ? 'interrupted' : i)
+  return row
+}
+
 function add(t: Turn, s: Step, key?: string) {
   if (t.data.steps.length >= MAX_STEPS) {
     t.data.dropped++
@@ -383,7 +390,7 @@ export class Insights {
     const row = overview(r)
     if (row.state === 'live') {
       row.state = 'interrupted'
-      row.issues = ['failed']
+      row.issues = ['interrupted']
     }
     this.db
       .prepare('INSERT OR REPLACE INTO traces VALUES (?,?,?,?,?,?)')
@@ -410,7 +417,7 @@ export class Insights {
       ' ORDER BY start DESC LIMIT 2000'
     const rows = this.db.prepare(sql).all(owner, since, ...(session ? [session] : []))
     return rows.map(({ summary }) => {
-      const r: TraceRow = JSON.parse(String(summary))
+      const r = readSummary(summary)
       const t = this.active.get(r.session)
       return t?.owner === owner && t.data.id === r.id ? overview(snapshot(t, this.clock())) : r
     })
@@ -422,7 +429,7 @@ export class Insights {
       .prepare('SELECT summary,steps FROM traces WHERE owner=? AND id=? AND start>=?')
       .get(owner, id, this.clock() - 30 * DAY)
     if (!row) return
-    const r: TraceRow = JSON.parse(String(row.summary))
+    const r = readSummary(row.summary)
     const t = this.active.get(r.session)
     return t?.owner === owner && t.data.id === id
       ? snapshot(t, this.clock())

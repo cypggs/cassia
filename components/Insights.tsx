@@ -67,7 +67,8 @@ function useLabels() {
     ok: '完成',
   }
   const tips: Record<Issue, string> = {
-    failed: l('失败或记录中断，检查最后一步和服务状态', 'Failed or interrupted. Inspect the last step.'),
+    failed: l('执行失败，检查最后一步和服务状态', 'Execution failed. Inspect the last step.'),
+    interrupted: l('记录中断，执行结果未知，请核对原任务', 'Trace interrupted. Check the original task for its outcome.'),
     empty: l('结束时没有可见答复，核实交付物', 'No visible answer. Check deliverables.'),
     rejected: l('验收未通过，复查交付标准', 'Rejected. Review acceptance criteria.'),
     repeat: l('相同工具参数重复出现，检查能否复用结果', 'Repeated arguments. Consider reusing results.'),

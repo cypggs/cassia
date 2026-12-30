@@ -16,6 +16,7 @@ export type Step = {
   reasoningMs?: number
 }
 export type Issue =
+  | 'interrupted'
   | 'failed'
   | 'empty'
   | 'repeat'
@@ -102,7 +103,7 @@ export function partition(steps: Step[], ms: number) {
 
 export function findings(r: TraceRow, steps: Step[]) {
   const issues: Issue[] = []
-  if (r.state === 'failed' || r.state === 'interrupted') issues.push('failed')
+  if (r.state === 'failed' || r.state === 'interrupted') issues.push(r.state)
   if (r.verdict === 'fail') issues.push('rejected')
   if (r.state === 'ended' && r.firstText == null && (r.source === 'side' || r.source === 'main'))
     issues.push('empty')
@@ -148,7 +149,8 @@ export function stats(rows: TraceRow[]) {
     n: done.length,
     live: rows.length - done.length,
     ended: done.filter((r) => r.state === 'ended').length,
-    failed: done.filter((r) => ['failed', 'interrupted'].includes(r.state)).length,
+    failed: done.filter((r) => r.state === 'failed').length,
+    interrupted: done.filter((r) => r.state === 'interrupted').length,
     judged: judged.length,
     passed: judged.filter((r) => r.verdict === 'pass').length,
     durationN: durations.length,

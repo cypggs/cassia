@@ -142,6 +142,10 @@ test('disk storage distinguishes crashes, expiration, version cohorts and active
       all.rows.map((r) => r.state),
       ['ended', 'interrupted'],
     )
+    const summary = stats(all.rows)
+    assert.equal(summary.interrupted, 1)
+    assert.equal(summary.failed, 0)
+    assert.deepEqual(all.rows[1].issues, ['interrupted'])
     assert.equal(compare(all.rows).releases.length, 2)
     now += 31 * 86400000
     const old = second.request('a', { op: 'list' })
