@@ -815,14 +815,18 @@ function Replay({
   const detailInput = okDetail?.input ? okDetail.input : undefined
   const detailOutput = okDetail?.output ? okDetail.output : undefined
   const detailNote =
-    okDetail?.note === 'visible'
-      ? l(
-          '本次新增的可见内容，省略系统提示和私有推理。',
-          'Visible changes only. System prompts and private reasoning are omitted.',
-        )
-      : okDetail?.note === 'legacy'
-        ? l('按时间与工具匹配的历史记录。', 'Historical match by time and tool.')
-        : undefined
+    okDetail?.note === 'privateLegacy'
+      ? l('历史匹配。已隐藏敏感内容。', 'Historical match. Sensitive content hidden.')
+      : okDetail?.note === 'private'
+        ? l('已隐藏敏感内容。', 'Sensitive content hidden.')
+        : okDetail?.note === 'visible'
+          ? l(
+              '本次新增的可见内容，省略系统提示和私有推理。',
+              'Visible changes only. System prompts and private reasoning are omitted.',
+            )
+          : okDetail?.note === 'legacy'
+            ? l('按时间与工具匹配的历史记录。', 'Historical match by time and tool.')
+            : undefined
   const firstWait = longest?.firstByte == null ? 0 : longest.firstByte - longest.at
   const advice =
     major === 'model'

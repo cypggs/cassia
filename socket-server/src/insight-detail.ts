@@ -23,7 +23,12 @@ function mask(text: string) {
     .replace(/\b(?:crly_|sk-|gh[pousr]_|e2b_|ark_|AKIA)[\w*-]{6,}/g, '[redacted]')
 }
 
+function vaultCall(e: ToolUsedEvent) {
+  return !!e.detail && 'other' in e.detail && /^vault_/i.test(e.detail.other.action)
+}
+
 function callDetail(events: ToolUsedEvent[]) {
+  if (events.some(vaultCall)) return { input: '[redacted]', output: '[redacted]' }
   const first = events[0],
     last = events.at(-1)!
   const d = last.detail
@@ -106,7 +111,9 @@ export async function projectStep(
         ('terminal' in d
           ? 'bash'
           : 'other' in d
-            ? d.other.action
+            ? vaultCall(a)
+              ? 'other'
+              : d.other.action
             : 'textEditor' in d
               ? { view: 'read', create: 'write', edit: 'edit' }[d.textEditor.action]
               : 'browser')
@@ -150,6 +157,9 @@ export async function projectStep(
   if (isCall(step.lane)) {
     const events = await calls(index)
     if (events.length) {
+      if (events.some(vaultCall)) {
+        return { note: result.note === 'legacy' ? 'privateLegacy' : 'private', output: events.at(-1)!.status }
+      }
       const v = callDetail(events)
       add(input, v.input)
       add(output, v.output || events.at(-1)?.status)
@@ -248,6 +258,8 @@ export async function projectStep(
   const a = mask(input.join('\n\n')),
     b = a === '[redacted]' ? '[redacted]' : mask(output.join('\n\n'))
   if (a.length > MAX || b.length > MAX) result.truncated = true
+  if (a === '[redacted]' || b === '[redacted]')
+    result.note = result.note === 'legacy' ? 'privateLegacy' : 'private'
   if (a) result.input = a.slice(0, MAX)
   if (b) result.output = b.slice(0, MAX)
   return result

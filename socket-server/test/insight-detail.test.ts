@@ -106,3 +106,45 @@ test('bounded inspector redacts secrets and stops at oversized events', async ()
     await store.close()
   }
 })
+
+test('vault content stays out of step and model projections including legacy matches', async () => {
+  const store = new SqliteStore(':memory:')
+  const sid = (await store.createSession()).id
+  let time = 100
+  const x = new Insights(':memory:', 'mock', 'build', 'dev', true, () => time)
+  try {
+    x.begin('owner', sid, 'side')
+    x.inference(sid, { phase: 'start', id: 'first', messages: 1 })
+    for (const done of [false, true]) {
+      const e = delta(done ? 'finish' : 'start', 'vault', '', done)
+      e.tool = 'other'
+      e.detail = {
+        other: {
+          action: 'vault_inject',
+          payload: { args: { name: 'private-fixture' }, output: 'private-fixture' },
+        },
+      }
+      e.timestamp = ++time
+      await store.append(sid, e)
+      x.observe(sid, e)
+    }
+    x.inference(sid, { phase: 'start', id: 'next', messages: 2 })
+    x.finish(sid, 'ended')
+    const list = x.request('owner', { op: 'list' })
+    assert.ok(list.ok && list.rows)
+    for (const i of [1, 2, 3]) {
+      const step = x.step('owner', list.rows[0].id, i)!
+      for (const refs of [step.refs, step.refs.map(() => [])]) {
+        const v = await projectStep(store, { ...step, refs })
+        assert.doesNotMatch(JSON.stringify(v), /private-fixture/)
+        if (i === 2) {
+          assert.equal(v.output, 'success')
+          assert.match(v.note!, /^private/)
+        }
+      }
+    }
+  } finally {
+    x.dispose()
+    await store.close()
+  }
+})
