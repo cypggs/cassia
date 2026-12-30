@@ -183,7 +183,9 @@ export class Insights {
       }
     }
   }
-  private enabled(owner: string) {
+  onSample?: () => void
+
+  enabled(owner: string) {
     return this.prefs.get(owner) ?? this.initial
   }
 
@@ -235,6 +237,16 @@ export class Insights {
 
   measuring(sid: string) {
     return this.active.has(sid)
+  }
+
+  policy(sid:string,version:string,at:number){
+    const t=this.active.get(sid)
+    if(!t)return
+    close(t,'sandbox',at-t.data.start)
+    t.data.policy=version
+    t.data.model='—'
+    t.data.sandbox='QuickJS · WASM'
+    t.data.usage={input:0,output:0,read:0,write:0,usd:0}
   }
 
   ready(sid: string) {
@@ -395,6 +407,9 @@ export class Insights {
     t.data.state = state
     for (const key of t.open.keys()) close(t, key, now - t.data.start, 'cut')
     this.safe(() => this.save(t, now))
+    const r=t.data
+    if(this.onSample && state==='ended' && r.source==='side' && !r.policy && r.tools===1 &&
+      r.steps.some(s=>s.name==='cassia_insights')) this.onSample()
   }
 
   private save(t: Turn, now: number) {

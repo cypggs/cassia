@@ -26,8 +26,20 @@ test "$(git rev-parse "$rev:deploy")" = 52799a775cdbdeaf267607ff1a9dec9652b06805
 test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
 test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
+# Promote the previously transitive WASM engine without changing any installed dependency.
+test "$(git rev-parse "$rev:socket-server/package.json")" = b0820df938c400c3bb9bfd28cb7f8d84dc1e22e5
+test "$(git rev-parse "$rev:pnpm-lock.yaml")" = 1915fc73dba41006f3bc9c3435341ad906aec535
+quickjs="$base/node_modules/.pnpm/quickjs-wasi@3.6.2/node_modules/quickjs-wasi"
+(cd "$quickjs" && sha256sum -c -) <<'QUICKJS'
+d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9  quickjs.wasm
+9662299693f6ddd8d56d6e2f91b4bd2202e2cfebe06e834bf9a2b16fa15c4e08  dist/extensions.js
+91fcfc11e7f7372f3aee8d4373c0d4f969baac5cd12648663971550054217ae8  dist/index.js
+14dd0021bd1ba1f786a9833abd01b89c90a4175959d3b37b4d3bb62027a0b38d  dist/version.js
+79af15cf5158d181d11021158abb22541fd6d35beca569652317859819960eac  dist/wasi-shim.js
+efa1d0d3b440dd7a31f55690d414f9c7f59e6a15395075efee884454c86715c2  package.json
+QUICKJS
 # The sandbox image is released independently. Check the running artifacts too.
 test "$(git rev-parse "$rev:agent-runtime/src")" = 1e407c3688a5bc6973355fbf988f453637b0d367
 test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a7991392d5eff35bf19a19de38253ffafe16ddb2
@@ -63,6 +75,10 @@ if [[ ! -d $release ]]; then
   done
 fi
 cd "$release"
+if [[ ! -e socket-server/node_modules/quickjs-wasi ]]; then
+  ln -s "$quickjs" socket-server/node_modules/quickjs-wasi
+fi
+test "$(realpath socket-server/node_modules/quickjs-wasi)" = "$quickjs"
 test "$(git rev-parse HEAD)" = "$rev"
 test -z "$(git status --porcelain -- . ':!node_modules' ':!socket-server/node_modules' ':!socket-server/.workspace')"
 test "$(readlink socket-server/.workspace)" = "$base/socket-server/.workspace"
@@ -75,7 +91,7 @@ web_overlay=/etc/systemd/system/cassia-web.service.d/80-evolution.conf
 web_base=$(systemctl show cassia-web -p WorkingDirectory --value)
 web_rev=$(git -C "$web_base" rev-parse HEAD)
 web_changed=0
-if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts shared/src/schedules.ts; then
+if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts shared/src/learning.ts shared/src/schedules.ts; then
   web_changed=1
   git merge-base --is-ancestor "$web_rev" "$rev"
   export NEXT_PUBLIC_SOCKET_URL=https://cassiatest.cypggs.com
@@ -131,6 +147,7 @@ ExecStart=
 ExecStart=/usr/bin/node --import tsx src/index.ts
 Environment=CASSIA_EVOLUTION_DIR=$root/signals
 Environment=CASSIA_RELEASE=$rev
+Environment=CASSIA_LEARNING_DAILY=6
 Environment=SCHEDULER_TICK_MS=1000
 CONFIG
 trap rollback EXIT

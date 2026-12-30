@@ -16,6 +16,7 @@ import {
   type Issue,
 } from '../shared/src/insights'
 import { useI18n } from '@/lib/i18n'
+import Learning from './Learning'
 import './insights.css'
 
 const ms = (n?: number | null) => (n == null ? '—' : n < 1000 ? n + ' ms' : (n / 1000).toFixed(2) + ' s')
@@ -206,8 +207,9 @@ type Props = {
   sessions: SessionSummary[]
   onOpen: (id: string, event?: string) => void
   back: () => void
+  learning?: boolean
 }
-export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
+export default function Insights({ getSocket, sessions, onOpen, back, learning }: Props) {
   const { l, word, tips } = useLabels()
   const [rows, setRows] = useState<TraceRow[]>([])
   const [enabled, setEnabled] = useState<boolean>()
@@ -218,7 +220,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const [trace, setTrace] = useState<InsightTrace>()
   const [error, setError] = useState(false)
   const [limit, setLimit] = useState(30)
-  const [tab, setTab] = useState(false)
+  const [tab, setTab] = useState<'overview' | 'compare' | 'learning'>('overview')
   const [daily, setDaily] = useState(false)
   const [highlight, setHighlight] = useState<number>()
   const seq = useRef(0)
@@ -338,6 +340,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
         : l('已计量 ', 'Metered ') + s.metered + '/' + s.n + l(' · 费用未知', ' · Price unknown'),
     ],
   ]
+  const view = learning && tab === 'learning' ? 'learning' : tab === 'compare' ? 'compare' : 'overview'
   return (
     <div className="ci">
       <header>
@@ -400,14 +403,21 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
             )
           ) : (
             <>
-              <div className="ci-line ci-filters">
-                <button className={!tab ? 'pick' : ''} onClick={() => setTab(false)}>
+              <div className={'ci-line ci-filters' + (learning ? ' ci-filters-learn' : '')}>
+                <button className={view === 'overview' ? 'pick' : ''} onClick={() => setTab('overview')}>
                   {l('执行概览', 'Overview')}
                 </button>
-                <button className={tab ? 'pick' : ''} onClick={() => setTab(true)}>
+                <button className={view === 'compare' ? 'pick' : ''} onClick={() => setTab('compare')}>
                   {l('对照评估', 'Compare')}
                 </button>
+                {learning && (
+                  <button className={view === 'learning' ? 'pick' : ''} onClick={() => setTab('learning')}>
+                    {l('学习', 'Learning')}
+                  </button>
+                )}
                 <div className="ci-push" />
+                {view !== 'learning' && (
+                <>
                 <select
                   aria-label={l('会话', 'Session')}
                   value={sid}
@@ -438,7 +448,19 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                     </option>
                   ))}
                 </select>
+                </>
+                )}
               </div>
+              {view === 'learning' ? (
+                <Learning
+                  getSocket={getSocket}
+                  recording={enabled}
+                  onEnableRecording={async () => {
+                    if (await ask({ op: 'enable', enabled: true })) void refresh()
+                  }}
+                />
+              ) : (
+              <>
               {enabled === false && (
                 <p className="ci-note">
                   {l(
@@ -458,7 +480,7 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                         )
                       : l('开启采集，了解一次任务如何完成。', 'Enable recording to see how tasks run.')}
                 </div>
-              ) : tab ? (
+              ) : view === 'compare' ? (
                 <>
                   <h3>{l('对照组与实验组', 'Control and treatment')}</h3>
                   <p>
@@ -710,6 +732,8 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
               </footer>
             </>
           )}
+              </>
+              )}
         </main>
       </div>
     </div>
@@ -972,7 +996,7 @@ function Replay({
       <div className="ci-line">
         <span data-state={r.state}>{word(r.state)}</span>
         <small>
-          {time(r.start)} · {r.model} · {r.version.slice(0, 9)} · {r.sandbox}
+          {time(r.start)} · {r.policy ? l('已学习策略 ', 'Learned policy ') + r.policy.slice(0,10) : r.model} · {r.version.slice(0, 9)} · {r.sandbox}
         </small>
         {r.event && <button onClick={open}>{l('定位对话', 'Open turn')} ↗</button>}
       </div>

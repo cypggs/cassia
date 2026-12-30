@@ -36,6 +36,7 @@ export type TraceRow = {
   event?: string
   source: 'main' | 'side' | 'schedule' | 'space'
   version: string
+  policy?: string
   model: string
   sandbox: string
   start: number

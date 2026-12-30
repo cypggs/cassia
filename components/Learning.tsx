@@ -1,0 +1,519 @@
+'use client'
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Socket } from 'socket.io-client'
+import type { LearningState, Trial } from '../shared/src/learning'
+import { useI18n } from '@/lib/i18n'
+
+type Op =
+  | { op: 'state' }
+  | { op: 'configure'; enabled?: boolean; limit?: number }
+  | { op: 'run' }
+  | { op: 'rollback' }
+type Reply = { ok: true; state: LearningState } | { ok: false }
+
+const ms = (n?: number) => (n == null ? '—' : n < 1000 ? Math.round(n) + ' ms' : (n / 1000).toFixed(2) + ' s')
+const num = (n?: number) => (n == null ? '—' : n.toLocaleString())
+const cost = (n: number) => '$' + Number(n.toPrecision(4))
+const kb = (n: number) => (n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB')
+const ratio = (a: number, b: number) => (b ? a + ' / ' + b : '—')
+const share = (a: number, b: number) => (b ? ((a * 100) / b).toFixed(a > 0 && a * 10 < b ? 2 : 1) + '%' : '—')
+const time = (n: number) =>
+  new Date(n).toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+
+const REASONS: Record<string, [string, string]> = {
+  passed: ['通过开发与独立验证', 'Passed dev and independent validation'],
+  invalid: ['策略无效或不符合约束', 'Invalid strategy or violates constraints'],
+  dev: ['未通过开发集检验', 'Did not pass development set'],
+  blind: ['未通过独立盲测', 'Failed independent blind test'],
+  regression: ['相对基线出现回退', 'Regressed against baseline'],
+  duplicate: ['与已有策略重复', 'Duplicate of an existing strategy'],
+  provider: ['模型服务异常，可稍后重试', 'Model provider error, retry later'],
+  interrupted: ['运行中断，未完成验证', 'Interrupted before completion'],
+  budget: ['达到每日请求或预算上限', 'Reached daily request or budget cap'],
+  insufficient: ['同类历史样本不足', 'Not enough matching history samples'],
+  unchanged: ['策略无实质变化', 'No effective change from current'],
+  disabled: ['学习已关停，未执行或已撤回', 'Learning disabled or stopped'],
+}
+const STATUS: Record<Trial['status'], [string, string]> = {
+  active: ['生效中', 'Active'],
+  rejected: ['未通过', 'Rejected'],
+  retired: ['已退役', 'Retired'],
+  withdrawn: ['已撤回', 'Withdrawn'],
+  error: ['出错', 'Error'],
+}
+const Metric = ({ k, v, d }: { k: string; v: string; d: string }) => (
+  <div>
+    <small>{k}</small>
+    <b>{v}</b>
+    <small>{d}</small>
+  </div>
+)
+
+export default function Learning({
+  getSocket,
+  recording,
+  onEnableRecording,
+}: {
+  getSocket: () => Socket | null
+  recording?: boolean
+  onEnableRecording?: () => Promise<void>
+}) {
+  const { lang } = useI18n()
+  const l = useCallback((zh: string, en: string) => (lang === 'zh' ? zh : en), [lang])
+  const reasonText = (code?: string) =>
+    code ? (Object.hasOwn(REASONS, code) ? l(REASONS[code][0], REASONS[code][1]) : code) : '—'
+  const access = useRef('')
+  const [unlock, setUnlock] = useState(false)
+  const [state, setState] = useState<LearningState>()
+  const [error, setError] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [limitDraft, setLimitDraft] = useState('')
+  const seq = useRef(0)
+  const busyRef = useRef(false)
+  const pollRef = useRef(false)
+  const retryOp = useRef<Op>({ op: 'state' })
+
+  const send = useCallback(
+    async (p: Op, quiet = false): Promise<boolean> => {
+      if (quiet ? busyRef.current || pollRef.current : busyRef.current) return false
+      if (quiet) pollRef.current = true
+      else {
+        busyRef.current = true
+        setBusy(true)
+      }
+      const req = ++seq.current
+      try {
+        const sock = getSocket()
+        if (!sock) throw new Error('offline')
+        const res = (await sock.timeout(8000).emitWithAck('learning', { ...p, key: access.current })) as
+          | Reply
+          | undefined
+        if (req !== seq.current) return false
+        if (!res || res.ok !== true || !res.state) {
+          retryOp.current = p
+          setError(true)
+          return false
+        }
+        if (res.state.manage) setUnlock(false)
+        setState(res.state)
+        setError(false)
+        return true
+      } catch {
+        if (req === seq.current && !quiet) {
+          retryOp.current = p
+          setError(true)
+        }
+        return false
+      } finally {
+        if (quiet) pollRef.current = false
+        else {
+          busyRef.current = false
+          setBusy(false)
+        }
+      }
+    },
+    [getSocket],
+  )
+
+  useEffect(() => {
+    void send({ op: 'state' })
+    return () => {
+      seq.current++
+    }
+  }, [send])
+
+  const running = !!state?.running
+  useEffect(() => {
+    if (!running) return
+    const tick = () => {
+      if (!document.hidden) void send({ op: 'state' }, true)
+    }
+    const timer = setInterval(tick, 3000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', tick)
+    }
+  }, [running, send])
+
+  const limit = state?.limit
+  useEffect(() => {
+    if (limit != null) setLimitDraft(String(limit))
+  }, [limit])
+  const commitLimit = () => {
+    if (!state || busy) return
+    const max = Math.max(1, state.cap)
+    const raw = Number(limitDraft)
+    const next = Number.isFinite(raw) ? Math.min(max, Math.max(1, Math.round(raw))) : state.limit
+    setLimitDraft(String(next))
+    if (next !== state.limit) void send({ op: 'configure', limit: next })
+  }
+
+  if (!state) {
+    return (
+      <div className="ci-empty">
+        {error ? (
+          <>
+            <p role="alert">
+              {l(
+                '学习状态加载失败，请检查连接后重试。',
+                'Failed to load learning state. Check connection and retry.',
+              )}
+            </p>
+            <button disabled={busy} onClick={() => void send({ op: 'state' })}>
+              {l('重试', 'Retry')}
+            </button>
+          </>
+        ) : (
+          l('正在加载学习状态…', 'Loading learning state…')
+        )}
+      </div>
+    )
+  }
+
+  const activeTrial = state.trials.find((t) => t.status === 'active')
+  const cap = Math.max(1, state.cap)
+  const heads = [
+    l('版本', 'Version'),
+    l('状态与原因', 'Status & reason'),
+    l('开发集', 'Dev'),
+    l('独立盲测', 'Blind test'),
+    l('体积', 'Size'),
+    l('复用 / 回退', 'Hits / fallback'),
+    l('耗时', 'Elapsed'),
+  ]
+  const h = state.history
+  return (
+    <div className="ci-learning">
+      {error && (
+        <p role="alert" className="ci-note">
+          {l('学习请求失败或超时。', 'Learning request failed or timed out.')}{' '}
+          <button disabled={busy} onClick={() => void send(retryOp.current)}>
+            {l('重试', 'Retry')}
+          </button>{' '}
+          <button disabled={busy} onClick={() => void send({ op: 'state' })}>
+            {l('刷新状态', 'Refresh state')}
+          </button>
+        </p>
+      )}
+      {state.lastError && (
+        <p className="ci-note">
+          <b>{l('最近错误', 'Last error')}</b> · {reasonText(state.lastError)}
+        </p>
+      )}
+      <div className="ci-line ci-lhead">
+        <h3>{l('一次查完统计数字', 'Read metrics in one call')}</h3>
+        <div className="ci-push" />
+        <button disabled={busy} onClick={() => void send({ op: 'state' })}>
+          {l('刷新', 'Refresh')}
+        </button>
+        {!state.manage && <button onClick={() => setUnlock(!unlock)}>{l('管理', 'Manage')}</button>}
+      </div>
+      {unlock && (
+        <form
+          className="ci-line ci-lkey"
+          onSubmit={(e) => {
+            e.preventDefault()
+            access.current = String(new FormData(e.currentTarget).get('key') ?? '').trim()
+            e.currentTarget.reset()
+            void send({ op: 'state' })
+          }}
+        >
+          <input
+            required
+            type="password"
+            autoComplete="off"
+            maxLength={128}
+            name="key"
+            placeholder={l('本机学习管理密钥', 'Host learning key')}
+            aria-label={l('管理密钥', 'Management key')}
+          />
+          <button type="submit" disabled={busy}>
+            {l('解锁', 'Unlock')}
+          </button>
+          {access.current && !state.manage && !busy && (
+            <small role="alert">{l('密钥无效', 'Invalid key')}</small>
+          )}
+        </form>
+      )}
+      <p>
+        {l(
+          '在旁聊中明确指定 cassia_insights 查询范围、指标和顺序时，已验证的策略可直接查询实时数字。其他问题仍交给模型。',
+          'A verified policy can read live metrics in one call for explicit cassia_insights requests in side chats. Other requests continue to the model.',
+        )}
+      </p>
+      {!state.manage && (
+        <p className="ci-note">
+          {state.enabled ? l('学习已开启', 'Learning on') : l('学习已关闭', 'Learning off')} ·{' '}
+          {l('只读视图', 'Read-only view')}
+        </p>
+      )}
+      {state.manage && (
+        <div className="ci-line ci-lbar">
+          <button
+            role="switch"
+            aria-checked={state.enabled}
+            disabled={busy || (!state.enabled && recording !== true)}
+            title={
+              recording !== true && !state.enabled
+                ? l('需先开启 Insights 采集', 'Enable Insights recording first')
+                : undefined
+            }
+            onClick={() => void send({ op: 'configure', enabled: !state.enabled })}
+          >
+            <i />
+            {state.enabled ? l('学习已开启', 'Learning on') : l('开启学习', 'Enable learning')}
+          </button>
+          <label className="ci-llimit">
+            {l('每日最多模型请求', 'Daily model cap')}
+            <input
+              type="number"
+              min={1}
+              max={cap}
+              value={limitDraft}
+              disabled={busy}
+              onChange={(e) => setLimitDraft(e.target.value)}
+              onBlur={commitLimit}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+              }}
+            />
+            <small>/ {num(cap)}</small>
+          </label>
+          <button
+            disabled={busy || running || !state.enabled || state.used >= state.limit || recording !== true}
+            onClick={() => void send({ op: 'run' })}
+          >
+            {running ? l('探索运行中…', 'Exploring…') : l('手动探索', 'Run exploration')}
+          </button>
+          <button disabled={busy || !state.active} onClick={() => void send({ op: 'rollback' })}>
+            {l('撤回当前版本', 'Roll back')}
+          </button>
+        </div>
+      )}
+      <p>
+        {l('今日已用模型请求', 'Model requests used today')} <b>{num(state.used)}</b> / {num(state.limit)} ·{' '}
+        {l('宿主上限', 'Host cap')} {num(cap)} ·{' '}
+        {running ? l('运行中，每 3 秒轻量刷新', 'Running, refreshing every 3s') : l('空闲', 'Idle')}
+      </p>
+      {recording === false && (
+        <p className="ci-note">
+          {l(
+            'Insights 采集已关闭：不可开启学习或运行探索，仍可关停学习、调整上限和回滚版本。',
+            'Insights recording is off: cannot enable learning or run exploration, but you can still disable learning, change the limit or roll back.',
+          )}{' '}
+          {onEnableRecording && (
+            <button disabled={busy} onClick={() => void onEnableRecording()}>
+              {l('开启采集', 'Enable recording')}
+            </button>
+          )}
+        </p>
+      )}
+      <p>
+        {l(
+          '开启后，遇到新的重复样本会自动探索，每轮最多两次请求。回滚会恢复上一版，首版撤回后关闭学习。',
+          'When enabled, new recurring tasks trigger up to two calls per round. Rollback restores the previous version or turns off learning.',
+        )}
+      </p>
+
+      <h3>
+        {l('版本复用', 'Policy reuse')}{' '}
+        <small>{state.active ? l('版本 ', 'Version ') + state.active.slice(0, 12) : ''}</small>
+      </h3>
+      {state.active && activeTrial ? (
+        <div className="ci-metrics ci-lmetrics">
+          <Metric
+            k={l('真实复用次数', 'Real reuse hits')}
+            v={num(activeTrial.hits)}
+            d={l('新任务实际命中', 'Actual hits on new tasks')}
+          />
+          <Metric
+            k={l('复用总耗时', 'Total hit time')}
+            v={ms(activeTrial.hitMs)}
+            d={
+              l('单次均值 ', 'Avg per hit ') +
+              ms(activeTrial.hits ? activeTrial.hitMs / activeTrial.hits : undefined)
+            }
+          />
+          <Metric
+            k={l('回退原路径', 'Fallbacks')}
+            v={num(activeTrial.fallbacks)}
+            d={
+              l('占复用与回退 ', 'Of hits + fallbacks ') +
+              share(activeTrial.fallbacks, activeTrial.hits + activeTrial.fallbacks)
+            }
+          />
+        </div>
+      ) : (
+        <p className="ci-note">
+          {state.active
+            ? l(
+                '生效版本统计尚未返回，稍后刷新查看。',
+                'Live stats for the active version are not available yet. Refresh shortly.',
+              )
+            : l(
+                '当前无生效版本，同类提问仍走原路径。策略通过验证后会在此统计真实复用。',
+                'No active version; matching questions use the original path. Validated strategies report real reuse here.',
+              )}
+        </p>
+      )}
+
+      <h3>{l('历史样本统计（基线参考）', 'Historical sample totals (reference)')}</h3>
+      <div className="ci-metrics ci-lmetrics">
+        <Metric
+          k={l('样本数', 'Matched samples')}
+          v={num(h.matched)}
+          d={l('历史重复提问', 'Repeated historical questions')}
+        />
+        <Metric
+          k={l('核对正确', 'Verified correct')}
+          v={num(h.correct)}
+          d={l('正确率 ', 'Share ') + share(h.correct, h.matched)}
+        />
+        <Metric k={l('累计耗时', 'Total time')} v={ms(h.ms)} d={l('历史样本累计', 'Historical total')} />
+        <Metric k="Token" v={num(h.tokens)} d={l('历史累计 Token', 'Historical total tokens')} />
+        <Metric
+          k={l('模型调用', 'Model calls')}
+          v={num(h.calls)}
+          d={l('历史累计调用', 'Historical total calls')}
+        />
+      </div>
+      <p>
+        {l(
+          '基线来自最近 30 天的旁聊。按当时工具返回值核对，历史总量不代表实际节省。',
+          'Last 30 days of side chats, checked against captured tool results. Historical totals are not savings.',
+        )}
+      </p>
+
+      <h3>{l('研究总消耗', 'Total research consumption')}</h3>
+      <div className="ci-metrics ci-lmetrics">
+        <Metric k="Token" v={num(state.totalTokens)} d={l('累计模型 Token', 'Total model tokens')} />
+        <Metric
+          k={l('累计金额', 'Total cost')}
+          v={state.totalUsd == null ? l('未知', 'Unknown') : cost(state.totalUsd)}
+          d={
+            state.totalUsd == null
+              ? l('金额缺失显示未知', 'Amount unavailable')
+              : l('服务商回报', 'Reported USD')
+          }
+        />
+        <Metric
+          k={l('未计量调用', 'Unmetered calls')}
+          v={num(state.unmetered)}
+          d={l('未计入费用的请求数', 'Calls without metered cost')}
+        />
+      </div>
+
+      <h3>
+        {l('实验履历', 'Experiment history')} <small>{state.trials.length}</small>
+      </h3>
+      <p>
+        {l(
+          '盲测分开列出经过安全校验的结果、程序原始结果和其中的历史留出样本。其余为合成题。',
+          'Blind scores show guarded results, raw predictions and the held-out historical subset. The other cases are synthetic.',
+        )}
+      </p>
+      {!state.trials.length ? (
+        <div className="ci-empty">
+          <p>
+            {l(
+              '开启学习后，将从重复的只读任务中挑选可验证的样本。',
+              'Turn on learning to find verifiable repeated tasks.',
+            )}
+          </p>
+          <button disabled={busy} onClick={() => void send({ op: 'state' })}>
+            {l('刷新', 'Refresh')}
+          </button>
+        </div>
+      ) : (
+        <div className="ci-table ci-ltable">
+          <table>
+            <thead>
+              <tr>
+                {heads.map((x) => (
+                  <th key={x} scope="col">
+                    {x}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {state.trials.map((t) => {
+                const st = STATUS[t.status]
+                const hasBlind = t.blind != null && !!t.blindTotal
+                return (
+                  <tr key={t.id}>
+                    <td title={t.version}>
+                      {t.version.slice(0, 10) || '—'}
+                      <small className="ci-lsub">{time(t.at)}</small>
+                    </td>
+                    <td>
+                      <span
+                        data-state={
+                          t.status === 'active' ? 'live' : t.status === 'error' ? 'error' : undefined
+                        }
+                      >
+                        {st ? l(st[0], st[1]) : t.status}
+                      </span>
+                      <small className="ci-lsub" title={t.reason}>
+                        {reasonText(t.reason)}
+                      </small>
+                    </td>
+                    <td>
+                      {ratio(t.dev, t.devTotal)}
+                      <small aria-hidden="true">{heads[2]}</small>
+                    </td>
+                    <td title={hasBlind ? undefined : l('本轮未进行盲测', 'No blind test for this round')}>
+                      {hasBlind ? ratio(t.blind!, t.blindTotal!) : '—'}
+                      {t.rawBlind != null && (
+                        <small className="ci-lsub">
+                          {l('原始 ', 'Raw ')}
+                          {ratio(t.rawBlind, t.blindTotal!)}
+                        </small>
+                      )}
+                      {t.realTotal != null && (
+                        <small className="ci-lsub">
+                          {l('历史 ', 'Real ')}
+                          {ratio(t.realPassed!, t.realTotal)}
+                        </small>
+                      )}
+                      <small aria-hidden="true">
+                        {hasBlind ? heads[3] : l('未盲测', 'Not blind-tested')}
+                      </small>
+                    </td>
+                    <td>
+                      {kb(t.bytes)}
+                      <small aria-hidden="true">{heads[4]}</small>
+                    </td>
+                    <td>
+                      {num(t.hits)} / {num(t.fallbacks)}
+                      <small aria-hidden="true">{heads[5]}</small>
+                    </td>
+                    <td>
+                      {ms(t.elapsedMs)}
+                      {(t.tokens != null || t.usd != null) && (
+                        <small className="ci-lsub">
+                          {t.tokens != null ? num(t.tokens) + ' tok' : ''}
+                          {t.tokens != null && t.usd != null ? ' · ' : ''}
+                          {t.usd != null ? cost(t.usd) : ''}
+                        </small>
+                      )}
+                      <small aria-hidden="true">{heads[6]}</small>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}

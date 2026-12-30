@@ -574,7 +574,7 @@ function Workspace({
         </div>
 
         {centerView === 'insights' ? (
-          <Insights getSocket={os.getSocket} sessions={os.sessions} onOpen={handleOpenSession}
+          <Insights learning={os.features.learning} getSocket={os.getSocket} sessions={os.sessions} onOpen={handleOpenSession}
             back={() => setCenterView('chat')} />
         ) : centerView === 'space' && os.activeSpace ? (
           <SpaceView

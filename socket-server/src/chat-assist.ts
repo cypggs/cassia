@@ -16,6 +16,8 @@ export interface AuxLlmOptions {
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
   fetchFn?: typeof fetch
+  signal?: AbortSignal
+  onUsage?: (usage: { tokens?: number; usd?: number }) => void
 }
 
 export async function callAuxLlm(
@@ -30,7 +32,17 @@ export async function callAuxLlm(
   const maxTokens = opts.maxTokens ?? 512
   const timeoutMs = opts.timeoutMs ?? 12_000
   const fetchFn = opts.fetchFn ?? fetch
-  const signal = AbortSignal.timeout(timeoutMs)
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout
+  const report = (u?: Record<string, number>) => {
+    if (!opts.onUsage || !u) return
+    const count = u.total_tokens ?? (u.input_tokens + u.output_tokens +
+      (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0))
+    opts.onUsage({
+      tokens: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
+      usd: Number.isFinite(u.cost_usd) && u.cost_usd >= 0 ? u.cost_usd : undefined,
+    })
+  }
 
   try {
     // 1. Anthropic / Anthropic 兼容网关（如 Kimi Coding k3.2-flash）
@@ -60,8 +72,10 @@ export async function callAuxLlm(
       })
       if (!res.ok) return null
       const data = (await res.json()) as {
+        usage?: Record<string, number>
         content?: Array<{ type?: string; text?: string }>
       }
+      report(data.usage)
       const text = data.content
         ?.filter((c) => c.type === 'text' && typeof c.text === 'string')
         .map((c) => c.text)
@@ -91,8 +105,10 @@ export async function callAuxLlm(
       })
       if (!res.ok) return null
       const data = (await res.json()) as {
+        usage?: Record<string, number>
         choices?: Array<{ message?: { content?: string } }>
       }
+      report(data.usage)
       const text = data.choices?.[0]?.message?.content?.trim()
       return text && !text.includes(deepseekKey) ? text : null
     }
@@ -118,8 +134,10 @@ export async function callAuxLlm(
       })
       if (!res.ok) return null
       const data = (await res.json()) as {
+        usage?: Record<string, number>
         choices?: Array<{ message?: { content?: string } }>
       }
+      report(data.usage)
       const text = data.choices?.[0]?.message?.content?.trim()
       return text && !text.includes(openaiKey) ? text : null
     }
