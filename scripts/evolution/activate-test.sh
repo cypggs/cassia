@@ -21,12 +21,14 @@ case "$(git rev-parse "$rev:deploy/local-sandbox/select.sh")" in
   7b1a0abe938d79e47f77b18989909715e48bad04|9cd99955d0897f1557e34543599623ba87e4bf05) ;;
   *) exit 1 ;;
 esac
+# Deployment files are reviewed separately and never executed by this release script.
+test "$(git rev-parse "$rev:deploy")" = 5edd61ac6218ec42b0d921e9a5ec264e7a8d1d55
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/local-sandbox/select\.sh|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|cassia-sandbox\.service))|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = 6f5d5df021c6485999e89bd58809e38c46179c94
-test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = 88acdca5c638845eba055b4c48fa7f0c449392bb
+test "$(git rev-parse "$rev:agent-runtime/src")" = b0e85ba8ebc63ef96bcc2fdf892784da51b24b89
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a2733057c6cfc4d01b565c3d048f37c984895e5c
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
 91776c98241374b93daf447058f884c34b02200b84ba37004d6cedf84f9157cd  index.js
@@ -36,6 +38,10 @@ cb27b66f5a0d43d843e14fb654e204f274e22c054be96e1532c94b6234a855d4  ../pi-extensio
 df15f2835d1d254f14e0618f0407535d38654beafe56776cfa16e84e3caa30fa  model-relay.js
 8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
 a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71  translate.js
+8a6df7d1339e27188b53eee5bccd21cd46bcedb80ff713a198235bd8439616ab  prompt-assembly.js
+593a536d75013f093bc25315817d03ad63bffdfc08cf53633472d36cc1058b22  session-prompt.js
+acfd8f65e1d9be612cc3c30a6c2c46cd3f62fba8c4d4267de6f16e875b32862b  ../pi-extension/schedule-tools.ts
+c1bc8767f12471721f9844fa2821a2fe393435f9d29d96eff4fbb4b53593fd5c  ../node_modules/@cassia/shared/src/schedules.js
 DIGESTS
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
@@ -63,7 +69,7 @@ web_overlay=/etc/systemd/system/cassia-web.service.d/80-evolution.conf
 web_base=$(systemctl show cassia-web -p WorkingDirectory --value)
 web_rev=$(git -C "$web_base" rev-parse HEAD)
 web_changed=0
-if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts; then
+if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts shared/src/schedules.ts; then
   web_changed=1
   git merge-base --is-ancestor "$web_rev" "$rev"
   export NEXT_PUBLIC_SOCKET_URL=https://cassiatest.cypggs.com
