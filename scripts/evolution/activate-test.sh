@@ -27,8 +27,8 @@ files=$(git diff --name-only "$secure" "$rev")
 bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|cassia-sandbox\.service))|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|agent-runtime/(src/index|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = b0e85ba8ebc63ef96bcc2fdf892784da51b24b89
-test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a2733057c6cfc4d01b565c3d048f37c984895e5c
+test "$(git rev-parse "$rev:agent-runtime/src")" = b35d680c5ae065f211d37f929e5cd216872ab379
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = d9eb6100a2b17953d7b0982cc18c89202e03d530
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
 91776c98241374b93daf447058f884c34b02200b84ba37004d6cedf84f9157cd  index.js
@@ -38,10 +38,10 @@ cb27b66f5a0d43d843e14fb654e204f274e22c054be96e1532c94b6234a855d4  ../pi-extensio
 df15f2835d1d254f14e0618f0407535d38654beafe56776cfa16e84e3caa30fa  model-relay.js
 8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
 a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71  translate.js
-8a6df7d1339e27188b53eee5bccd21cd46bcedb80ff713a198235bd8439616ab  prompt-assembly.js
-593a536d75013f093bc25315817d03ad63bffdfc08cf53633472d36cc1058b22  session-prompt.js
-acfd8f65e1d9be612cc3c30a6c2c46cd3f62fba8c4d4267de6f16e875b32862b  ../pi-extension/schedule-tools.ts
-c1bc8767f12471721f9844fa2821a2fe393435f9d29d96eff4fbb4b53593fd5c  ../node_modules/@cassia/shared/src/schedules.js
+7818200649ac2faa679b76a3b56cfca3dd772c5fcc203a9cbdd855f1090f0190  prompt-assembly.js
+545d6801a5181db885a250364e1c51c1ed7c9971ce334d9e9bfef09449c4a9d1  session-prompt.js
+e65fc8288f78936062438f852fc3e44ad8e515ca3cb5cc8094f1467bc02aefa1  ../pi-extension/schedule-tools.ts
+1c0aff881bd48b478aaa5e8e9e7755930ed0d94ae296be184ae7d3ae8abcece2  ../node_modules/@cassia/shared/src/schedules.js
 DIGESTS
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"
@@ -125,6 +125,7 @@ ExecStart=
 ExecStart=/usr/bin/node --import tsx src/index.ts
 Environment=CASSIA_EVOLUTION_DIR=$root/signals
 Environment=CASSIA_RELEASE=$rev
+Environment=SCHEDULER_TICK_MS=1000
 CONFIG
 trap rollback EXIT
 sudo -n install -m 644 "$root/next.conf" "$overlay"
