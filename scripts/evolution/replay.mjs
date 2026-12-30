@@ -120,6 +120,11 @@ try {
   assert.ok(trace.issues.includes('modelError'))
   const success = (await query({op:'trace',id:rows[0].id})).trace
   const step = success.steps.find(s=>s.lane==='model')
+  const projection = await query({op:'detail',id:success.id,index:success.steps.indexOf(step)})
+  assert.equal(projection.detail.input, 'test-turn-4')
+  assert.equal(projection.detail.output, 'OK 第4轮')
+  assert.equal((await query({op:'detail',id:success.id,index:-1})).ok,false)
+  assert.doesNotMatch(JSON.stringify(success),/refs|test-turn-|OK 第/)
   assert.ok(step.firstByte >= step.at && step.firstByte <= step.end)
   assert.equal(step.usage?.input,30)
   assert.equal(step.usage?.output,2)

@@ -411,6 +411,7 @@ export interface CoreStore {
   /** 支持按索引逆向流式读取的存储可避免主聊每次发言加载全部历史。 */
   recentHandoffs?(sessionId: string): Promise<ChatEvent[]>
   /** 游标续传，助手流式文本会带回游标本身，未知游标返回全部 */
+  eventsForInsight(sessionId: string, ids: string[], from?: number, to?: number): Promise<AgentEvent[]>
   eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]>
   renameSession(id: string, title: string): Promise<void>
   /** 置顶/取消置顶。置顶用时间戳而不是布尔 —— 同一批置顶的也要有先后 */

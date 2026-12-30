@@ -60,7 +60,10 @@ export type TraceRow = {
   dropped: number
 }
 export type InsightTrace = TraceRow & { steps: Step[] }
+// Browser-only projection of authorized, already visible events. Never part of trace/list or Pi RPC.
+export type StepDetail = { input?: string; output?: string; note?: string; truncated?: boolean }
 export type InsightQuery =
+  | { op: 'detail'; id: string; index: number }
   | { op: 'list'; days?: number; session?: string; known?: string }
   | { op: 'trace'; id: string }
   | { op: 'enable'; enabled: boolean }
@@ -68,7 +71,7 @@ export type InsightQuery =
   | { op: 'grade'; id: string; verdict?: Verdict; cohort?: Cohort }
 export type InsightResponse =
   | { ok: false }
-  | { ok: true; enabled: boolean; revision?: string; rows?: TraceRow[]; trace?: InsightTrace }
+  | { ok: true; enabled: boolean; revision?: string; rows?: TraceRow[]; trace?: InsightTrace; detail?: StepDetail }
 
 export const lanes: Lane[] = ['approval', 'agent', 'tool', 'model', 'sandbox', 'queue']
 export const lanesWithOther: (Lane | 'other')[] = [...lanes, 'other']

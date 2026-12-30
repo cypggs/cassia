@@ -296,6 +296,19 @@ export class PgStore implements Store {
     )
   }
 
+  // Bound both event count and payload. Never replay a session for one click.
+  async eventsForInsight(sessionId: string, ids: string[], from?: number, to?: number): Promise<AgentEvent[]> {
+    const byId = ids.length > 0
+    if (ids.length > 64 || (!byId && (from == null || to == null))) return []
+    const filter = byId ? 'id = ANY($2::text[])' : 'ts BETWEEN $2 AND $3'
+    const { rows } = await this.pool.query(
+      `WITH page AS (SELECT payload, ts, seq FROM events WHERE session_id=$1 AND ${filter} ORDER BY ts,seq LIMIT 65)
+       SELECT payload FROM (SELECT *, sum(octet_length(payload::text)) OVER (ORDER BY ts,seq) bytes FROM page) limited
+       WHERE bytes <= 524288 AND octet_length(payload::text) <= 131072 ORDER BY ts,seq`,
+      byId ? [sessionId, ids] : [sessionId, from, to])
+    return rows.map(r => r.payload as AgentEvent)
+  }
+
   /** 含游标查询，避免最新游标被当成未知而全量重放 */
   async eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]> {
     if (!lastMessageId) {

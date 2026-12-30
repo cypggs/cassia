@@ -74,6 +74,8 @@ function toolInfo(e: ToolUsedEvent) {
 }
 
 type Turn = {
+  refs: Map<Step, string[]>
+  remaining: number
   owner: string
   data: InsightTrace
   open: Map<string, Step>
@@ -82,6 +84,16 @@ type Turn = {
   modelStep?: Step
   assembledAt?: number
 }
+// Keep only opaque event IDs. Streaming chat overwrites one ID, tool deltas have distinct IDs.
+function link(t: Turn, s: Step | undefined, e: AgentEvent) {
+  if (!s || e.noPersistent || !e.id || e.id.length > 96 || !t.remaining) return
+  const ids = t.refs.get(s) ?? []
+  if (ids.at(-1) === e.id || ids.length >= 65) return
+  ids.push(e.id)
+  t.refs.set(s, ids)
+  t.remaining--
+}
+
 function readSummary(value: unknown): TraceRow {
   const row: TraceRow = JSON.parse(String(value))
   // Older collectors grouped a missing terminal event with execution failures.
@@ -213,7 +225,7 @@ export class Insights {
         issues: [],
         ...partition([], 0),
       }
-      const t: Turn = { owner, data, seen: new Map(), open: new Map(), usageIds: new Set() }
+      const t: Turn = { owner, data, refs: new Map(), remaining: 2048, seen: new Map(), open: new Map(), usageIds: new Set() }
       this.active.set(sid, t)
       if (now > start) add(t, { lane: 'queue', at: 0, end: now - start, state: 'ok' })
       add(t, { lane: 'sandbox', at: now - start }, 'sandbox')
@@ -289,6 +301,7 @@ export class Insights {
         at = this.clock() - r.start
       switch (e.type) {
         case 'chat':
+          if (e.sender === 'assistant' && !e.origin && e.content?.trim()) link(t, t.modelStep, e)
           if (
             e.sender === 'assistant' &&
             !e.origin &&
@@ -298,22 +311,22 @@ export class Insights {
           ) {
             r.firstText = at
             r.firstAction ??= at
-            add(t, { lane: 'reply', at })
+            link(t, add(t, { lane: 'reply', at }), e)
           } else if (e.steer && e.sender === 'user') {
             r.steers++
-            add(t, { lane: 'steer', at })
+            link(t, add(t, { lane: 'steer', at }), e)
           }
           break
         case 'approvalUpdate': {
           const key = 'a' + e.approvalId
-          if (e.status !== 'pending') close(t, key, at, e.status === 'approved' ? 'ok' : 'error')
-          else if (!t.open.has(key)) add(t, { lane: 'approval', at }, key)
+          if (e.status !== 'pending') link(t, close(t, key, at, e.status === 'approved' ? 'ok' : 'error'), e)
+          else if (!t.open.has(key)) link(t, add(t, { lane: 'approval', at }, key), e)
           break
         }
         case 'toolUsed': {
           const key = 't' + e.actionId
           if (e.status === 'running') {
-            if (t.open.has(key)) return
+            if (t.open.has(key)) return link(t, t.open.get(key), e)
             if (r.steps.length >= MAX_STEPS) {
               r.dropped++
               return
@@ -327,7 +340,7 @@ export class Insights {
             if (fingerprint) t.seen.set(fingerprint, r.steps.length)
             r.firstAction ??= at
             r.tools++
-            add(
+            link(t, add(
               t,
               {
                 lane: ['agent', 'delegate', 'subagent'].includes(name) ? 'agent' : 'tool',
@@ -336,9 +349,10 @@ export class Insights {
                 repeatOf: prev,
               },
               key,
-            )
+            ), e)
           } else {
             const s = close(t, key, at, e.status === 'error' ? 'error' : 'ok')
+            link(t, s, e)
             if (s && e.durationMs != null) s.runtimeMs = num(e.durationMs)
             if (s && e.status === 'error') r.errors++
           }
@@ -394,7 +408,7 @@ export class Insights {
     }
     this.db
       .prepare('INSERT OR REPLACE INTO traces VALUES (?,?,?,?,?,?)')
-      .run(t.owner, r.id, r.session, r.start, JSON.stringify(row), JSON.stringify(r.steps))
+      .run(t.owner, r.id, r.session, r.start, JSON.stringify(row), JSON.stringify(r.steps.map(s => ({...s, refs: t.refs.get(s)}))))
     if (r.state !== 'live')
       this.db
         .prepare(
@@ -423,7 +437,7 @@ export class Insights {
     })
   }
 
-  private detail(owner: string, id: unknown): InsightTrace | undefined {
+  private detail(owner: string, id: unknown, refs?: string[][]): InsightTrace | undefined {
     if (typeof id !== 'string' || id.length !== 22) return
     const row = this.db
       .prepare('SELECT summary,steps FROM traces WHERE owner=? AND id=? AND start>=?')
@@ -431,9 +445,23 @@ export class Insights {
     if (!row) return
     const r = readSummary(row.summary)
     const t = this.active.get(r.session)
-    return t?.owner === owner && t.data.id === id
-      ? snapshot(t, this.clock())
-      : { ...r, steps: JSON.parse(String(row.steps)) }
+    if (t?.owner === owner && t.data.id === id) {
+      if (refs) for (const s of t.data.steps) refs.push(t.refs.get(s) ?? [])
+      return snapshot(t, this.clock())
+    }
+    const steps: (Step & { refs?: string[] })[] = JSON.parse(String(row.steps))
+    for (const s of steps) {
+      refs?.push(s.refs ?? [])
+      delete s.refs
+    }
+    return {...r, steps}
+  }
+
+  step(owner: string, id: unknown, index: unknown) {
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return
+    const refs: string[][] = []
+    const trace = this.safe(() => this.detail(owner, id, refs))
+    if (trace?.steps[index]) return { trace, refs, index }
   }
 
   request(owner: string, p: Record<string, unknown>): InsightResponse {

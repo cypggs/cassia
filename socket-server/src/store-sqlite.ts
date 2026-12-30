@@ -742,6 +742,24 @@ export class SqliteStore implements Store {
     return collectRecentHandoffs(newestFirst())
   }
 
+  // Bound both event count and payload. Never replay a session for one click.
+  async eventsForInsight(sessionId: string, ids: string[], from?: number, to?: number): Promise<AgentEvent[]> {
+    const byId = ids.length > 0
+    if (ids.length > 64 || (!byId && (from == null || to == null))) return []
+    const filter = byId ? 'id IN (' + ids.map(() => '?').join(',') + ')' : 'ts BETWEEN ? AND ?'
+    const rows = this.db.prepare(
+      'SELECT CASE WHEN length(CAST(payload AS BLOB)) <= 131072 THEN payload END AS payload FROM events WHERE session_id=? AND ' +
+      filter + (byId ? '' : ' ORDER BY ts, rowid LIMIT 65')
+    ).iterate(sessionId, ...(byId ? ids : [from!, to!]))
+    const result: AgentEvent[] = []
+    let bytes = 0
+    for (const {payload} of rows) {
+      if (typeof payload !== 'string' || (bytes += Buffer.byteLength(payload)) > 524288) break
+      result.push(JSON.parse(payload))
+    }
+    return result
+  }
+
   /** 含游标查询，避免最新游标被当成未知而全量重放 */
   async eventsSince(sessionId: string, lastMessageId?: string): Promise<AgentEvent[]> {
     let rows: EventRow[]

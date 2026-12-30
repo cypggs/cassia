@@ -1,3 +1,4 @@
+import { projectStep } from './insight-detail.js'
 import { openInsights } from './insights.js'
 import { ReplySamples } from '../../shared/src/reply-stats.js'
 import { TurnObserver, evolutionReply } from './evolution.js'
@@ -2139,8 +2140,26 @@ io.on('connection', (socket) => {
     promptPipeline: PROMPT_PIPELINE_ENABLED,
   }
   socket.emit('server_features', features)
-  socket.on('insights', (p, ack) => {
-    if (typeof ack === 'function') ack(insights?.request(userKey,p) ?? {ok:false})
+  let readingDetails = 0
+  socket.on('insights', async (p, ack) => {
+    if (typeof ack !== 'function') return
+    if (p?.op !== 'detail') return ack(insights?.request(userKey,p) ?? {ok:false})
+    if (readingDetails >= 3) return ack({ok:false})
+    readingDetails++
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const selection = insights?.step(userKey,p.id,p.index)
+      if (!selection) return ack({ok:false})
+      const {trace} = selection
+      if ((trace.source === 'side' || trace.source === 'main') &&
+          !(await commercial.owns(userId,trace.session))) return ack({ok:false})
+      const detail = await projectStep(store,selection)
+      ack({ok:true,detail})
+    } catch {
+      ack({ok:false})
+    } finally {
+      readingDetails--
+    }
   })
 
   // 首次登录自动创建该用户唯一的 main session（幂等、并发安全）

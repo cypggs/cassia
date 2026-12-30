@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Socket } from 'socket.io-client'
 import type { SessionSummary } from '@cassia/shared'
 import {
@@ -8,6 +8,7 @@ import {
   lanesWithOther,
   stats,
   tokens,
+  type StepDetail as StepDetailData,
   type InsightQuery,
   type InsightResponse,
   type InsightTrace,
@@ -35,6 +36,114 @@ function share(n: number, total: number) {
   return pct > 0 && pct < 1 ? '<1%' : +pct.toFixed(1) + '%'
 }
 const ratio = (n: number, d: number) => (d ? n + ' / ' + d : '—')
+
+type StepDetailState = { status: 'loading' } | { status: 'error' } | { status: 'ok'; data: StepDetailData }
+
+function textInfo(text: string) {
+  let lines = text ? 1 : 0
+  let maxLine = 0
+  let cur = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      lines++
+      if (cur > maxLine) maxLine = cur
+      cur = 0
+    } else {
+      cur++
+    }
+  }
+  if (cur > maxLine) maxLine = cur
+  return { lines, maxLine }
+}
+
+function StepTextBlock({
+  label,
+  text,
+  l,
+}: {
+  label: string
+  text: string
+  l: (zh: string, en: string) => string
+}) {
+  const [open, setOpen] = useState(false)
+  const [wrap, setWrap] = useState(true)
+  const [copied, setCopied] = useState<'ok' | 'fail' | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(timer.current), [])
+  useEffect(() => {
+    setOpen(false)
+    setCopied(null)
+  }, [text])
+  const info = useMemo(() => textInfo(text), [text])
+  const collapsible = text.length > 720 || info.lines > 8 || info.maxLine > 320
+  const hasLongLine = info.maxLine > 80
+  const size = Array.from(text).length.toLocaleString() + l(' 字', ' chars')
+
+  const copy = async () => {
+    clearTimeout(timer.current)
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        ta.remove()
+        if (!ok) throw new Error('copy failed')
+      }
+      setCopied('ok')
+    } catch {
+      setCopied('fail')
+    }
+    timer.current = setTimeout(() => setCopied(null), 1600)
+  }
+
+  return (
+    <section className="ci-detail-block">
+      <div className="ci-detail-head">
+        <strong>{label}</strong>
+        <small>
+          {info.lines} {l('行', 'lines')} · {size}
+        </small>
+        <div className="ci-push" />
+        {hasLongLine && (
+          <button
+            type="button"
+            className={wrap ? 'pick' : ''}
+            aria-pressed={wrap}
+            onClick={() => setWrap(!wrap)}
+          >
+            {wrap ? l('自动换行', 'Wrap') : l('不换行', 'No wrap')}
+          </button>
+        )}
+        <button type="button" onClick={() => void copy()}>
+          {copied === 'ok'
+            ? l('已复制 ✓', 'Copied ✓')
+            : copied === 'fail'
+              ? l('复制失败', 'Copy failed')
+              : l('复制', 'Copy')}
+        </button>
+      </div>
+      <div className={'ci-detail-body' + (collapsible && !open ? ' clamp' : '')}>
+        <pre className={'ci-detail-pre' + (wrap ? '' : ' nowrap')}>{text}</pre>
+      </div>
+      {collapsible && (
+        <button
+          type="button"
+          className="ci-detail-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          {open ? l('收起', 'Show less') : l('展开全文', 'Show all')}
+        </button>
+      )}
+    </section>
+  )
+}
 
 function useLabels() {
   const zh = useI18n().lang === 'zh'
@@ -68,7 +177,10 @@ function useLabels() {
   }
   const tips: Record<Issue, string> = {
     failed: l('执行失败，检查最后一步和服务状态', 'Execution failed. Inspect the last step.'),
-    interrupted: l('记录中断，执行结果未知，请核对原任务', 'Trace interrupted. Check the original task for its outcome.'),
+    interrupted: l(
+      '记录中断，执行结果未知，请核对原任务',
+      'Trace interrupted. Check the original task for its outcome.',
+    ),
     empty: l('结束时没有可见答复，核实交付物', 'No visible answer. Check deliverables.'),
     rejected: l('验收未通过，复查交付标准', 'Rejected. Review acceptance criteria.'),
     repeat: l('相同工具参数重复出现，检查能否复用结果', 'Repeated arguments. Consider reusing results.'),
@@ -190,7 +302,9 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
   const buckets: { start: number; p50: number | null; n: number; id?: string; failed?: boolean }[] = daily
     ? Array.from({ length: periods }, (_, i) => {
         const start = now - (periods - i) * step
-        const { p50, durationN: n } = stats(filtered.filter((r) => r.start >= start && r.start < start + step))
+        const { p50, durationN: n } = stats(
+          filtered.filter((r) => r.start >= start && r.start < start + step),
+        )
         return { start, p50, n }
       })
     : filtered
@@ -239,6 +353,10 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
           role="switch"
           aria-checked={!!enabled}
           disabled={enabled == null}
+          title={l(
+            '步骤明细复用可见聊天记录，不另存正文',
+            'Step details reuse visible chat history. Message bodies are not stored separately',
+          )}
           onClick={async () => {
             if (await ask({ op: 'enable', enabled: !enabled })) void refresh()
           }}
@@ -271,9 +389,11 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
                   </div>
                 )}
                 <Replay
+                  key={trace.id}
                   r={trace}
                   title={title(trace)}
                   ask={ask}
+                  getSocket={getSocket}
                   open={() => onOpen(trace.session, trace.event)}
                 />
               </>
@@ -322,8 +442,8 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
               {enabled === false && (
                 <p className="ci-note">
                   {l(
-                    '采集已关。开启后仅记录新任务的步骤与指标，不复制对话、命令、输出或推理原文。',
-                    'Off. Record new task metrics only. No transcripts, commands, outputs or private reasoning.',
+                    '采集已关。开启后记录新任务的步骤与指标。明细复用可见聊天记录，不另存正文。',
+                    'Off. Record new task steps and metrics. Step details reuse visible chat history without storing message bodies separately.',
                   )}
                 </p>
               )}
@@ -563,8 +683,8 @@ export default function Insights({ getSocket, sessions, onOpen, back }: Props) {
               )}
               <footer>
                 {l(
-                  '保存在当前服务器，最长 30 天或最近 2,000 轮。关闭后保留已有记录。开放模式下所有访客共享。',
-                  'Server local · 30 days or 2,000 turns. Turning off retains records. Shared in open mode.',
+                  '明细复用可见聊天记录，不另存正文。指标保存在当前服务器，最长 30 天或最近 2,000 轮。关闭后保留已有记录。开放模式下所有访客共享。',
+                  'Details reuse visible chat history. Message bodies are not stored separately. Metrics stay on this server for up to 30 days or 2,000 turns. Turning off retains records. Shared in open mode.',
                 )}
                 {!!rows.length && (
                   <button
@@ -600,11 +720,13 @@ function Replay({
   title,
   open,
   ask,
+  getSocket,
 }: {
   r: InsightTrace
   title: string
   open: () => void
   ask: (q: InsightQuery) => Promise<unknown>
+  getSocket: () => Socket | null
 }) {
   const { l, word, tips } = useLabels()
   const [cursor, setCursor] = useState<number>()
@@ -631,6 +753,76 @@ function Replay({
   const longest = r.steps[heavy.i]
   const [selected, select] = useState<number>()
   const detail = r.steps[selected ?? (heavy.i >= 0 ? heavy.i : r.steps.findIndex((s) => s.lane === 'model'))]
+  const [detailState, setDetailState] = useState<StepDetailState>()
+  const detailCache = useRef(new Map<string, StepDetailData>())
+  const detailSeq = useRef(0)
+  useEffect(
+    () => () => {
+      detailSeq.current++
+    },
+    [],
+  )
+  const loadDetail = useCallback(
+    async (index: number, force = false) => {
+      const key = `${r.id}:${index}`
+      const cached = detailCache.current.get(key)
+      if (!force && cached) {
+        detailSeq.current++
+        setDetailState({ status: 'ok', data: cached })
+        return
+      }
+      const req = ++detailSeq.current
+      setDetailState({ status: 'loading' })
+      try {
+        const socket = getSocket()
+        if (!socket) throw new Error('socket unavailable')
+        const res = (await socket
+          .timeout(8000)
+          .emitWithAck('insights', { op: 'detail', id: r.id, index })) as
+          | { ok?: boolean; detail?: StepDetailData }
+          | null
+          | undefined
+        if (req !== detailSeq.current) return
+        if (!res || res.ok !== true || !res.detail || typeof res.detail !== 'object') {
+          setDetailState({ status: 'error' })
+          return
+        }
+        const d = res.detail
+        const clean: StepDetailData = {
+          input: typeof d.input === 'string' ? d.input : undefined,
+          output: typeof d.output === 'string' ? d.output : undefined,
+          note: typeof d.note === 'string' ? d.note : undefined,
+          truncated: d.truncated === true,
+        }
+        if (r.state !== 'live') {
+          if (detailCache.current.size >= 12)
+            detailCache.current.delete(detailCache.current.keys().next().value!)
+          detailCache.current.set(key, clean)
+        }
+        setDetailState({ status: 'ok', data: clean })
+      } catch {
+        if (req === detailSeq.current) setDetailState({ status: 'error' })
+      }
+    },
+    [getSocket, r.id, r.state],
+  )
+  useEffect(() => {
+    if (selected != null && r.steps[selected]) void loadDetail(selected)
+    // Only re-fetch when the clicked step index or trace changes, not on live trace polls.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, loadDetail])
+  const okDetail = detailState?.status === 'ok' ? detailState.data : undefined
+  const detailInput = okDetail?.input ? okDetail.input : undefined
+  const detailOutput = okDetail?.output ? okDetail.output : undefined
+  const detailNote =
+    okDetail?.note === 'visible'
+      ? l(
+          '本次新增的可见内容，省略系统提示和私有推理。',
+          'Visible changes only. System prompts and private reasoning are omitted.',
+        )
+      : okDetail?.note === 'legacy'
+        ? l('按时间与工具匹配的历史记录。', 'Historical match by time and tool.')
+        : undefined
   const firstWait = longest?.firstByte == null ? 0 : longest.firstByte - longest.at
   const advice =
     major === 'model'
@@ -662,6 +854,109 @@ function Replay({
             : major === 'other'
               ? l('当前间隔没有足够的事件可供归因。', 'No events account for these intervals.')
               : ''
+  const inspector = (
+    <>
+      {detail && detail.at <= end && (
+        <div className="ci-selection">
+          <strong>
+            #{r.steps.indexOf(detail) + 1} · {detail.name || word(detail.lane)}
+          </strong>
+          {detail.lane === 'context' && (
+            <span>
+              {l('提示词估算', 'Est. prompt')} {count(r.context?.tokens)} · {l('层数', 'Layers')}{' '}
+              {count(r.context?.layers)}
+            </span>
+          )}
+          {detail.lane === 'reply' && (
+            <span>
+              {l('首次可见文本', 'First visible text')} +{ms(detail.at)}
+            </span>
+          )}
+          {detail.lane !== 'model' && detail.end != null && detail.end <= end && (
+            <span>
+              +{ms(detail.at)} → +{ms(detail.end)} · {ms(detail.end - detail.at)}
+            </span>
+          )}
+          {detail.lane === 'model' && detail.end != null && detail.end <= end && (
+            <>
+              <span>
+                {l('输入', 'Input')} {count(detail.usage?.input)}
+              </span>
+              <span>
+                {l('输出', 'Output')} {count(detail.usage?.output)}
+              </span>
+              <span>
+                {l('缓存读 / 写', 'Cache R/W')} {count(detail.usage?.read)} / {count(detail.usage?.write)}
+              </span>
+              {detail.reasoningMs != null && (
+                <span>
+                  {l('推理', 'Reasoning')} {ms(detail.reasoningMs)}
+                </span>
+              )}
+              <span>USD {cost(detail.usage?.usd)}</span>
+            </>
+          )}
+          <small>{l('点选步骤查看明细', 'Select a step for details')}</small>
+        </div>
+      )}
+      {selected != null && r.steps[selected] && (
+        <section className="ci-detail" aria-label={l('步骤输入输出', 'Step input and output')}>
+          {(!detailState || detailState.status === 'loading') && (
+            <div className="ci-detail-status" role="status">
+              {l('正在加载步骤明细…', 'Loading step detail…')}
+            </div>
+          )}
+          {detailState?.status === 'error' && (
+            <div className="ci-detail-status" role="alert">
+              <span>{l('明细加载失败或暂不可用。', 'Step detail unavailable or failed to load.')}</span>
+              <button type="button" onClick={() => void loadDetail(selected, true)}>
+                {l('重试', 'Retry')}
+              </button>
+            </div>
+          )}
+          {detailState?.status === 'ok' && (
+            <>
+              {detailNote && <p className="ci-detail-note">{detailNote}</p>}
+              {detailInput !== undefined && (
+                <StepTextBlock
+                  key={`${r.id}:${selected}:input`}
+                  label={l('输入', 'Input')}
+                  text={detailInput}
+                  l={l}
+                />
+              )}
+              {detailOutput !== undefined && (
+                <StepTextBlock
+                  key={`${r.id}:${selected}:output`}
+                  label={l('输出', 'Output')}
+                  text={detailOutput}
+                  l={l}
+                />
+              )}
+              {detailInput === undefined && detailOutput === undefined && (
+                <p className="ci-detail-empty">
+                  {detailNote
+                    ? l(
+                        '此步骤仅提供以上说明，没有输入或输出正文。',
+                        'Only the note above is available for this step.',
+                      )
+                    : l('此步骤暂无输入或输出内容。', 'No input or output recorded for this step.')}
+                </p>
+              )}
+              {okDetail?.truncated && (
+                <small className="ci-detail-truncated">
+                  {l(
+                    '部分内容过长或不可用，仅展示可读取的片段。',
+                    'Partial view. Some content is too large or unavailable.',
+                  )}
+                </small>
+              )}
+            </>
+          )}
+        </section>
+      )}
+    </>
+  )
   return (
     <>
       <div className="ci-line">
@@ -727,80 +1022,46 @@ function Replay({
             .filter(Boolean)
             .join(' · ')
           return (
-            <button
-              className={'ci-step' + (s === detail ? ' current' : '')}
-              aria-pressed={s === detail}
-              key={i}
-              style={{ visibility: shown ? 'visible' : 'hidden' }}
-              onClick={() => select(i)}
-            >
-              <div>
-                <span data-state={complete ? s.state : ''}>
-                  {i + 1} · {s.name || word(s.lane)} {complete && s.state !== 'ok' ? word(s.state ?? '') : ''}
-                </span>
-                <small>
-                  <span>+{ms(s.at)}</span>
-                  {label && label.split(' · ').map((part, j) => <span key={j}> · {part}</span>)}
-                </small>
-              </div>
-              <div className="ci-track">
-                <i
-                  data-kind={s.lane}
-                  data-failed={complete && s.state === 'error'}
-                  style={{
-                    left: (100 * s.at) / (r.ms || 1) + '%',
-                    width: (100 * (stop - s.at)) / (r.ms || 1) + '%',
-                  }}
-                />
-              </div>
-              <b>{marker ? '·' : ms(Math.round(stop - s.at))}</b>
-            </button>
+            <Fragment key={i}>
+              <button
+                className={'ci-step' + (s === detail ? ' current' : '')}
+                aria-pressed={s === detail}
+                aria-expanded={i === selected}
+                style={{ visibility: shown ? 'visible' : 'hidden' }}
+                onClick={() => {
+                  detailSeq.current++
+                  setDetailState(undefined)
+                  select(selected === i ? undefined : i)
+                }}
+              >
+                <div>
+                  <span data-state={complete ? s.state : ''}>
+                    {i + 1} · {s.name || word(s.lane)}{' '}
+                    {complete && s.state !== 'ok' ? word(s.state ?? '') : ''}
+                  </span>
+                  <small>
+                    <span>+{ms(s.at)}</span>
+                    {label && label.split(' · ').map((part, j) => <span key={j}> · {part}</span>)}
+                  </small>
+                </div>
+                <div className="ci-track">
+                  <i
+                    data-kind={s.lane}
+                    data-failed={complete && s.state === 'error'}
+                    style={{
+                      left: (100 * s.at) / (r.ms || 1) + '%',
+                      width: (100 * (stop - s.at)) / (r.ms || 1) + '%',
+                    }}
+                  />
+                </div>
+                <b>{marker ? '·' : ms(Math.round(stop - s.at))}</b>
+              </button>
+              {shown && selected === i && inspector}
+            </Fragment>
           )
         })}
       </div>
-      {detail && detail.at <= end && (
-        <div className="ci-selection">
-          <strong>
-            #{r.steps.indexOf(detail) + 1} · {detail.name || word(detail.lane)}
-          </strong>
-          {detail.lane === 'context' && (
-            <span>
-              {l('提示词估算', 'Est. prompt')} {count(r.context?.tokens)} · {l('层数', 'Layers')}{' '}
-              {count(r.context?.layers)}
-            </span>
-          )}
-          {detail.lane === 'reply' && (
-            <span>
-              {l('首次可见文本', 'First visible text')} +{ms(detail.at)}
-            </span>
-          )}
-          {detail.lane !== 'model' && detail.end != null && detail.end <= end && (
-            <span>
-              +{ms(detail.at)} → +{ms(detail.end)} · {ms(detail.end - detail.at)}
-            </span>
-          )}
-          {detail.lane === 'model' && detail.end != null && detail.end <= end && (
-            <>
-              <span>
-                {l('输入', 'Input')} {count(detail.usage?.input)}
-              </span>
-              <span>
-                {l('输出', 'Output')} {count(detail.usage?.output)}
-              </span>
-              <span>
-                {l('缓存读 / 写', 'Cache R/W')} {count(detail.usage?.read)} / {count(detail.usage?.write)}
-              </span>
-              {detail.reasoningMs != null && (
-                <span>
-                  {l('推理', 'Reasoning')} {ms(detail.reasoningMs)}
-                </span>
-              )}
-              <span>USD {cost(detail.usage?.usd)}</span>
-            </>
-          )}
-          <small>{l('点选步骤查看明细', 'Select a step for details')}</small>
-        </div>
-      )}
+      {selected == null && inspector}
       {r.ms > 0 && !r.dropped && (
         <p className="ci-evidence">
           <strong>
@@ -824,8 +1085,8 @@ function Replay({
       ))}
       <h3>{l('上下文与用量', 'Context and usage')}</h3>
       <p>
-        {l('交接', 'Handoffs')} {r.handoffs} · {l('系统提示词估算', 'Est. prompt')} {count(r.context?.tokens)} ·{' '}
-        {l('层数', 'Layers')} {count(r.context?.layers)} · {l('截断', 'Truncated')}{' '}
+        {l('交接', 'Handoffs')} {r.handoffs} · {l('系统提示词估算', 'Est. prompt')} {count(r.context?.tokens)}{' '}
+        · {l('层数', 'Layers')} {count(r.context?.layers)} · {l('截断', 'Truncated')}{' '}
         {count(r.context?.truncated)} · {l('组装', 'Assembly')} {ms(r.context?.ms)}
       </p>
       <p>
