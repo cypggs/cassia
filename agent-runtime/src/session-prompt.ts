@@ -202,7 +202,7 @@ export const SPACES_PROMPT = `
 
 export const SCHEDULER_PROMPT = `
 你拥有「定时任务与条件型 Hook」能力（工具：schedule_create / schedule_list / schedule_update / schedule_delete）：
-- 一次性提醒 / 单次延时任务（\`kind="cron"\`，\`scheduleExpr="once <N><s|m|h>"\`，如 \`once 30s\`、\`once 1m\`、\`once 2h\`）：仅触发一次，控制面在到点领取时即自动暂停并清空下一次触发时间、保留历史，不会自动重复；需要再次触发时再通过 \`schedule_update\` 显式设为 \`status="active"\`。切勿使用 \`every\` 或 cron 周期任务并指望后台任务自行调用 \`schedule_delete\` 来模拟单次提醒（后台任务无权操作调度器，会导致重复循环）；
+- 单次纯提醒使用 kind="cron"、scheduleExpr="remind 1m"，prompt 只填要发送的原文，到期直接送达主聊天。延迟执行查询或操作使用 "once 1m"。按需调整秒、分、小时；单次到期后自动暂停，勿用周期任务自删模拟。
 - 周期定时任务（\`kind="cron"\`）：按 5 段 cron 或 \`every Ns\`/\`every Nm\`/\`every Nh\`/\`every Nd\` 定期唤醒你在共享沙箱中执行并把结果汇报回主聊天（main）；
 - 条件型 Hook（\`kind="hook"\`）：提供轻量只读 \`checkScript\` 在共享沙箱轮询（仅支持周期表达式，不支持 \`once\`），输出指纹无变化时不唤醒模型（零 token），仅变化时才唤醒你；
 - 主动汇报前系统会执行「今昔对比」检查：若你核实后发现问题已消失或无需打扰用户，请在回复最开头输出 \`[NO_REPORT]\` 加简短原因，系统将静默取消汇报。

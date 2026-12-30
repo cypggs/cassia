@@ -73,7 +73,11 @@ export function SchedulesPanel({
   const [filterTaskId, setFilterTaskId] = useState<string | null>(null)
 
   const parsed = parseScheduleExpr(scheduleExpr)
-  const exprValid = parsed && !(kind === 'hook' && parsed.normalized.startsWith('once '))
+  const reminder = kind === 'cron' && /^remind\s/i.test(scheduleExpr.trim())
+  const exprValid = parsed && !(kind === 'hook' && /^(once|remind) /.test(parsed.normalized))
+  const presets = kind === 'cron'
+    ? ['remind 1m', 'once 1m', 'every 1m', '0 * * * *']
+    : ['every 30s', 'every 1m', '0 * * * *']
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -98,8 +102,8 @@ export function SchedulesPanel({
         kind,
         scheduleExpr: scheduleExpr.trim(),
         prompt: prompt.trim(),
-        checkScript: checkScript.trim() || undefined,
-        verifyScript: verifyScript.trim() || undefined,
+        checkScript: kind === 'hook' ? checkScript.trim() || undefined : undefined,
+        verifyScript: reminder ? undefined : verifyScript.trim() || undefined,
       })
       if (!res.ok) {
         setError(res.error ?? '创建失败')
@@ -176,7 +180,7 @@ export function SchedulesPanel({
                     className={kind === 'hook' ? 'audit-filter on' : 'audit-filter'}
                     onClick={() => {
                       setKind('hook')
-                      if (scheduleExpr === 'every 1h' || parsed?.normalized.startsWith('once ')) setScheduleExpr('every 30s')
+                      if (scheduleExpr === 'every 1h' || reminder || parsed?.normalized.startsWith('once ')) setScheduleExpr('every 30s')
                     }}
                   >
                     ⚡ {t('schedules.kindHook')}
@@ -197,14 +201,14 @@ export function SchedulesPanel({
                   required
                 />
                 <div className="schedule-presets">
-                  {([...(kind === 'cron' ? ['once 1m'] : []), '* * * * *', 'every 1m', '0 * * * *', 'every 30s'] as const).map((p) => (
+                  {presets.map((p) => (
                     <button
                       type="button"
                       key={p}
                       className="preset-chip"
                       onClick={() => setScheduleExpr(p)}
                     >
-                      {p === 'once 1m' ? t('schedules.once') : p}
+                      {p === 'remind 1m' ? t('schedules.remind') : p === 'once 1m' ? t('schedules.once') : p}
                     </button>
                   ))}
                 </div>
@@ -212,12 +216,12 @@ export function SchedulesPanel({
             </label>
 
             <label className="schedule-field">
-              <span>{t('schedules.formPrompt')}</span>
+              <span>{t(reminder ? 'schedules.reminderText' : 'schedules.formPrompt')}</span>
               <textarea
                 rows={2}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="检查共享目录中的最新变化并向主聊天汇报关键要点…"
+                placeholder={reminder ? undefined : "检查共享目录中的最新变化并向主聊天汇报关键要点…"}
                 required
               />
             </label>
@@ -236,16 +240,18 @@ export function SchedulesPanel({
               </label>
             )}
 
-            <label className="schedule-field">
-              <span>{t('schedules.formVerifyScript')}</span>
-              <input
-                type="text"
-                className="mono-input"
-                value={verifyScript}
-                onChange={(e) => setVerifyScript(e.target.value)}
-                placeholder="test -f ~/alert.flag"
-              />
-            </label>
+            {!reminder && (
+              <label className="schedule-field">
+                <span>{t('schedules.formVerifyScript')}</span>
+                <input
+                  type="text"
+                  className="mono-input"
+                  value={verifyScript}
+                  onChange={(e) => setVerifyScript(e.target.value)}
+                  placeholder="test -f ~/alert.flag"
+                />
+              </label>
+            )}
 
             {error && <div className="approval-err">{error}</div>}
 
@@ -296,7 +302,7 @@ export function SchedulesPanel({
                           void onUpdate(task.id, { status: active ? 'paused' : 'active' })
                         }
                       >
-                        {active ? `⏸ ${t('schedules.pause')}` : `▶ ${t(task.scheduleExpr.startsWith('once ') ? 'schedules.rearm' : 'schedules.resume')}`}
+                        {active ? `⏸ ${t('schedules.pause')}` : `▶ ${t(/^(once|remind) /.test(task.scheduleExpr) ? 'schedules.rearm' : 'schedules.resume')}`}
                       </button>
                       <button
                         className="session-bar-btn"
