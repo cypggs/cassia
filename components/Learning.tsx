@@ -28,6 +28,9 @@ const time = (n: number) =>
   })
 
 const REASONS: Record<string, [string, string]> = {
+  timeout: ['探索请求超时', 'Research request timed out'],
+  generating: ['正在编写策略', 'Writing a policy'],
+  validating: ['等待独立评测', 'Awaiting evaluation'],
   passed: ['通过开发与独立验证', 'Passed dev and independent validation'],
   invalid: ['策略无效或不符合约束', 'Invalid strategy or violates constraints'],
   dev: ['未通过开发集检验', 'Did not pass development set'],
@@ -42,6 +45,7 @@ const REASONS: Record<string, [string, string]> = {
   disabled: ['学习已关停，未执行或已撤回', 'Learning disabled or stopped'],
 }
 const STATUS: Record<Trial['status'], [string, string]> = {
+  running: ['探索中', 'In progress'],
   active: ['生效中', 'Active'],
   rejected: ['未通过', 'Rejected'],
   retired: ['已退役', 'Retired'],
@@ -394,7 +398,15 @@ export default function Learning({
 
       <h3>{l('研究总消耗', 'Total research consumption')}</h3>
       <div className="ci-metrics ci-lmetrics">
-        <Metric k="Token" v={num(state.totalTokens)} d={l('累计模型 Token', 'Total model tokens')} />
+        <Metric
+          k="Token"
+          v={state.missingTokens && !state.totalTokens ? '—' : num(state.totalTokens)}
+          d={
+            state.missingTokens
+              ? l('另有 ' + state.missingTokens + ' 次用量未知', state.missingTokens + ' unknown usages')
+              : l('累计模型 Token', 'Total model tokens')
+          }
+        />
         <Metric
           k={l('累计金额', 'Total cost')}
           v={state.totalUsd == null ? l('未知', 'Unknown') : cost(state.totalUsd)}
@@ -467,7 +479,7 @@ export default function Learning({
                       </small>
                     </td>
                     <td>
-                      {ratio(t.dev, t.devTotal)}
+                      {t.version ? ratio(t.dev, t.devTotal) : '—'}
                       <small aria-hidden="true">{heads[2]}</small>
                     </td>
                     <td title={hasBlind ? undefined : l('本轮未进行盲测', 'No blind test for this round')}>

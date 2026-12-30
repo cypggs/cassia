@@ -223,3 +223,27 @@ test('research reports cache-inclusive tokens and only explicit prices', async (
   assert.equal(text, 'source')
   assert.deepEqual(metered, { tokens: 160, usd: undefined })
 })
+
+test('the background effort setting leaves all other providers and normal auxiliary calls untouched', async () => {
+  for (const [host, lowEffort, expected] of [
+    ['agent-gw.kimi.com', true, 'low'],
+    ['agent-gw.kimi.com', false, undefined],
+    ['api.anthropic.com', true, undefined],
+  ] as const) {
+    let effort: unknown
+    const res = await callAuxLlm('system', 'spec', {
+      env: {
+        ANTHROPIC_API_KEY: 'test-fake',
+        ANTHROPIC_BASE_URL: 'https://' + host,
+        AUX_LLM_MODEL: 'anthropic/k3.2-flash',
+      },
+      lowEffort,
+      fetchFn: async (_, opts) => {
+        effort = JSON.parse(String(opts?.body)).output_config?.effort
+        return Response.json({ content: [{ type: 'text', text: 'ok' }] })
+      },
+    })
+    assert.equal(res, 'ok')
+    assert.equal(effort, expected)
+  }
+})

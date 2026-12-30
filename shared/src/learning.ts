@@ -5,7 +5,7 @@ export type Trial = {
   realPassed?: number
   version: string
   at: number
-  status: 'rejected' | 'active' | 'retired' | 'withdrawn' | 'error'
+  status: 'running' | 'rejected' | 'active' | 'retired' | 'withdrawn' | 'error'
   reason: string
   bytes: number
   dev: number
@@ -29,6 +29,7 @@ export type LearningState = {
   history: { matched: number; correct: number; ms: number; tokens: number; calls: number; usd?: number }
   trials: Trial[]
   active?: string
+  missingTokens: number
   totalTokens: number
   unmetered: number
   totalUsd?: number

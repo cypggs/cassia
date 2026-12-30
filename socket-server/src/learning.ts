@@ -72,6 +72,7 @@ export class Learning {
   private epoch = 0
   private executing = false
   private ready = true
+  private pending = new Set<string>()
 
   constructor(
     file: string,
@@ -153,9 +154,15 @@ export class Learning {
       .all()
       .map((r) => JSON.parse(String(r.data)) as Trial)
     if (this.live && !trials.some((t) => t.id === this.live?.trial.id)) trials.push(this.live.trial)
+    for (const t of trials)
+      if (this.pending.has(t.id) && t.reason === 'interrupted') {
+        t.status = 'running'
+        t.reason = t.version ? 'validating' : 'generating'
+        t.elapsedMs = Date.now() - t.at
+      }
     const sums = this.db
       .prepare(
-        "SELECT sum(json_extract(data,'$.tokens')) tokens, sum(json_extract(data,'$.usd')) usd,count(*)-count(json_extract(data,'$.usd')) missing FROM trials",
+        "SELECT count(*)-count(json_extract(data,'$.tokens')) noTokens,sum(json_extract(data,'$.tokens')) tokens, sum(json_extract(data,'$.usd')) usd,count(*)-count(json_extract(data,'$.usd')) missing FROM trials",
       )
       .get()!
     return {
@@ -169,6 +176,7 @@ export class Learning {
       trials,
       active: this.live?.trial.version,
       totalTokens: Number(sums.tokens),
+      missingTokens: Number(sums.noTokens),
       unmetered: Number(sums.missing),
       totalUsd: sums.missing || sums.usd == null ? undefined : Number(sums.usd),
     }
@@ -244,6 +252,7 @@ export class Learning {
         if (!job.signal.aborted) this.cfg.lastError = 'invalid'
       })
       .finally(() => {
+        this.pending.clear()
         this.job = undefined
       })
   }
@@ -282,13 +291,15 @@ export class Learning {
         hitMs: 0,
       }
       const r: RecordRow = { trial, key, code: '' }
+      this.pending.add(trial.id)
       this.cfg.used++
       this.save(r)
       // Only the public specification, provider-generated code and public fixture feedback can leave.
       const code = await this.propose(system, contract + '\n' + feedback, {
         signal,
-        maxTokens: 2048,
-        timeoutMs: 45_000,
+        maxTokens: 4096,
+        lowEffort: true,
+        timeoutMs: 120_000,
         onUsage: (u) => Object.assign(trial, u),
       })
       if (signal.aborted) {
@@ -297,8 +308,8 @@ export class Learning {
       }
       trial.elapsedMs = Date.now() - trial.at
       if (!code) {
-        trial.reason = 'provider'
-        this.cfg.lastError = 'provider'
+        trial.reason = trial.elapsedMs >= 120000 ? 'timeout' : 'provider'
+        this.cfg.lastError = trial.reason
         this.save(r)
         break
       }

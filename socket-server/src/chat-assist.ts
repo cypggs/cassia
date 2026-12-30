@@ -17,6 +17,7 @@ export interface AuxLlmOptions {
   env?: NodeJS.ProcessEnv
   fetchFn?: typeof fetch
   signal?: AbortSignal
+  lowEffort?: boolean
   onUsage?: (usage: { tokens?: number; usd?: number }) => void
 }
 
@@ -65,6 +66,8 @@ export async function callAuxLlm(
         body: JSON.stringify({
           model,
           max_tokens: maxTokens,
+          ...(opts.lowEffort && model==='k3.2-flash' && new URL(base).hostname==='agent-gw.kimi.com'
+            ? {thinking:{type:'adaptive'},output_config:{effort:'low'}} : {}),
           system,
           messages: [{ role: 'user', content: user }],
         }),
