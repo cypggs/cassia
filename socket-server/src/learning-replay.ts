@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { tokens, type TraceRow } from '../../shared/src/insights.js'
+import { patterns } from './learning-patterns.js'
+import { tokens, type InsightTrace, type TraceRow } from '../../shared/src/insights.js'
 import type { LearningState } from '../../shared/src/learning.js'
 import type { Insights } from './insights.js'
 import type { Store } from './store.js'
@@ -207,23 +208,30 @@ export async function discover(source: Source, store: Events, signal: AbortSigna
 export async function evidence(source: Source, store: Events) {
   const view = source.request(owner, { op: 'list', days: 30 })
   if (!view.ok || !view.enabled) return
-  const recent = (view.rows ?? [])
-    .filter(
-      (r) =>
-        r.source === 'side' &&
-        r.state === 'ended' &&
-        r.event &&
-        r.tools === 1 &&
-        !r.errors &&
-        !r.steers &&
-        !r.handoffs &&
-        !r.dropped &&
-        !r.times.approval,
-    )
-    .slice(0, 96)
-  if (!recent.some((r) => r.policy)) return
+  const pool: InsightTrace[] = []
+  for (const row of (view.rows ?? [])
+    .filter((r) => (r.source === 'main' || r.source === 'side') && r.state !== 'live' && r.tools > 0)
+    .slice(0, 96)) {
+    if (pool.length % 8 === 0) await new Promise<void>((resolve) => setImmediate(resolve))
+    const t = source.request(owner, { op: 'trace', id: row.id })
+    if (t.ok && t.trace) pool.push(t.trace)
+  }
+  const recent = pool.filter(
+    (r) =>
+      r.source === 'side' &&
+      r.state === 'ended' &&
+      r.event &&
+      r.tools === 1 &&
+      !r.errors &&
+      !r.steers &&
+      !r.handoffs &&
+      !r.dropped &&
+      !r.times.approval &&
+      r.steps.some((s) => s.name === 'cassia_insights' && s.state === 'ok'),
+  )
   const before = new Map<string, { row: TraceRow; correct: boolean }[]>()
   const summary = {
+    patterns: patterns(pool),
     pairs: 0,
     beforeMs: 0,
     afterMs: 0,
@@ -237,9 +245,8 @@ export async function evidence(source: Source, store: Events) {
     previousCorrect: 0,
     pairedCorrect: 0,
   }
+  if (!recent.some((r) => r.policy)) return summary
   for (const row of recent.reverse()) {
-    const t = source.request(owner, { op: 'trace', id: row.id })
-    if (!t.ok || !t.trace?.steps.some((s) => s.name === 'cassia_insights' && s.state === 'ok')) continue
     await new Promise<void>((resolve) => setImmediate(resolve))
     const result = await replay(row, store).catch(() => undefined)
     if (!result) continue

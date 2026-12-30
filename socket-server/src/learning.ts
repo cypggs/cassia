@@ -177,7 +177,7 @@ export class Learning {
       }
     const sums = this.db
       .prepare(
-        "SELECT count(*)-count(json_extract(data,'$.tokens')) noTokens,sum(json_extract(data,'$.tokens')) tokens, sum(json_extract(data,'$.usd')) usd,count(*)-count(json_extract(data,'$.usd')) missing FROM trials",
+        "SELECT sum(json_extract(data,'$.elapsedMs')) elapsed,count(*)-count(json_extract(data,'$.tokens')) noTokens,sum(json_extract(data,'$.tokens')) tokens, sum(json_extract(data,'$.usd')) usd,count(*)-count(json_extract(data,'$.usd')) missing FROM trials",
       )
       .get()!
     return {
@@ -191,6 +191,7 @@ export class Learning {
       trials,
       active: this.live?.trial.version,
       totalTokens: Number(sums.tokens),
+      researchMs: Number(sums.elapsed),
       missingTokens: Number(sums.noTokens),
       unmetered: Number(sums.missing),
       totalUsd: sums.missing || sums.usd == null ? undefined : Number(sums.usd),
@@ -286,8 +287,18 @@ export class Learning {
       return
     }
     this.save()
+    // Recheck coverage locally before spending on another discovery. A manual
+    // challenger can always compete on the same fresh test within budget.
+    if (!manual && this.live) {
+      const cases = train.concat(test)
+      const coverage = await this.score(this.live.code, cases, signal)
+      signal.throwIfAborted()
+      if (coverage.count === cases.length || !coverage.complete) return
+    }
     const dev = examples.concat(train)
-    let feedback = ''
+    const alternative =
+      '用紧凑的正则做参数提取。严格拒绝歧义、未知参数、未要求只回复或只返回、非 2 至 5 项、重复字段。无需解释。'
+    let feedback = this.live ? alternative : ''
     const candidates: RecordRow[] = []
     for (let i = 0; i < 2; i++) {
       signal.throwIfAborted()
@@ -314,9 +325,9 @@ export class Learning {
       // Only the public specification, provider-generated code and public fixture feedback can leave.
       const code = await this.propose(system, contract + '\n' + feedback, {
         signal,
-        maxTokens: 8192,
+        maxTokens: 4096,
         lowEffort: true,
-        timeoutMs: 260_000,
+        timeoutMs: 150_000,
         onUsage: (u) => Object.assign(trial, u),
       })
       if (signal.aborted) {
@@ -325,7 +336,7 @@ export class Learning {
       }
       trial.elapsedMs = Date.now() - trial.at
       if (!code) {
-        trial.reason = trial.elapsedMs >= 260000 ? 'timeout' : trial.tokens ? 'noProgram' : 'provider'
+        trial.reason = trial.elapsedMs >= 150000 ? 'timeout' : trial.tokens ? 'noProgram' : 'provider'
         this.cfg.lastError = trial.reason
         this.save(r)
         break
@@ -369,9 +380,9 @@ export class Learning {
           JSON.stringify(result.missed.filter((n) => n < examples.length).map((n) => examples[n]))
       } else {
         candidates.push(r)
-        feedback = '换一种简洁实现，增强对不匹配请求的拒绝能力。'
+        feedback = alternative
       }
-      feedback += '\n上一版程序 ' + JSON.stringify(source)
+      if (trial.reason === 'dev') feedback += '\n上一版程序 ' + JSON.stringify(source)
       this.save(r)
     }
     if (!candidates.length) return
@@ -463,13 +474,14 @@ export class Learning {
         const args = { op: 'summary', ...scope }
         const at = Date.now()
         const data = this.source.query(owner, sid, args)
+        const end = Date.now()
         const result = data.ok && project(data, fields)
         if (result) {
           this.invalidate()
           row.trial.hits++
           row.trial.hitMs += Date.now() - start
           this.save(row)
-          return { ...result, args, at, version: row.trial.version }
+          return { ...result, args, at, end, version: row.trial.version }
         }
       }
     } catch {

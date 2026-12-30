@@ -18,7 +18,7 @@ import type { BridgePromptAssemblyReport, RuntimeBridge } from './bridge.js'
 const DAY = 86400000
 const MAX_STEPS = 512
 const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0)
-const toolNames = new Set([
+export const toolNames: ReadonlySet<string> = new Set([
   'bash',
   'edit',
   'write',
@@ -227,7 +227,15 @@ export class Insights {
         issues: [],
         ...partition([], 0),
       }
-      const t: Turn = { owner, data, refs: new Map(), remaining: 2048, seen: new Map(), open: new Map(), usageIds: new Set() }
+      const t: Turn = {
+        owner,
+        data,
+        refs: new Map(),
+        remaining: 2048,
+        seen: new Map(),
+        open: new Map(),
+        usageIds: new Set(),
+      }
       this.active.set(sid, t)
       if (now > start) add(t, { lane: 'queue', at: 0, end: now - start, state: 'ok' })
       add(t, { lane: 'sandbox', at: now - start }, 'sandbox')
@@ -239,14 +247,14 @@ export class Insights {
     return this.active.has(sid)
   }
 
-  policy(sid:string,version:string,at:number){
-    const t=this.active.get(sid)
-    if(!t)return
-    close(t,'sandbox',at-t.data.start)
-    t.data.policy=version
-    t.data.model='—'
-    t.data.sandbox='QuickJS · WASM'
-    t.data.usage={input:0,output:0,read:0,write:0,usd:0}
+  policy(sid: string, version: string, at: number) {
+    const t = this.active.get(sid)
+    if (!t) return
+    close(t, 'sandbox', at - t.data.start)
+    t.data.policy = version
+    t.data.model = '—'
+    t.data.sandbox = 'QuickJS · WASM'
+    t.data.usage = { input: 0, output: 0, read: 0, write: 0, usd: 0 }
   }
 
   ready(sid: string) {
@@ -310,7 +318,7 @@ export class Insights {
     if (!t) return
     this.safe(() => {
       const r = t.data,
-        at = this.clock() - r.start
+        at = (r.policy && e.type === 'toolUsed' ? e.timestamp : this.clock()) - r.start
       switch (e.type) {
         case 'chat':
           if (e.sender === 'assistant' && !e.origin && e.content?.trim()) link(t, t.modelStep, e)
@@ -352,16 +360,20 @@ export class Insights {
             if (fingerprint) t.seen.set(fingerprint, r.steps.length)
             r.firstAction ??= at
             r.tools++
-            link(t, add(
+            link(
               t,
-              {
-                lane: ['agent', 'delegate', 'subagent'].includes(name) ? 'agent' : 'tool',
-                at,
-                name,
-                repeatOf: prev,
-              },
-              key,
-            ), e)
+              add(
+                t,
+                {
+                  lane: ['agent', 'delegate', 'subagent'].includes(name) ? 'agent' : 'tool',
+                  at,
+                  name,
+                  repeatOf: prev,
+                },
+                key,
+              ),
+              e,
+            )
           } else {
             const s = close(t, key, at, e.status === 'error' ? 'error' : 'ok')
             link(t, s, e)
@@ -407,9 +419,16 @@ export class Insights {
     t.data.state = state
     for (const key of t.open.keys()) close(t, key, now - t.data.start, 'cut')
     this.safe(() => this.save(t, now))
-    const r=t.data
-    if(this.onSample && state==='ended' && r.source==='side' && !r.policy && r.tools===1 &&
-      r.steps.some(s=>s.name==='cassia_insights')) this.onSample()
+    const r = t.data
+    if (
+      this.onSample &&
+      state === 'ended' &&
+      r.source === 'side' &&
+      !r.policy &&
+      r.tools === 1 &&
+      r.steps.some((s) => s.name === 'cassia_insights')
+    )
+      this.onSample()
   }
 
   private save(t: Turn, now: number) {
@@ -423,7 +442,14 @@ export class Insights {
     }
     this.db
       .prepare('INSERT OR REPLACE INTO traces VALUES (?,?,?,?,?,?)')
-      .run(t.owner, r.id, r.session, r.start, JSON.stringify(row), JSON.stringify(r.steps.map(s => ({...s, refs: t.refs.get(s)}))))
+      .run(
+        t.owner,
+        r.id,
+        r.session,
+        r.start,
+        JSON.stringify(row),
+        JSON.stringify(r.steps.map((s) => ({ ...s, refs: t.refs.get(s) }))),
+      )
     if (r.state !== 'live')
       this.db
         .prepare(
@@ -469,7 +495,7 @@ export class Insights {
       refs?.push(s.refs ?? [])
       delete s.refs
     }
-    return {...r, steps}
+    return { ...r, steps }
   }
 
   step(owner: string, id: unknown, index: unknown) {

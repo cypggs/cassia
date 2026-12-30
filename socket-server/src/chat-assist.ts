@@ -37,8 +37,12 @@ export async function callAuxLlm(
   const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout
   const report = (u?: Record<string, number>) => {
     if (!opts.onUsage || !u) return
-    const count = u.total_tokens ?? (u.input_tokens + u.output_tokens +
-      (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0))
+    const count =
+      u.total_tokens ??
+      u.input_tokens +
+        u.output_tokens +
+        (u.cache_creation_input_tokens ?? 0) +
+        (u.cache_read_input_tokens ?? 0)
     opts.onUsage({
       tokens: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
       usd: Number.isFinite(u.cost_usd) && u.cost_usd >= 0 ? u.cost_usd : undefined,
@@ -57,7 +61,8 @@ export async function callAuxLlm(
           ? 'claude-haiku-4-5'
           : rawModel
       const res = await fetchFn(messagesEndpoint(base, '/v1/messages').toString(), {
-        method: 'POST', redirect: 'error',
+        method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-api-key': anthropicKey,
@@ -66,8 +71,9 @@ export async function callAuxLlm(
         body: JSON.stringify({
           model,
           max_tokens: maxTokens,
-          ...(opts.lowEffort && model==='k3.2-flash' && new URL(base).hostname==='agent-gw.kimi.com'
-            ? {thinking:{type:'adaptive'},output_config:{effort:'low'}} : {}),
+          ...(opts.lowEffort && model === 'k3.2-flash' && new URL(base).hostname === 'agent-gw.kimi.com'
+            ? { thinking: { type: 'adaptive' }, output_config: { effort: 'low' } }
+            : {}),
           system,
           messages: [{ role: 'user', content: user }],
         }),

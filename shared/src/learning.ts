@@ -22,6 +22,17 @@ export type Trial = {
 export type LearningState = {
   manage?: boolean
   evidence?: {
+    patterns: {
+      tools: string[]
+      runs: number
+      ms: number
+      tokens: number
+      metered: number
+      calls: number
+      failed: number
+      retries: number
+      waitMs: number
+    }[]
     pairs: number
     beforeMs: number
     afterMs: number
@@ -44,6 +55,7 @@ export type LearningState = {
   trials: Trial[]
   active?: string
   missingTokens: number
+  researchMs: number
   totalTokens: number
   unmetered: number
   totalUsd?: number

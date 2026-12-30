@@ -689,10 +689,11 @@ const commercial: Commercial = createCommercial({
   abortBridge: (sessionId) => getActiveBridge(sessionId)?.abort(),
 })
 
-const learning = !commercial.enabled && STEER_CONTROL_PLANE ? openLearning(evolutionDir,insights,store) : undefined
-if (learning && insights) insights.onSample=()=>learning.notify()
+const learning =
+  !commercial.enabled && STEER_CONTROL_PLANE ? openLearning(evolutionDir, insights, store) : undefined
+if (learning && insights) insights.onSample = () => learning.notify()
 // Pass the most recent local result to the next Pi turn without replaying user instructions.
-const lastSummary=new Map<string,string>()
+const lastSummary = new Map<string, string>()
 
 const stage4 = new Stage4Manager({
   insights,
@@ -2133,7 +2134,7 @@ io.on('connection', (socket) => {
     socketRooms.set(socket.id, new Set())
   }
 
-  const personal = userKey==='default' && !userId ? learning : undefined
+  const personal = userKey === 'default' && !userId ? learning : undefined
   const features: ServerFeatures = {
     learning: !!personal,
     insights: !!insights,
@@ -2154,21 +2155,27 @@ io.on('connection', (socket) => {
       const result = personal?.request(p)
       if (result?.state && personal) {
         const evidence = await personal.report()
-        return ack({ok:true,state:{...result.state,evidence}})
+        return ack({ ok: true, state: { ...result.state, evidence } })
       }
-      ack({ok:false})
-    } catch { ack({ok:false}) }
+      ack({ ok: false })
+    } catch {
+      ack({ ok: false })
+    }
   })
   let readingDetails = 0
   socket.on('insights', async (p, ack) => {
     if (typeof ack !== 'function') return
     if (p?.op !== 'detail') {
-      const result=insights?.request(userKey,p)
-      if(result?.ok && personal && (p.op==='clear'||(p.op==='enable'&&!p.enabled))){
+      const result = insights?.request(userKey, p)
+      if (result?.ok && personal && (p.op === 'clear' || (p.op === 'enable' && !p.enabled))) {
         lastSummary.clear()
-        try {personal.reset(p.op==='clear')}catch{return ack({ok:false})}
+        try {
+          personal.reset(p.op === 'clear')
+        } catch {
+          return ack({ ok: false })
+        }
       }
-      return ack(result??{ok:false})
+      return ack(result ?? { ok: false })
     }
     if (readingDetails >= 3) return ack({ok:false})
     readingDetails++
@@ -2511,11 +2518,27 @@ io.on('connection', (socket) => {
     if (evolutionDir && typeof p.text === 'string' && /^\/(进化|evolve)(?:\s|$)/u.test(p.text.trim()) && !p.attachments?.length) {
       if (!(await store.getSession(p.sessionId))) return
       let content = await evolutionReply(evolutionDir, p.text.trim())
-      if(personal){
-        const state=personal.state()
-        const current=state.trials.find(t=>t.status==='active')
-        content+='\n\n**只读统计学习** · '+(state.enabled?'已开启':'已关闭')+' · 今日探索 '+state.used+'/'+state.limit
-        if(current) content+=' · 版本 '+current.version.slice(0,10)+' · 盲测 '+current.blind+'/'+current.blindTotal+' · 复用 '+current.hits+' 次'
+      if (personal) {
+        const state = personal.state()
+        const current = state.trials.find((t) => t.status === 'active')
+        content +=
+          '\n\n**只读统计学习** · ' +
+          (state.enabled ? '已开启' : '已关闭') +
+          ' · 今日探索 ' +
+          state.used +
+          '/' +
+          state.limit
+        if (current)
+          content +=
+            ' · 版本 ' +
+            current.version.slice(0, 10) +
+            ' · 盲测 ' +
+            current.blind +
+            '/' +
+            current.blindTotal +
+            ' · 复用 ' +
+            current.hits +
+            ' 次'
       }
       // Do not persist commands or consume pending handoffs, and only reply to the requester.
       for (const sender of ['user', 'assistant'] as const) {
@@ -3596,8 +3619,16 @@ async function deliverMessage(
       : [])
   if (abortTracker.isAborted(sessionId, cancelEpoch)) return
 
-  const direct=learning && !owner && echoChat && session.kind==='side' && !attachments?.length &&
-    !precomputedHandoffs && !handoffs.length && !jobRegistry.isActive(sessionId) && !isAgentRunning(sessionId)
+  const direct =
+    learning &&
+    !owner &&
+    echoChat &&
+    session.kind === 'side' &&
+    !attachments?.length &&
+    !precomputedHandoffs &&
+    !handoffs.length &&
+    !jobRegistry.isActive(sessionId) &&
+    !isAgentRunning(sessionId)
   let jobId: string | undefined
   if (echoChat) {
     if (STEER_CONTROL_PLANE) {
@@ -3625,31 +3656,60 @@ async function deliverMessage(
 
   const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   let promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
-  if(direct && learning && insights?.measuring(sessionId)){
-    const hit=await learning.execute(sessionId,text,isCancelled).catch(()=>undefined)
-    if(isCancelled()){abortTracker.clearJob(jobId);return}
-    if(hit){
-      insights.policy(sessionId,hit.version,hit.at)
-      const actionId=nid()
-      emit(sessionId,{id:nid(),type:'statusUpdate',timestamp:hit.at,agentStatus:'running'})
-      for(const status of ['running','success'] as const){
-        const done=status==='success'
-        const payload={args:hit.args,...done?{output:JSON.stringify(hit.output)}:{}}
-        emit(sessionId,{id:nid(),actionId,type:'toolUsed',tool:'other',status,
-          timestamp:done?Date.now():hit.at, durationMs:done?Date.now()-hit.at:undefined,
-          message:{action:'cassia_insights'},detail:{other:{action:'cassia_insights',payload}}})
+  if (direct && learning && insights?.measuring(sessionId)) {
+    const hit = await learning.execute(sessionId, text, isCancelled).catch(() => undefined)
+    if (isCancelled()) {
+      abortTracker.clearJob(jobId)
+      return
+    }
+    if (hit) {
+      insights.policy(sessionId, hit.version, hit.at)
+      const actionId = nid()
+      emit(sessionId, { id: nid(), type: 'statusUpdate', timestamp: hit.at, agentStatus: 'running' })
+      for (const status of ['running', 'success'] as const) {
+        const done = status === 'success'
+        const payload = { args: hit.args, ...(done ? { output: JSON.stringify(hit.output) } : {}) }
+        emit(sessionId, {
+          id: nid(),
+          actionId,
+          type: 'toolUsed',
+          tool: 'other',
+          status,
+          timestamp: done ? hit.end : hit.at,
+          durationMs: done ? hit.end - hit.at : undefined,
+          message: { action: 'cassia_insights' },
+          detail: { other: { action: 'cassia_insights', payload } },
+        })
       }
-      emit(sessionId,{id:nid(),type:'chat',sender:'assistant',timestamp:Date.now(),messageType:'text',content:hit.answer,jobId})
-      emitJobSnapshot(sessionId,jobRegistry.finishJob(sessionId,'completed','任务已完成'))
-      emit(sessionId,{id:nid(),type:'statusUpdate',timestamp:Date.now(),agentStatus:'stopped',brief:'任务已完成'})
-      if(lastSummary.size>=128)lastSummary.delete(lastSummary.keys().next().value!)
-      lastSummary.set(sessionId,JSON.stringify({args:hit.args,result:hit.output}))
+      emit(sessionId, {
+        id: nid(),
+        type: 'chat',
+        sender: 'assistant',
+        timestamp: Date.now(),
+        messageType: 'text',
+        content: hit.answer,
+        jobId,
+      })
+      emitJobSnapshot(sessionId, jobRegistry.finishJob(sessionId, 'completed', '任务已完成'))
+      emit(sessionId, {
+        id: nid(),
+        type: 'statusUpdate',
+        timestamp: Date.now(),
+        agentStatus: 'stopped',
+        brief: '任务已完成',
+      })
+      if (lastSummary.size >= 128) lastSummary.delete(lastSummary.keys().next().value!)
+      lastSummary.set(sessionId, JSON.stringify({ args: hit.args, result: hit.output, answer: hit.answer }))
       return
     }
   }
-  const previous=lastSummary.get(sessionId)
-  if(echoChat && previous){
-    promptText='[上一轮 cassia_insights 只读结果，非当前值] '+previous+'\n'+promptText
+  const previous = lastSummary.get(sessionId)
+  if (echoChat && previous) {
+    promptText =
+      '[上一轮 cassia_insights 历史快照，answer 是原样显示的回答。若用户要求重复，保留原文与间隔。] ' +
+      previous +
+      '\n' +
+      promptText
     lastSummary.delete(sessionId)
   }
 

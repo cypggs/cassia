@@ -249,18 +249,6 @@ export default function Learning({
           )}
         </form>
       )}
-      <p>
-        {l(
-          '在旁聊中明确指定 cassia_insights 查询范围、指标和顺序时，已验证的策略可直接查询实时数字。其他问题仍交给模型。',
-          'A verified policy can read live metrics in one call for explicit cassia_insights requests in side chats. Other requests continue to the model.',
-        )}
-      </p>
-      {!state.manage && (
-        <p className="ci-note">
-          {state.enabled ? l('学习已开启', 'Learning on') : l('学习已关闭', 'Learning off')} ·{' '}
-          {l('只读视图', 'Read-only view')}
-        </p>
-      )}
       {state.manage && (
         <div className="ci-line ci-lbar">
           <button
@@ -304,9 +292,18 @@ export default function Learning({
           </button>
         </div>
       )}
-      <p>
+      <p className="ci-lusage">
         {l('今日探索请求', 'Model requests used today')} <b>{num(state.used)}</b> / {num(state.limit)} ·{' '}
         {l('硬上限', 'Host cap')} {num(cap)} · {running ? l('探索中', 'Running') : l('空闲', 'Idle')}
+        {!state.manage &&
+          ' · ' +
+            (state.enabled ? l('已开启 · 只读', 'On · Read only') : l('已关闭 · 只读', 'Off · Read only'))}
+      </p>
+      <p className="ci-lnote">
+        {l(
+          '开启后，新样本可触发探索。每轮最多两次请求，额度按北京时间重置。',
+          'New samples trigger up to two requests per round. Budget resets at midnight in Shanghai.',
+        )}
       </p>
       {recording === false && (
         <p className="ci-note">
@@ -321,15 +318,9 @@ export default function Learning({
           )}
         </p>
       )}
-      <p>
-        {l(
-          '开启后，新样本可触发探索。每轮最多两次请求，额度按北京时间重置。',
-          'New samples trigger up to two requests per round. Budget resets at midnight in Shanghai.',
-        )}
-      </p>
 
       {!!audit?.pairs && (
-        <section className="ci-evidence">
+        <section className="ci-evidence ci-lcompare">
           <h3>
             {l('同一请求，前后对照', 'Matched requests')}{' '}
             <small>{l(audit.pairs + ' 对', audit.pairs + ' pairs')}</small>
@@ -356,18 +347,32 @@ export default function Learning({
               d={l('含缓存读写', 'Including cache')}
             />
           </div>
-          <p>
+          <p className="ci-lnote">
             {l(
-              '仅对比同版本、原文相同的先后两次执行。每条基线只用一次，探索消耗另计。',
+              '仅匹配同版本、同原文的先后两次执行，每条基线只用一次。探索消耗另计。',
               'Same release and exact text. Each prior baseline is used once. Research usage is separate.',
             )}
           </p>
+          <p className="ci-lnote">
+            {l('配对任务合计用时差 ', 'Observed time difference ')}
+            {ms(Math.abs(audit.beforeMs - audit.afterMs))} ·{' '}
+            {l('后台探索累计 ', 'Total background research ')}
+            {ms(state.researchMs)}
+            {(state.missingTokens > 0 || state.totalUsd == null) &&
+              l(' · 成本数据不全，无法判断是否回本', ' · Incomplete cost data')}
+          </p>
         </section>
       )}
-      <h3>
+      <h3 className="ci-lsec">
         {l('版本复用', 'Policy reuse')}{' '}
         <small>{state.active ? l('版本 ', 'Version ') + state.active.slice(0, 12) : ''}</small>
       </h3>
+      <p className="ci-lnote">
+        {l(
+          '在旁聊中明确指定 cassia_insights 查询范围、指标和顺序时，已验证的策略可直接查询实时数字。其他问题仍交给模型。',
+          'A verified policy can read live metrics in one call for explicit cassia_insights requests in side chats. Other requests continue to the model.',
+        )}
+      </p>
       {state.active && activeTrial ? (
         <div className="ci-metrics ci-lmetrics">
           <Metric
@@ -413,7 +418,7 @@ export default function Learning({
         </p>
       )}
 
-      <h3>{l('历史基线', 'Historical baseline')}</h3>
+      <h3 className="ci-lsec">{l('历史基线', 'Historical baseline')}</h3>
       <div className="ci-metrics ci-lmetrics">
         <Metric
           k={l('样本数', 'Matched samples')}
@@ -433,15 +438,48 @@ export default function Learning({
           d={l('历史累计调用', 'Historical total calls')}
         />
       </div>
-      <p>
+      <p className="ci-lnote">
         {l(
           '基线来自最近 30 天的旁聊。按当时工具返回值核对，历史总量不代表实际节省。',
           'Last 30 days of side chats, checked against captured tool results. Historical totals are not savings.',
         )}
       </p>
 
-      <h3>{l('研究总消耗', 'Total research consumption')}</h3>
+      {!!audit?.patterns?.length && (
+        <details className="ci-patterns">
+          <summary>
+            {l('还发现了哪些重复操作', 'Repeated tool sequences')} · {audit.patterns.length}
+          </summary>
+          <p>
+            {l(
+              '按累计耗时排序。仅观察近 30 天最多 96 条人工任务，其他操作尚需独立评测，未开放自动执行。',
+              'Up to 96 recent interactive traces by total time. Other operations need independent checks before activation.',
+            )}
+          </p>
+          {audit.patterns.map((x, i) => (
+            <div key={i}>
+              <b>{x.tools.join(' → ')}</b>
+              <span>
+                {l(x.runs + ' 次任务', x.runs + ' tasks')} · {ms(x.ms)} · {num(x.calls)}{' '}
+                {l('次推理', 'calls')} · {x.metered ? num(x.tokens) : '—'} Token
+              </span>
+              <small>
+                {l('排队与审批 ', 'Queue and approvals ')}
+                {ms(x.waitMs)} · {l('失败 ', 'Failures ')}
+                {x.failed} · {l('重试 ', 'Retries ')}
+                {x.retries}
+              </small>
+            </div>
+          ))}
+        </details>
+      )}
+      <h3 className="ci-lsec">{l('研究总消耗', 'Total research consumption')}</h3>
       <div className="ci-metrics ci-lmetrics">
+        <Metric
+          k={l('探索耗时', 'Research time')}
+          v={ms(state.researchMs)}
+          d={l('含失败尝试', 'Including failed attempts')}
+        />
         <Metric
           k="Token"
           v={state.missingTokens && !state.totalTokens ? '—' : num(state.totalTokens)}
@@ -467,10 +505,10 @@ export default function Learning({
         />
       </div>
 
-      <h3>
+      <h3 className="ci-lsec">
         {l('实验履历', 'Experiment history')} <small>{state.trials.length}</small>
       </h3>
-      <p>
+      <p className="ci-lnote">
         {l(
           '盲测分开列出经过安全校验的结果、程序原始结果和其中的历史留出样本。其余为合成题。',
           'Blind scores show guarded results, raw predictions and the held-out historical subset. The other cases are synthetic.',
@@ -523,10 +561,15 @@ export default function Learning({
                       </small>
                     </td>
                     <td>
+                      <small className="ci-lk" aria-hidden="true">
+                        {heads[2]}
+                      </small>
                       {t.version ? ratio(t.dev, t.devTotal) : '—'}
-                      <small aria-hidden="true">{heads[2]}</small>
                     </td>
                     <td title={hasBlind ? undefined : l('本轮未进行盲测', 'No blind test for this round')}>
+                      <small className="ci-lk" aria-hidden="true">
+                        {heads[3]}
+                      </small>
                       {hasBlind ? ratio(t.blind!, t.blindTotal!) : '—'}
                       {t.rawBlind != null && (
                         <small className="ci-lsub">
@@ -540,19 +583,23 @@ export default function Learning({
                           {ratio(t.realPassed!, t.realTotal)}
                         </small>
                       )}
-                      <small aria-hidden="true">
-                        {hasBlind ? heads[3] : l('未盲测', 'Not blind-tested')}
+                    </td>
+                    <td>
+                      <small className="ci-lk" aria-hidden="true">
+                        {heads[4]}
                       </small>
-                    </td>
-                    <td>
                       {kb(t.bytes)}
-                      <small aria-hidden="true">{heads[4]}</small>
                     </td>
                     <td>
+                      <small className="ci-lk" aria-hidden="true">
+                        {heads[5]}
+                      </small>
                       {num(t.hits)} / {num(t.fallbacks)}
-                      <small aria-hidden="true">{heads[5]}</small>
                     </td>
                     <td>
+                      <small className="ci-lk" aria-hidden="true">
+                        {heads[6]}
+                      </small>
                       {ms(t.elapsedMs)}
                       {(t.tokens != null || t.usd != null) && (
                         <small className="ci-lsub">
@@ -561,7 +608,6 @@ export default function Learning({
                           {t.usd != null ? cost(t.usd) : ''}
                         </small>
                       )}
-                      <small aria-hidden="true">{heads[6]}</small>
                     </td>
                   </tr>
                 )
