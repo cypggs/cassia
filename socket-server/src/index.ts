@@ -2148,9 +2148,16 @@ io.on('connection', (socket) => {
     promptPipeline: PROMPT_PIPELINE_ENABLED,
   }
   socket.emit('server_features', features)
-  socket.on('learning',(p,ack)=>{
-    if(typeof ack!=='function')return
-    try { ack(personal?.request(p)??{ok:false}) } catch {ack({ok:false})}
+  socket.on('learning', async (p, ack) => {
+    if (typeof ack !== 'function') return
+    try {
+      const result = personal?.request(p)
+      if (result?.state && personal) {
+        const evidence = await personal.report()
+        return ack({ok:true,state:{...result.state,evidence}})
+      }
+      ack({ok:false})
+    } catch { ack({ok:false}) }
   })
   let readingDetails = 0
   socket.on('insights', async (p, ack) => {
@@ -2383,6 +2390,7 @@ io.on('connection', (socket) => {
     const deleted = await store.deleteSession(p.sessionId)
     if (!deleted) return ack?.(false)
     lastSummary.delete(p.sessionId)
+    personal?.invalidate()
     insights?.forget(userKey,p.sessionId)
     if (userId) io.to(`user:${userId}`).emit('session_deleted', { sessionId: p.sessionId })
     else io.emit('session_deleted', { sessionId: p.sessionId })

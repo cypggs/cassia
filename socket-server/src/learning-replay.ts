@@ -201,3 +201,74 @@ export async function discover(source: Source, store: Events, signal: AbortSigna
     key: createHash('sha256').update(ids.join(',')).digest('hex'),
   }
 }
+
+// Descriptive, paired observations. One earlier baseline can explain at most one hit.
+// No prompt, per-user fingerprint, session or trace ID survives the request.
+export async function evidence(source: Source, store: Events) {
+  const view = source.request(owner, { op: 'list', days: 30 })
+  if (!view.ok || !view.enabled) return
+  const recent = (view.rows ?? [])
+    .filter(
+      (r) =>
+        r.source === 'side' &&
+        r.state === 'ended' &&
+        r.event &&
+        r.tools === 1 &&
+        !r.errors &&
+        !r.steers &&
+        !r.handoffs &&
+        !r.dropped &&
+        !r.times.approval,
+    )
+    .slice(0, 96)
+  if (!recent.some((r) => r.policy)) return
+  const before = new Map<string, { row: TraceRow; correct: boolean }[]>()
+  const summary = {
+    pairs: 0,
+    beforeMs: 0,
+    afterMs: 0,
+    beforeCalls: 0,
+    afterCalls: 0,
+    beforeTokens: 0,
+    afterTokens: 0,
+    unmetered: 0,
+    checked: 0,
+    correct: 0,
+    previousCorrect: 0,
+    pairedCorrect: 0,
+  }
+  for (const row of recent.reverse()) {
+    const t = source.request(owner, { op: 'trace', id: row.id })
+    if (!t.ok || !t.trace?.steps.some((s) => s.name === 'cassia_insights' && s.state === 'ok')) continue
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const result = await replay(row, store).catch(() => undefined)
+    if (!result) continue
+    const k = JSON.stringify([
+      row.version,
+      result.example.expected.current ? row.session : '',
+      result.example.text,
+    ])
+    const control = before.get(k) ?? []
+    if (!row.policy) {
+      if (row.calls > 0) before.set(k, [...control, { row, correct: result.correct }])
+      continue
+    }
+    summary.checked++
+    summary.correct += Number(result.correct)
+    const baseline = control.pop()
+    if (!baseline) continue
+    const a = baseline.row
+    summary.previousCorrect += Number(baseline.correct)
+    summary.pairs++
+    summary.pairedCorrect += Number(result.correct)
+    summary.beforeMs += a.ms
+    summary.afterMs += row.ms
+    summary.beforeCalls += a.calls
+    summary.afterCalls += row.calls
+    if (a.usage && row.usage) {
+      summary.beforeTokens += tokens(a)!
+      summary.afterTokens += tokens(row)!
+    } else summary.unmetered++
+  }
+  return summary
+}

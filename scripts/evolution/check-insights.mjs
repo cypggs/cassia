@@ -39,6 +39,14 @@ try {
     const models = trace.steps.filter((s) => s.lane === 'model')
     assert.equal(models.length, row.calls)
     assert.equal(trace.steps.filter((s) => s.lane === 'tool' || s.lane === 'agent').length, row.tools)
+    if (row.policy) {
+      assert.match(row.policy, /^[a-f0-9]{64}$/)
+      assert.equal(models.length, 0)
+      assert.equal(row.tools, 1)
+      assert.deepEqual(row.usage, { input: 0, output: 0, read: 0, write: 0, usd: 0 })
+      matched++
+      continue
+    }
     calls += models.length
     if (!row.usage || !models.length || !models.every((s) => s.usage)) {
       partial++

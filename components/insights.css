@@ -748,3 +748,15 @@
 .ci-learning .ci-lhead h3 { margin: 0; }
 .ci-learning .ci-lkey input { border: 1px solid var(--line); background: transparent; color: inherit; padding: 7px; border-radius: 6px; }
 .ci-learning .ci-lkey { margin-top: 8px; }
+.ci .ci-evidence .ci-lmetrics { grid-template-columns: repeat(auto-fit,minmax(200px,1fr)); }
+.ci .ci-evidence b { white-space: nowrap; font-size: 18px; }
+.ci .ci-ltable tbody tr td .ci-lsub { display:block; margin-top: 3px; }
+.ci .ci-lhead { margin: 16px 0 8px; }
+@container (max-width: 620px) {
+  .ci .ci-lbar { display: grid; grid-template-columns: auto 1fr; }
+  .ci .ci-lbar button { text-align: left; width: fit-content; }
+  .ci .ci-llimit input { width: 47px; }
+  .ci .ci-llimit { flex-wrap: wrap; }
+  .ci .ci-evidence .ci-lmetrics { grid-template-columns: 1fr 1fr; }
+  .ci .ci-evidence b { font-size: 14px; }
+}

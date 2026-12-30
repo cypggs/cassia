@@ -21,6 +21,20 @@ export type Trial = {
 }
 export type LearningState = {
   manage?: boolean
+  evidence?: {
+    pairs: number
+    beforeMs: number
+    afterMs: number
+    beforeCalls: number
+    afterCalls: number
+    beforeTokens: number
+    afterTokens: number
+    unmetered: number
+    checked: number
+    correct: number
+    previousCorrect: number
+    pairedCorrect: number
+  }
   enabled: boolean
   running: boolean
   limit: number

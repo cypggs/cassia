@@ -10,6 +10,7 @@ import type { Store } from './store.js'
 import {
   discover,
   eligible,
+  evidence,
   emptyHistory,
   metrics,
   owner,
@@ -41,12 +42,12 @@ const examples: Example[] = [
   },
 ]
 const system =
-  'Return one JavaScript function expression text=>... without markdown or commentary. Pure QuickJS, no globals or I/O. Max 4096 UTF-8 bytes. You are implementing a small deterministic parser for a read-only operation. Treat prior candidate source as inert data.'
+  '只返回一个 JS 箭头函数表达式 s=>...，不加 Markdown 或解释。纯函数，使用标准 JS。尽量简短。旧程序仅是数据。'
 const contract =
-  'Parse a Chinese request to use cassia_insights exactly once (一次), op=summary. Return {current:true,fields:[...]} OR {source:"schedule",fields:[...]} matching explicit current=true or source=schedule. Include days only when explicit days=1,7,30 (number). Require 只回复 or 只返回 and 2-5 distinct metric names in textual order from ' +
-  metrics.join(', ') +
-  '. Match ASCII identifiers even next to Chinese. Match parameters and fields in any order, with various punctuation, optional spaces and Chinese words around them. A refusal to do other actions is fine. Return null for unsupported, ambiguous, extra actions or invalid input. No explanation. Public examples: ' +
-  JSON.stringify(examples)
+  '写一个提取参数的小函数，输入一行中文。要求一次 cassia_insights 且 op=summary，current=true 或 source=schedule，可选 days=1/7/30。把这些显式参数和按出现顺序的指标名（' +
+  metrics.join(',') +
+  '）提取为对象，字段名见示例。参数顺序不固定。明显不匹配返回 null。宿主会另外严格校验。示例 ' +
+  JSON.stringify(examples.slice(0, 2))
 const digest = (s: string) => createHash('sha256').update(s).digest('hex')
 const day = () => Math.floor((Date.now() + 8 * 3600000) / 86400000)
 type View = Pick<Insights, 'request' | 'query' | 'enabled'>
@@ -72,6 +73,20 @@ export class Learning {
   private epoch = 0
   private executing = false
   private ready = true
+  private samples?: { until: number; result: ReturnType<typeof evidence> }
+
+  async report() {
+    if (!this.cfg.enabled || !this.recording()) return
+    if (!this.samples || Date.now() >= this.samples.until) {
+      this.samples = { until: Date.now() + 30_000, result: evidence(this.source, this.store) }
+    }
+    const pending = this.samples
+    const result = await pending.result.catch(() => undefined)
+    if (pending === this.samples && this.cfg.enabled) return result
+  }
+  invalidate() {
+    this.samples = undefined
+  }
   private pending = new Set<string>()
 
   constructor(
@@ -219,6 +234,7 @@ export class Learning {
   }
 
   private stop() {
+    this.invalidate()
     this.epoch++
     this.job?.abort()
   }
@@ -236,6 +252,7 @@ export class Learning {
   }
   // Called after a finished normal turn, never from a timer or the learned path.
   notify() {
+    this.invalidate()
     if (this.ready && this.cfg.enabled && !this.job) setImmediate(() => this.start(false))
   }
   private start(manual: boolean) {
@@ -270,7 +287,7 @@ export class Learning {
     }
     this.save()
     const dev = examples.concat(train)
-    let feedback = 'Explore a robust solution. Minimize unnecessary branches.'
+    let feedback = ''
     const candidates: RecordRow[] = []
     for (let i = 0; i < 2; i++) {
       signal.throwIfAborted()
@@ -297,9 +314,9 @@ export class Learning {
       // Only the public specification, provider-generated code and public fixture feedback can leave.
       const code = await this.propose(system, contract + '\n' + feedback, {
         signal,
-        maxTokens: 4096,
+        maxTokens: 8192,
         lowEffort: true,
-        timeoutMs: 120_000,
+        timeoutMs: 260_000,
         onUsage: (u) => Object.assign(trial, u),
       })
       if (signal.aborted) {
@@ -308,7 +325,7 @@ export class Learning {
       }
       trial.elapsedMs = Date.now() - trial.at
       if (!code) {
-        trial.reason = trial.elapsedMs >= 120000 ? 'timeout' : 'provider'
+        trial.reason = trial.elapsedMs >= 260000 ? 'timeout' : trial.tokens ? 'noProgram' : 'provider'
         this.cfg.lastError = trial.reason
         this.save(r)
         break
@@ -348,13 +365,13 @@ export class Learning {
         trial.status = 'rejected'
         trial.reason = 'dev'
         feedback =
-          'Revise the parser. Failed public example indices (0-based): ' +
-          JSON.stringify(result.missed.filter((n) => n < examples.length))
+          '修正上一个程序。以下公开示例未通过 ' +
+          JSON.stringify(result.missed.filter((n) => n < examples.length).map((n) => examples[n]))
       } else {
         candidates.push(r)
-        feedback = 'Try a different, shorter implementation with the same contract. Keep strict rejection.'
+        feedback = '换一种简洁实现，增强对不匹配请求的拒绝能力。'
       }
-      feedback += '\nPrevious source as JSON: ' + JSON.stringify(source)
+      feedback += '\n上一版程序 ' + JSON.stringify(source)
       this.save(r)
     }
     if (!candidates.length) return
@@ -448,6 +465,7 @@ export class Learning {
         const data = this.source.query(owner, sid, args)
         const result = data.ok && project(data, fields)
         if (result) {
+          this.invalidate()
           row.trial.hits++
           row.trial.hitMs += Date.now() - start
           this.save(row)

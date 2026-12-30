@@ -28,6 +28,7 @@ const time = (n: number) =>
   })
 
 const REASONS: Record<string, [string, string]> = {
+  noProgram: ['未生成程序', 'No program returned'],
   timeout: ['探索请求超时', 'Research request timed out'],
   generating: ['正在编写策略', 'Writing a policy'],
   validating: ['等待独立评测', 'Awaiting evaluation'],
@@ -194,6 +195,7 @@ export default function Learning({
     l('耗时', 'Elapsed'),
   ]
   const h = state.history
+  const audit = state.evidence
   return (
     <div className="ci-learning">
       {error && (
@@ -303,9 +305,8 @@ export default function Learning({
         </div>
       )}
       <p>
-        {l('今日已用模型请求', 'Model requests used today')} <b>{num(state.used)}</b> / {num(state.limit)} ·{' '}
-        {l('宿主上限', 'Host cap')} {num(cap)} ·{' '}
-        {running ? l('运行中，每 3 秒轻量刷新', 'Running, refreshing every 3s') : l('空闲', 'Idle')}
+        {l('今日探索请求', 'Model requests used today')} <b>{num(state.used)}</b> / {num(state.limit)} ·{' '}
+        {l('硬上限', 'Host cap')} {num(cap)} · {running ? l('探索中', 'Running') : l('空闲', 'Idle')}
       </p>
       {recording === false && (
         <p className="ci-note">
@@ -322,11 +323,47 @@ export default function Learning({
       )}
       <p>
         {l(
-          '开启后，遇到新的重复样本会自动探索，每轮最多两次请求。回滚会恢复上一版，首版撤回后关闭学习。',
-          'When enabled, new recurring tasks trigger up to two calls per round. Rollback restores the previous version or turns off learning.',
+          '开启后，新样本可触发探索。每轮最多两次请求，额度按北京时间重置。',
+          'New samples trigger up to two requests per round. Budget resets at midnight in Shanghai.',
         )}
       </p>
 
+      {!!audit?.pairs && (
+        <section className="ci-evidence">
+          <h3>
+            {l('同一请求，前后对照', 'Matched requests')}{' '}
+            <small>{l(audit.pairs + ' 对', audit.pairs + ' pairs')}</small>
+          </h3>
+          <div className="ci-metrics ci-lmetrics">
+            <Metric
+              k={l('平均耗时', 'Mean duration')}
+              v={ms(audit.beforeMs / audit.pairs) + ' → ' + ms(audit.afterMs / audit.pairs)}
+              d={l('从提交到结束', 'End to end')}
+            />
+            <Metric
+              k={l('核对正确', 'Correct outputs')}
+              v={audit.previousCorrect + '/' + audit.pairs + ' → ' + audit.pairedCorrect + '/' + audit.pairs}
+              d={l('按各自的工具快照', 'Against each tool snapshot')}
+            />
+            <Metric
+              k={l('模型调用', 'Model calls')}
+              v={num(audit.beforeCalls) + ' → ' + num(audit.afterCalls)}
+              d={l('配对样本合计', 'Paired totals')}
+            />
+            <Metric
+              k="Token"
+              v={audit.unmetered ? '—' : num(audit.beforeTokens) + ' → ' + num(audit.afterTokens)}
+              d={l('含缓存读写', 'Including cache')}
+            />
+          </div>
+          <p>
+            {l(
+              '仅对比同版本、原文相同的先后两次执行。每条基线只用一次，探索消耗另计。',
+              'Same release and exact text. Each prior baseline is used once. Research usage is separate.',
+            )}
+          </p>
+        </section>
+      )}
       <h3>
         {l('版本复用', 'Policy reuse')}{' '}
         <small>{state.active ? l('版本 ', 'Version ') + state.active.slice(0, 12) : ''}</small>
@@ -336,10 +373,17 @@ export default function Learning({
           <Metric
             k={l('真实复用次数', 'Real reuse hits')}
             v={num(activeTrial.hits)}
-            d={l('新任务实际命中', 'Actual hits on new tasks')}
+            d={
+              audit?.checked
+                ? l(
+                    '近期核对 ' + audit.correct + '/' + audit.checked,
+                    'Verified ' + audit.correct + '/' + audit.checked,
+                  )
+                : l('新任务实际命中', 'Actual hits on new tasks')
+            }
           />
           <Metric
-            k={l('复用总耗时', 'Total hit time')}
+            k={l('策略与查询耗时', 'Policy and query time')}
             v={ms(activeTrial.hitMs)}
             d={
               l('单次均值 ', 'Avg per hit ') +
@@ -369,7 +413,7 @@ export default function Learning({
         </p>
       )}
 
-      <h3>{l('历史样本统计（基线参考）', 'Historical sample totals (reference)')}</h3>
+      <h3>{l('历史基线', 'Historical baseline')}</h3>
       <div className="ci-metrics ci-lmetrics">
         <Metric
           k={l('样本数', 'Matched samples')}
@@ -417,9 +461,9 @@ export default function Learning({
           }
         />
         <Metric
-          k={l('未计量调用', 'Unmetered calls')}
+          k={l('缺少价格的请求', 'Unpriced calls')}
           v={num(state.unmetered)}
-          d={l('未计入费用的请求数', 'Calls without metered cost')}
+          d={l('不按免费计算', 'Excluded from cost totals')}
         />
       </div>
 

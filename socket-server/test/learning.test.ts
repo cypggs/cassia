@@ -9,7 +9,7 @@ import type { AgentEvent } from '@cassia/shared'
 import type { InsightTrace } from '../../shared/src/insights.js'
 import { callAuxLlm } from '../src/chat-assist.js'
 import { Learning } from '../src/learning.js'
-import { check, eligible, metrics, project } from '../src/learning-replay.js'
+import { check, eligible, evidence, metrics, project } from '../src/learning-replay.js'
 
 const key = randomBytes(32).toString('hex')
 const current =
@@ -104,7 +104,7 @@ test('quota is reserved before the request, survives clear and restart, and muta
     assert.equal(l.state().used, 1)
     assert.equal(l.state().totalTokens, 782)
     assert.equal(l.state().totalUsd, undefined)
-    assert.equal(l.state().trials[0].reason, 'provider')
+    assert.equal(l.state().trials[0].reason, 'noProgram')
     l.reset(true)
     const b = harness(async () => null, file).l
     assert.equal(b.state().trials.length, 0)
@@ -246,4 +246,42 @@ test('the background effort setting leaves all other providers and normal auxili
     assert.equal(res, 'ok')
     assert.equal(effort, expected)
   }
+})
+
+test('paired evidence requires the same release and text, never reuses a baseline, and checks tool values', async () => {
+  const rows = ['z', 'y', 'x', 'b'].map(
+    (sid, i) =>
+      ({
+        source: 'side',
+        id: sid,
+        event: sid,
+        session: sid,
+        state: 'ended',
+        policy: i < 3 ? 'hash' : undefined,
+        version: i === 2 ? 'another' : 'same',
+        calls: i === 3 ? 2 : 0,
+        tools: 1,
+        times: { approval: 0 },
+        ms: i === 3 ? 5000 : 170,
+        steps: [{ name: 'cassia_insights', state: 'ok' }],
+      }) as InsightTrace,
+  )
+  const r = await evidence(
+    { request: (_, p) => ({ ok: true, enabled: true, rows, trace: rows.find((r) => r.id === p.id) }) },
+    {
+      eventsForInsight: async (sid) => {
+        const events = archive(sid, scheduled)
+        if (sid !== 'b') Object.assign(events.at(-1)!, { content: '421 314' })
+        return events
+      },
+    },
+  )
+  assert.equal(r?.pairs, 1)
+  assert.equal(r?.correct, 3)
+  assert.equal(r?.pairedCorrect, 1)
+  assert.equal(r?.previousCorrect, 0)
+  assert.equal(r?.beforeMs, 5000)
+  assert.equal(r?.afterMs, 170)
+  assert.equal(r?.unmetered, 1)
+  assert(!JSON.stringify(r).includes(scheduled))
 })
