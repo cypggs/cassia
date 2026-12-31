@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { io } from 'socket.io-client'
 
+const htmlRequest = '请制作一个独立 HTML 网站 test-turn-2'
 const slow = process.env.REPLAY_SLOW === '1'
 let requests = 0
 let firstDeltaSeen = false
@@ -19,6 +20,7 @@ const model = createServer(async (req, res) => {
   assert.ok(stream)
   const turn = ++requests
   assert.match(JSON.stringify(messages.at(-1)), new RegExp('test-turn-' + turn))
+  assert.equal(JSON.stringify(messages.at(-1)).includes('[本轮 HTML 交付建议]'), turn === 2)
   if (turn === 3) {
     res.writeHead(400, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'private-fixture-should-not-appear' } }))
@@ -82,7 +84,7 @@ try {
       }
       s.on('event', onEvent)
     })
-    s.emit('send_message', { sessionId, text: 'test-turn-' + n })
+    s.emit('send_message', { sessionId, text: n === 2 ? htmlRequest : 'test-turn-' + n })
     await done
     if (n === 3) {
       assert.equal(answer, undefined)
@@ -100,6 +102,8 @@ try {
     } else assert.deepEqual(notices, [])
   }
   const history = await s.timeout(5000).emitWithAck('join_session', { sessionId })
+  assert.ok(history.events.some(e => e.type === 'chat' && e.sender === 'user' && e.content === htmlRequest))
+  assert.ok(!history.events.some(e => e.type === 'chat' && e.content?.includes('[本轮 HTML 交付建议]')))
   const first = history.events.find(e => e.type === 'chat' && e.sender === 'assistant')
   assert.ok(first.stream && first.stream.tokens > first.stream.firstTokens)
   assert.ok(first.timestamp - first.stream.firstAt >= 500)

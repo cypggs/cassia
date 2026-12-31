@@ -55,20 +55,17 @@ const MAX_BYTES = 24 * 1024 * 1024
 export class ModelRelay {
   private until = 0
   private remaining = 0
-  private htmlDelivery = false
   private active?: { id: string; abort: AbortController }
   constructor(private model: string, private send: (f: Frame) => void,
     private env: NodeJS.ProcessEnv = process.env, private transport = fetch,
     private observe?: (event: import('./insights.js').Inference) => void) {}
 
-  begin(htmlDelivery = false) {
-    this.htmlDelivery = htmlDelivery
+  begin() {
     this.until = Date.now() + 3 * 3600_000
     this.remaining = 256
   }
 
   stop() {
-    this.htmlDelivery = false
     this.until = 0
     this.active?.abort.abort()
     this.active = undefined
@@ -98,13 +95,6 @@ export class ModelRelay {
       if (!key) return fail(503)
       const base = (provider === 'anthropic' && parseAnthropicBaseUrl(this.env)) || route[1]
       const url = messagesEndpoint(base, path)
-      // Same gateway setting as chat-assist. Never replace a caller's explicit reasoning policy.
-      if (this.htmlDelivery && this.model === 'anthropic/k3.2-flash' && url.hostname === 'agent-gw.kimi.com'
-        && input.thinking === undefined && input.output_config?.effort === undefined) {
-        if (this.remaining === 256) console.info('[html-delivery] k3.2-flash adaptive low')
-        input.thinking = { type: 'adaptive' }
-        input.output_config = { ...input.output_config, effort: 'low' }
-      }
       const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream' }
       if (path === '/v1/messages') {
         headers['x-api-key'] = key

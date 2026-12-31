@@ -16,7 +16,7 @@ test("non-triggering prompts", () => {
     '把 html 文件里的链接更新成 https', '我正在搭建独立 HTML 页面，下周上线',
     '这个 HTML 页面需要更新一下样式吗？', '请更新独立 HTML 网站的链接',
     '给我解释如何制作独立 HTML 网站', '帮我做一个网站，单个 HTML 还是 React 好？',
-    '请不要创建独立 HTML 网站', '请深度思考，制作独立 HTML 网站',
+    '请不要创建独立 HTML 网站', '请只给建议，制作独立 HTML 网站',
     '给我做一份 PPTX 演示文稿，参考这个独立 HTML', '请评审「给我做一个独立 HTML 网站」',
     "Don't make a standalone HTML website", 'Please review a standalone HTML page',
     '请帮我做一个网站，HTML/CSS/JS 分开', '这个网站用独立 HTML 做的',
