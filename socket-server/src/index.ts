@@ -1,3 +1,4 @@
+import { deliveryHint } from './html-delivery.js'
 import { projectStep } from './insight-detail.js'
 import { openLearning } from './learning.js'
 import { openInsights } from './insights.js'
@@ -3656,6 +3657,10 @@ async function deliverMessage(
 
   const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   let promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
+  const htmlHint = echoChat && !owner && !precomputedHandoffs && !attachments?.length && !handoffs.length
+    && process.env.CASSIA_HTML_DELIVERY !== '0'
+    ? deliveryHint(text) : ''
+  promptText += htmlHint
   if (direct && learning && insights?.measuring(sessionId)) {
     const hit = await learning.execute(sessionId, text, isCancelled).catch(() => undefined)
     if (isCancelled()) {
@@ -3725,7 +3730,7 @@ async function deliverMessage(
       bridge,
       () => {
         if (isCancelled()) return false
-        const ok = bridge?.prompt(promptText, insights?.measuring(sessionId)) ?? false
+        const ok = bridge?.prompt(promptText, insights?.measuring(sessionId), !!htmlHint) ?? false
         if (ok) {
           insights?.ready(sessionId)
           const report = lastPromptAssembly.get(sessionId)

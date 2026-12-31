@@ -348,9 +348,9 @@ export class RuntimeBridge extends EventEmitter {
     return true
   }
 
-  prompt(text: string, measure = false): boolean {
+  prompt(text: string, measure = false, htmlDelivery = false): boolean {
     const sent = this.send({ type: 'prompt', text, measure })
-    if (sent) this.relay?.begin()
+    if (sent) this.relay?.begin(htmlDelivery)
     return sent
   }
 
