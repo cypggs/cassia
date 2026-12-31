@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name=viewport content=width=device-width>
+<title>样张</title>
+<style>
+@page{size:1280px 720px;margin:0}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:#eee;color:#222;font:16px/1.5 system-ui}
+main{flex:1;position:relative}
+footer{display:flex;justify-content:center;gap:16px;padding:8px}
+button{font:inherit}
+.s{position:absolute;left:50%;top:50%;box-sizing:border-box;width:1280px;height:720px;padding:80px 96px;background:#fdfcf9;box-shadow:0 10px 32px #0002;break-after:page}
+.s:last-child{break-after:auto}
+.w{position:absolute;top:24px;right:24px;padding:2px 8px;background:#b91c1c;color:#fff}
+.k{color:#264}
+h1{margin:0 0 28px;font-size:64px}
+.l{margin-bottom:40px;color:#666;font-size:28px}
+ul{margin:0;padding-left:1.2em;font-size:28px;line-height:2}
+@media print{body{display:block;height:auto;background:#fff}footer{display:none}.s{display:block;position:static;transform:none!important;box-shadow:none}}
+</style>
+<main id=v>
+<section class=s><b class=w hidden>文字过多</b><p class=k>示例 01</p><h1>核心观点占位</h1><p class=l>一句话说明占位。</p><ul><li>要点一占位</li><li>要点二占位</li><li>要点三占位</li></ul></section>
+<section class=s hidden><b class=w hidden>文字过多</b><p class=k>示例 02</p><h1>并列要点</h1><ul><li>要点甲：简短说明占位</li><li>要点乙：简短说明占位</li></ul></section>
+</main>
+<footer><button id=p>上一页</button><b id=n></b><button id=x>下一页</button></footer>
+<script>
+const S=document.querySelectorAll('.s');let i=0;
+function draw(){const k=Math.min(v.clientWidth/1280,v.clientHeight/720)*.94;S.forEach((s,j)=>{s.hidden=false;s.firstElementChild.hidden=s.scrollHeight<=s.clientHeight+1&&s.scrollWidth<=s.clientWidth+1;s.hidden=j!=i;s.style.transform=`translate(-50%,-50%) scale(${k})`});n.textContent=(i+1)+'/'+S.length;p.disabled=!i;x.disabled=i==S.length-1}
+const go=d=>{i=Math.max(0,Math.min(S.length-1,i+d));draw()};
+p.onclick=()=>go(-1);x.onclick=()=>go(1);onresize=draw;
+onkeydown=e=>{if(e.altKey||e.ctrlKey||e.metaKey)return;if(e.key=='ArrowRight')go(1);if(e.key=='ArrowLeft')go(-1)};draw();
+</script>
