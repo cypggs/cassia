@@ -1,7 +1,7 @@
 // Match only explicit requests to create a new, standalone HTML artifact.
 // Ambiguous edits, quoted tasks and ordinary questions keep their usual policy.
 export function deliveryKind(text: string): 'slides' | 'site' | undefined {
-  if (!/\bhtml\b/i.test(text) || text.length > 3000 || /~~~|\x60\x60\x60|<html\b/i.test(text)) return
+  if (text.length > 3000 || !/\bhtml\b/i.test(text) || /~~~|\x60\x60\x60|<html\b/i.test(text)) return
   const request = text.trim().toLowerCase()
   if (!/^(?:请|麻烦|帮我|给|为|制作|创建|生成|做[一份个]|(?:please )?(?:create|build|make|generate)\b)/.test(request)) return
   if (!/(?:独立|单文件|离线|单个)(?:的)?\s*html\b|\b(?:standalone|self-contained|single[- ]file) html\b/.test(request)) return

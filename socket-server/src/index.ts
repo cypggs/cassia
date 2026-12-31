@@ -3657,8 +3657,9 @@ async function deliverMessage(
 
   const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   let promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
-  if (echoChat && !owner && !precomputedHandoffs && !attachments?.length && !handoffs.length
-    && process.env.CASSIA_HTML_DELIVERY !== '0') {
+  // Benchmark experiment, opt-in on open servers only. No changes to stored messages.
+  if (process.env.CASSIA_HTML_DELIVERY === '1' && echoChat && !owner
+    && !precomputedHandoffs && !attachments?.length && !handoffs.length) {
     promptText += deliveryHint(text)
   }
   if (direct && learning && insights?.measuring(sessionId)) {

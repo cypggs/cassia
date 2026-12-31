@@ -20,7 +20,8 @@ const model = createServer(async (req, res) => {
   assert.ok(stream)
   const turn = ++requests
   assert.match(JSON.stringify(messages.at(-1)), new RegExp('test-turn-' + turn))
-  assert.equal(JSON.stringify(messages.at(-1)).includes('[本轮 HTML 交付建议]'), turn === 2)
+  assert.equal(JSON.stringify(messages.at(-1)).includes('[本轮 HTML 交付建议]'),
+    process.env.CASSIA_HTML_DELIVERY === '1' && turn === 2)
   if (turn === 3) {
     res.writeHead(400, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'private-fixture-should-not-appear' } }))

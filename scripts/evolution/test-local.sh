@@ -32,7 +32,7 @@ if [[ ${1:-} == --replay ]]; then
   " > "$dir/.pi/agent/models.json"
   clean+=(PI_MODEL=anthropic/local-replay AUX_LLM_DISABLED=1)
   printf 'local-replay-only' > "$dir/host/ANTHROPIC_API_KEY"
-  host+=(ANTHROPIC_BASE_URL=http://127.0.0.1:18433)
+  host+=(ANTHROPIC_BASE_URL=http://127.0.0.1:18433 "CASSIA_HTML_DELIVERY=${CASSIA_HTML_DELIVERY:-0}")
 fi
 "${clean[@]}" CASSIA_RELAY_PORT=18434 CASSIA_REQUIRE_SIGNATURE=1 CASSIA_RUNTIME_PUBLIC_KEY="$(cat "$dir/host/public")" PORT=18431 PI_WATCHDOG_MS=10000 node --import ./agent-runtime/node_modules/tsx/dist/loader.mjs agent-runtime/src/index.ts >"$dir/runtime.log" 2>&1 &
 runtime=$!
