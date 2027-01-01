@@ -2,7 +2,7 @@ import { randomBytes, createPublicKey, verify } from 'node:crypto'
 import { childEnvironment } from './child-env.js'
 import { deliverModelFrame, disconnectModel, modelServer } from './model-relay.js'
 import { createServer } from 'node:http'
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -311,6 +311,19 @@ function getAgent(sessionId: string, opts?: AttachOpts): Agent {
     unconsumedSteers: [],
     lastUse: Date.now(),
     logBuffer: new SessionLogBuffer(Number(process.env.LOG_BUFFER_LINES ?? 500)),
+  }
+  // One-time operator handover in a root-owned tmpfs. Never infer a file from directory order.
+  const dir = process.env.CASSIA_PI_HANDOVER_DIR
+  if (dir && sessionDir && idleEnabled && /^[a-zA-Z0-9_-]{22}$/.test(sessionId)) {
+    const entry = join(dir, sessionId)
+    if (existsSync(entry)) {
+      const saved: Checkpoint = JSON.parse(readFileSync(entry, 'utf8'))
+      agent.pi = new PiClient({ cwd }) // dormant, no child until wake()
+      agent.parked = saved
+      agent.reviving = false
+      agents.set(sessionId, agent)
+      return agent
+    }
   }
   agents.set(sessionId, agent)
   spawnPi(sessionId, agent)
