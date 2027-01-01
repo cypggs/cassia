@@ -2271,3 +2271,19 @@ html .computer .memory-actions button.send {
 .ship-offer button:disabled { opacity:.6; cursor:default }
 .artifact-text { flex:1; min-height:0; overflow:auto; margin:0; padding:16px; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.65 ui-monospace,monospace; tab-size:4; user-select:text }
 .artifact-media { min-height:0; max-height:100%; width:100%; object-fit:contain; margin:auto }
+
+.artifact-grid,.artifact-markdown { min-height:0; flex:1; overflow:auto; user-select:text }
+.artifact-grid table { border-spacing:0; width:100%; font:13px/1.55 system-ui; font-variant-numeric:tabular-nums }
+.artifact-grid :is(th,td) { text-align:left; padding:7px 12px; border:solid #8793a533; border-width:0 1px 1px 0; white-space:pre; max-width:480px; overflow:auto }
+.artifact-grid th { position:sticky; top:0; color:#16283f; background:#e4edf9 }
+.artifact-grid tr:nth-child(even) { background:#8793a50d }
+.artifact-grid tr:hover { background:#659dee1a }
+.artifact .artifact-markdown { padding:16px 20px 48px; line-height:1.7; overflow-wrap:anywhere }
+.artifact .artifact-markdown p { padding:0; font-size:inherit; word-break:normal }
+.artifact .artifact-markdown pre,.artifact-text:has(.hljs-keyword,.hljs-string,.hljs-title,.hljs-attr,.hljs-tag,.hljs-comment) { color:#dce6f4; background:#151c28 }
+.artifact .artifact-markdown pre code { color:inherit; background:none }
+.artifact :is(.hljs-keyword,.hljs-selector-tag,.hljs-literal) { color:#e6aeff }
+.artifact :is(.hljs-attr,.hljs-variable,.hljs-name,.hljs-built_in) { color:#86c6ff }
+.artifact :is(.hljs-string,.hljs-regexp) { color:#9cdeb2 }
+.artifact :is(.hljs-title,.hljs-type,.hljs-number) { color:#ffd08b }
+.artifact .hljs-comment { color:#99a9be; font-style:italic }

@@ -1,4 +1,6 @@
 'use client'
+import TextPreview from './TextPreview'
+import { renderSheet } from './sheet'
 import { format, limit, plain } from './filePreview'
 import { useEffect, useRef, useState } from 'react'
 import { authHeaders, downloadSessionFile } from '@/lib/commercial/authToken'
@@ -37,9 +39,11 @@ async function read(response: Response) {
 
 const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer">`
 
-async function presentation(blob: Blob, signal: AbortSignal, office: boolean) {
+async function presentation(blob: Blob, signal: AbortSignal, path: string) {
+  const office = !/\.pptx$/i.test(path)
+  const word = /\.docx$/i.test(path)
   const libs = await Promise.all(
-    (office ? ['zip'] : ['zip', 'chart', 'slides']).map(async (name) => {
+    (word ? ['zip', 'word'] : office ? ['zip'] : ['zip', 'chart', 'slides']).map(async (name) => {
       const r = await fetch('/cassia-viewer/' + name + '.js', { signal })
       if (!r.ok) throw Error()
       return (await r.text()).replace(/<\/script/gi, '<\\/script')
@@ -71,67 +75,104 @@ async function presentation(blob: Blob, signal: AbortSignal, office: boolean) {
     reader.readAsDataURL(blob)
   })
   // Keep decompression and XML parsing inside the same isolated frame as PPTX.
+  if (word)
+    return `<!doctype html>${policy}<style>
+    body{margin:0;background:#e5e9ef}main{width:max-content;margin:auto}
+    .docx-wrapper{padding:14px!important;background:none!important}
+    .docx-wrapper>section.docx{box-shadow:0 2px 12px #1112!important;margin-bottom:14px!important}
+    a{pointer-events:none}
+    </style><main></main><script>${libs.join(';\n')}</script><script>
+    (async()=>{
+      const main=document.querySelector('main')
+      const data=Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))
+      await docx.renderAsync(data,main,null,{useBase64URL:true,renderAltChunks:false,breakPages:true,renderHeaders:true,renderFooters:true,renderFootnotes:true,renderEndnotes:true})
+      let full=false
+      const fit=()=>main.style.zoom=full?'1':String(Math.min(1,document.documentElement.clientWidth/Math.max(1,main.offsetWidth)))
+      window.onmessage=e=>{if(e.source===parent&&typeof e.data?.full==='boolean'){full=e.data.full;fit()}}
+      await document.fonts.ready
+      fit()
+      window.onresize=fit
+      main.onclick=e=>e.preventDefault()
+    })().catch(()=>parent.postMessage({failed:true},'*'))
+    </script>`
   if (office)
     return `<!doctype html>${policy}<style>
-  body{font:15px/1.65 system-ui;margin:20px;color:#202632;overflow-wrap:anywhere}
-  td{border:1px solid #ddd;padding:4px 9px;white-space:pre;max-width:480px;overflow:auto}
-  table{border-collapse:collapse;font-size:13px}h2{font-size:16px}</style>
-  <main></main><script>${libs[0]}</script><script>
-  (async()=>{
-    const zip=await JSZip.loadAsync('${encoded}',{base64:true})
-    const main=document.querySelector('main')
-    function add(parent,tag,value=''){
-      const el=document.createElement(tag);el.textContent=value;parent.append(el);return el
-    }
-    const all=(node,tag)=>Array.from(node.getElementsByTagNameNS('*',tag))
-    async function xml(name){
-      const raw=await zip.file(name).async('string')
-      if(raw.includes('<!DOCTYPE'))throw Error()
-      const doc=new DOMParser().parseFromString(raw,'application/xml')
-      if(doc.querySelector('parsererror'))throw Error()
-      return doc
-    }
-    if(zip.file('word/document.xml')){
-      const doc=await xml('word/document.xml')
-      for(const p of all(doc,'p').slice(0,5000))add(main,'p',all(p,'t').map(t=>t.textContent).join(''))
-    }else{
+    body{margin:0;color:#202632;font:13px/1.5 system-ui;display:flex;flex-direction:column;height:100vh}
+    main,nav{overflow:auto}main{flex:1}nav{display:flex;flex:none;background:#eef2f8}
+    button{font:inherit;padding:8px 14px;border:0;background:none;white-space:nowrap}
+    button[aria-selected=true]{background:white;color:#145ecc;box-shadow:inset 0 -2px}
+    td,th{padding:5px 9px;white-space:pre;max-width:480px;overflow:auto;border:solid #dde3ea;border-width:0 1px 1px 0}
+    table{border-spacing:0;font-variant-numeric:tabular-nums}
+    tr:nth-child(even){background:#f7f9fc}tr:hover{background:#edf5ff}
+    thead th{position:sticky;top:0;background:#e4edf9;font-weight:600}
+    </style><nav></nav><main></main><script>${libs[0]}</script><script>
+    const renderSheet=(${renderSheet.toString()});
+    (async()=>{
+      const zip=await JSZip.loadAsync('${encoded}',{base64:true})
+      const main=document.querySelector('main'),nav=document.querySelector('nav')
+      const all=(node,tag)=>Array.from(node.getElementsByTagNameNS('*',tag))
+      async function xml(name){
+        const raw=await zip.file(name).async('string')
+        if(raw.includes('<!DOCTYPE'))throw Error()
+        const doc=new DOMParser().parseFromString(raw,'application/xml')
+        if(doc.querySelector('parsererror'))throw Error()
+        return doc
+      }
       const strings=zip.file('xl/sharedStrings.xml')?all(await xml('xl/sharedStrings.xml'),'si').map(s=>s.textContent):[]
       const sheets=all(await xml('xl/workbook.xml'),'sheet')
       const rels=all(await xml('xl/_rels/workbook.xml.rels'),'Relationship')
-      let budget=20000
+      let current
       for(const sheet of sheets){
-        if(budget<=0)break
         const target=rels.find(r=>r.getAttribute('Id')===sheet.getAttribute('r:id'))?.getAttribute('Target')
         if(!target || ['hidden','veryHidden'].includes(sheet.getAttribute('state')))continue
-        const doc=await xml(target.startsWith('/')?target.slice(1):'xl/'+target)
-        add(main,'h2',sheet.getAttribute('name'))
-        const table=add(main,'table')
-        for(const row of all(doc,'row')){
-          if(--budget<=0)break
-          const tr=add(table,'tr')
-          add(tr,'td',row.getAttribute('r'))
-          let last=0
-          for(const c of all(row,'c')){
-            if(--budget<=0)break
-            const col=Array.from(c.getAttribute('r')?.match(/^[A-Z]+/)?.[0]||'').reduce((n,x)=>26*n+x.charCodeAt(0)-64,0)
-            if(col>last+1)add(tr,'td').colSpan=col-last-1
-            last=col
-            const v=all(c,'v')[0]?.textContent
-            const t=c.getAttribute('t')
-            add(tr,'td',t==='s'?strings[Number(v)]:t==='inlineStr'?all(c,'t').map(x=>x.textContent).join(''):v)
-          }
+        const button=document.createElement('button')
+        button.textContent=sheet.getAttribute('name')
+        nav.append(button)
+        button.onclick=async()=>{
+          current?.setAttribute('aria-selected','false')
+          current=button
+          button.setAttribute('aria-selected','true')
+          main.textContent='…'
+          try{
+            const doc=await xml(target.startsWith('/')?target.slice(1):'xl/'+target)
+            if(button!==current)return
+            const table=document.createElement('table')
+            const partial=renderSheet(doc,strings,table)
+            main.replaceChildren(table)
+            if(partial)main.prepend('… 部分数据 / Partial preview')
+            main.scrollTo(0,0)
+          }catch{if(button===current)parent.postMessage({failed:true},'*')}
         }
       }
-    }
-    if(!main.childElementCount)throw Error()
+      if(!nav.firstChild)throw Error()
+      nav.firstChild.click()
   })().catch(()=>parent.postMessage({failed:true},'*'))
   </script>`
-  return `<!doctype html>${policy}<style>body{background:#17191e;color:white;margin:0;height:100vh;display:grid;grid-template-rows:1fr;font:14px system-ui;text-align:center}main{min-height:0;display:grid;place-items:center}canvas{width:100%!important;height:100%!important;min-width:0;min-height:0;object-fit:contain}button{background:#353942;color:white;border:0;border-radius:8px;padding:5px 18px;font-size:18px}span{margin:0 16px}</style>
+  return `<!doctype html>${policy}<style>body{background:#17191e;color:white;margin:0;height:100vh;display:grid;grid-template-rows:1fr;font:14px system-ui;text-align:center}main{position:relative;overflow:hidden}canvas{position:absolute;top:50%;left:50%;transform-origin:center}</style>
   <main><canvas width="1280" height="720" id="screen"></canvas></main><span hidden></span>
   <script>${libs.join(';\n')}</script><script>
   (async () => {
-    const viewer = new PptxViewJS.PPTXViewer({autoChartRerenderDelayMs:0,canvas:document.querySelector('canvas')})
-    await viewer.loadFile(new File([Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))],'slides.pptx'))
+    const data=Uint8Array.from(atob('${encoded}'),c=>c.charCodeAt(0))
+    const canvas=document.querySelector('canvas')
+    const zip=await JSZip.loadAsync(data)
+    const raw=await zip.file('ppt/presentation.xml').async('string')
+    if(raw.includes('<!DOCTYPE'))throw Error()
+    const size=new DOMParser().parseFromString(raw,'application/xml').getElementsByTagNameNS('*','sldSz')[0]
+    const cx=Number(size?.getAttribute('cx')),cy=Number(size?.getAttribute('cy'))
+    if(cx>0&&cy>0&&Number.isFinite(cx+cy)){
+      const scale=1920/Math.max(cx,cy)/Math.max(1,devicePixelRatio)
+      canvas.width=Math.max(1,Math.round(cx*scale))
+      canvas.height=Math.max(1,Math.round(cy*scale))
+    }
+    const width=canvas.width,height=canvas.height
+    canvas.style.width=width+'px'
+    canvas.style.height=height+'px'
+    const fit=()=>canvas.style.transform='translate(-50%,-50%) scale('+Math.min(innerWidth/width,innerHeight/height)+')'
+    fit()
+    window.onresize=fit
+    const viewer = new PptxViewJS.PPTXViewer({autoChartRerenderDelayMs:0,canvas})
+    await viewer.loadFile(new File([data],'slides.pptx'))
+    await document.fonts.ready
     let index=0, busy=false
     const total=viewer.getSlideCount()
     async function show(n){
@@ -184,6 +225,7 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     dismiss.current()
   }, [failed, path])
+  const [source, setSource] = useState(false)
   const [active, setActive] = useState(false)
   const [digest, setDigest] = useState('')
   const [link, setLink] = useState<{ url: string; expires: string } | null>(null)
@@ -198,7 +240,7 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
       .then(async (blob) => {
         if (signal.aborted) return ''
         original.current = blob
-        if (ppt || kind === 'office') return presentation(blob, signal, kind === 'office')
+        if (ppt || kind === 'office') return presentation(blob, signal, path)
         if (kind !== 'html') {
           if (kind?.includes('/')) {
             if (
@@ -239,6 +281,21 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
       <header>
         <button onClick={close}>‹ {l('文件', 'Files')}</button>
         <strong title={path}>{path.split('/').pop()}</strong>
+        {/\.docx$/i.test(path) && doc && (
+          <button
+            onClick={() => {
+              frame.current?.contentWindow?.postMessage({ full: !active }, '*')
+              setActive(!active)
+            }}
+          >
+            {active ? l('适合宽度', 'Fit width') : '100%'}
+          </button>
+        )}
+        {value !== undefined && /\.(md|markdown|mdx|csv|tsv)$/i.test(path) && (
+          <button onClick={() => setSource(!source)}>
+            {source ? l('预览', 'Preview') : l('原文', 'Source')}
+          </button>
+        )}
         {kind === 'html' && doc && (
           <button onClick={() => setActive(!active)}>
             {active ? l('静态', 'Static') : l('运行脚本', 'Run scripts')}
@@ -257,13 +314,12 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
           · {l('到期', 'Expires')} {new Date(link.expires).toLocaleDateString()}
         </aside>
       )}
-      {kind === 'office' && (
-        <aside>
-          {l('内容预览 · 长文档或大表格可能截断', 'Content preview · large documents may be truncated')}
-        </aside>
-      )}
       {value !== undefined ? (
-        <pre className="artifact-text">{value}</pre>
+        source ? (
+          <pre className="artifact-text">{value}</pre>
+        ) : (
+          <TextPreview path={path} text={value} />
+        )
       ) : media && !failed ? (
         kind?.startsWith('image/') ? (
           <img className="artifact-media" alt={path} src={media} onError={() => setFailed(true)} />
@@ -277,7 +333,7 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
       ) : doc && !failed ? (
         <iframe
           ref={frame}
-          key={String(active)}
+          key={String(kind === 'html' && active)}
           title={path}
           referrerPolicy="no-referrer"
           sandbox={ppt || kind === 'office' || active ? 'allow-scripts' : ''}

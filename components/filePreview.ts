@@ -31,7 +31,7 @@ const formats: Record<string, string> = {
   aac: 'audio/aac',
 }
 const text =
-  /\.(txt|log|mdx?|markdown|rst|csv|tsv|json[lc5]?|ndjson|ya?ml|xml|toml|ini|conf|sql|graphql|css|less|sass|scss|[cm]?[jt]sx?|vue|svelte|py|rb|sh|bash|zsh|ps1|bat|go|rs|java|kt|swift|c|cpp|h|hpp|cs|php|r|lua|pl|dart|tex|diff|patch|srt|vtt|ipynb|properties|lock|map|mmd)$/i
+  /\.(txt|log|kts|scala|proto|gradle|mdx?|markdown|rst|csv|tsv|json[lc5]?|ndjson|ya?ml|xml|toml|ini|conf|sql|graphql|css|less|sass|scss|[cm]?[jt]sx?|vue|svelte|py|rb|sh|bash|zsh|ps1|bat|go|rs|java|kt|swift|c|cpp|h|hpp|cs|php|r|lua|pl|dart|tex|diff|patch|srt|vtt|ipynb|properties|lock|map|mmd)$/i
 export function format(path: string) {
   const ext = path.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase()
   if (ext && Object.prototype.hasOwnProperty.call(formats, ext)) return formats[ext]
