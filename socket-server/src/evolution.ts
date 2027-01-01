@@ -5,7 +5,7 @@ import type { AgentEvent } from '@cassia/shared'
 // Only the host can provide a public summary. Chat can express a preference,
 // never supply code, shell arguments, a target environment or an approval.
 const topics = new Map([['速度', 'speed'], ['完成率', 'completion'], ['少干预', 'intervention']])
-const help = '发送 /进化 速度、/进化 完成率 或 /进化 少干预，建议下一轮优先方向。相同方向每天只计一次。发送 /进化 验收 查看最近的运行时对照。'
+const help = '发送 /进化 速度、/进化 完成率 或 /进化 少干预，建议下一轮优先方向。相同方向每天只计一次。发送 /进化 验收 查看已复核的运行时对照。'
 const day = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 
 // Project only measurements, never agent-authored text, raw traces or actions.
@@ -28,7 +28,7 @@ export async function runtimeReview(dir: string) {
       residualAfterMs > residualBeforeMs ? 'measure_resume_overhead' : 'expand_holdout'
     return { cohort: record.cohort as string, pairs, edited, staleBefore, staleAfter, failedCases,
       residualBeforeMs, residualAfterMs, callsBefore, callsAfter, tokensBefore, tokensAfter,
-      next, authorizeRelease: false, usd: null }
+      next, comparison: 'idle_and_steering_changed_together', authorizeRelease: false, usd: null }
   } catch { return }
 }
 
@@ -43,6 +43,7 @@ export async function evolutionReply(dir: string, text: string): Promise<string>
       '**库存任务对照** · ' + r.cohort + ' · ' + r.pairs + ' 对实验',
       '插话后出现旧值 ' + r.staleBefore + ' → ' + r.staleAfter + '（共 ' + r.edited + ' 题）',
       '第三轮扣除模型后的耗时中位数 ' + r.residualBeforeMs + ' → ' + r.residualAfterMs + ' ms',
+      '两组同时切换空闲回收与插话修订。样本有限，无法拆分两项改动的影响。',
       '模型调用 ' + r.callsBefore + ' → ' + r.callsAfter + ' 次，价格未知。',
       '候选未通过 ' + r.failedCases + ' 题。下一轮建议' + next + '。对照证据仅供评审。',
     ].join('\n')

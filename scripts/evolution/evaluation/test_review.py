@@ -51,6 +51,14 @@ class Evidence(unittest.TestCase):
             change(key, value)
             with self.assertRaises(ValueError):
                 review(self.root)
+        partial = rows[1]['checks'].copy()
+        partial.pop('afterCorrection')
+        change('checks', partial)
+        with self.assertRaises(ValueError):
+            review(self.root)
+        change('checks',dict(rows[1]['checks'],steer='skip'))
+        with self.assertRaises(ValueError):
+            review(self.root)
         path.unlink()
         with self.assertRaises(ValueError):
             review(self.root)

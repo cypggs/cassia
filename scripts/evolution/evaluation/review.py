@@ -1,5 +1,6 @@
 """Paired inventory experiment -> bounded, read-only RSI evidence. No release authority."""
 import json
+import re
 from pathlib import Path
 import sys
 from runtime import examine, arm
@@ -11,6 +12,8 @@ def review(root):
         raise ValueError('Require paired control and steering cases')
     base, candidate = arm(off), arm(on)
     prefix = base['version'].removesuffix('-off')
+    if not re.fullmatch(r'(continuity|rollout)-[a-f0-9]{12}', prefix):
+        raise ValueError('Invalid cohort')
     if (base['version'] != prefix+'-off' or candidate['version'] != prefix+'-on'
             or base['model'] != candidate['model'] or not base['model']):
         raise ValueError('Expected the same model and build')
@@ -24,6 +27,13 @@ def review(root):
                 raise ValueError('Missing sleep condition')
             for i, row in enumerate(rows):
                 edited = key[0] == 'treatment' and i == 1
+                required = {'value','format','noTool','singleReply','steer'}
+                if edited:
+                    required.update(('afterCorrection','noStaleNumber'))
+                if i == 2:
+                    required.add('restoredChat')
+                if set(row['checks']) != required:
+                    raise ValueError('Missing or out-of-scope checks')
                 attempts = row['order']
                 if (not isinstance(attempts, list) or not attempts or type(attempts[-1]) is not int
                         or row['steers'] != int(edited) or row['calls'] < 1 + int(edited)
