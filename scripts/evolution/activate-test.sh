@@ -2,15 +2,68 @@
 # Run via SSH from deploy-test.sh. Fail closed if the base, target or dependency tree changed.
 set -euo pipefail
 rev=$1
-[[ "$rev" =~ ^[0-9a-f]{40}$ && "$(hostname)" = qcloud4c8g && "$USER" = ubuntu ]]
-base=$HOME/cassia
-root=$HOME/.cassia-evolution
+site=$2
+phase=$3
+run=$4
+[[ "$rev" =~ ^[0-9a-f]{40}$ && "$run" =~ ^[0-9a-f]{16}$ ]]
+case "$site" in
+  test)
+    [[ $(hostname) = qcloud4c8g && $USER = ubuntu ]]
+    base=$HOME/cassia
+    origin=https://cassiatest.cypggs.com
+    port=3000
+    priority=80 ;;
+  insta)
+    [[ $USER = user ]]
+    base=/data/workspace/cassia
+    origin=https://8080-agqu7ryw65ksqqvxutk6nvttxy.instabox.tech
+    port=3100
+    priority=90 ;;
+  *) exit 2 ;;
+esac
+root=$(dirname "$base")/.cassia-evolution
 release=$root/releases/$rev
-overlay=/etc/systemd/system/cassia-socket.service.d/80-evolution.conf
+overlay=/etc/systemd/system/cassia-socket.service.d/$priority-evolution.conf
+web_overlay=/etc/systemd/system/cassia-web.service.d/$priority-evolution.conf
+state=$root/pair-$run
 mkdir -p -m 700 "$root" "$root/releases" "$root/signals"
 exec 9>"$root/lock"
 flock -n 9
 cd "$base"
+current() { git -C "$(systemctl show "cassia-$1" -p WorkingDirectory --value)" rev-parse HEAD; }
+health() {
+  curl --retry 15 --retry-connrefused --retry-delay 1 -fsS --max-time 5 http://127.0.0.1:4000/healthz |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["ok"] and d["release"]==sys.argv[1] and d["evolution"] and d["approvalGate"] and d["sandboxProvider"]=="local" else 1)' "$1"
+}
+verify() {
+  test "$(current socket)" = "$rev"
+  test "$(current web)" = "$rev"
+  health "$rev"
+  node scripts/evolution/check-chat.mjs http://127.0.0.1:4000
+  for url in "http://127.0.0.1:$port" "$origin"; do
+    curl --retry 12 --retry-all-errors --retry-delay 1 -fsS --max-time 12 "$url/" -o "$root/active.html"
+    grep -Fq "$(cat .next/BUILD_ID)" "$root/active.html"
+  done
+  node scripts/evolution/check-chat.mjs "$origin"
+  echo "Verified $site $rev"
+}
+rollback() {
+  [[ -f $state/switched ]] || return 0
+  cmp "$state/socket.next" "$overlay" || return 1
+  if ! cmp -s "$web_overlay" "$state/web"; then cmp "$state/web.next" "$web_overlay" || return 1; fi
+  for service in socket web; do
+    sudo -n install -m644 "$state/$service" "/etc/systemd/system/cassia-$service.service.d/$priority-evolution.conf"
+  done
+  sudo -n systemctl daemon-reload
+  sudo -n systemctl restart cassia-web cassia-socket
+  health "$(cat "$state/previous")"
+  test "$(current web)" = "$(cat "$state/previous-web")"
+  curl --retry 15 --retry-connrefused --retry-delay 1 -fsS "http://127.0.0.1:$port/" >/dev/null
+  rm "$state/switched"
+  echo "Restored $site"
+}
+if [[ $phase = rollback ]]; then rollback; exit; fi
+if [[ $phase = verify ]]; then cd "$release"; verify; exit; fi
 test -z "$(git status --porcelain)"
 git merge-base --is-ancestor HEAD "$rev"
 # Only release descendants of the audited controller + runtime pair.
@@ -26,7 +79,7 @@ test "$(git rev-parse "$rev:deploy")" = 52799a775cdbdeaf267607ff1a9dec9652b06805
 test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
 test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Artifact|ComputerPanel|Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|public/cassia-viewer/(zip\.js|slides\.js|chart\.js|LICENSE\.txt)|sandbox-(desktop|lite)/e2b\.Dockerfile|agent-runtime/search/(README\.md|build\.sh|(read|run|search\.test)\.mjs)|agent-runtime/(test/search\.test|pi-extension/search|src/index|src/pi-client|src/idle|src/steer-turn|test/idle\.test|test/steer-turn\.test|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Artifact|ComputerPanel|Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/filePreview\.ts|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|public/cassia-viewer/(zip\.js|slides\.js|chart\.js|LICENSE\.txt)|sandbox-(desktop|lite)/e2b\.Dockerfile|agent-runtime/search/(README\.md|build\.sh|(read|run|search\.test)\.mjs)|agent-runtime/(test/search\.test|pi-extension/search|src/index|src/pi-client|src/idle|src/steer-turn|test/idle\.test|test/steer-turn\.test|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # Promote the previously transitive WASM engine without changing any installed dependency.
 test "$(git rev-parse "$rev:socket-server/package.json")" = b0820df938c400c3bb9bfd28cb7f8d84dc1e22e5
@@ -98,14 +151,19 @@ for path in node_modules socket-server/node_modules; do
 done
 test -f socket-server/.workspace/cassia.db
 test -x socket-server/node_modules/.bin/tsx
-web_overlay=/etc/systemd/system/cassia-web.service.d/80-evolution.conf
+
 web_base=$(systemctl show cassia-web -p WorkingDirectory --value)
 web_rev=$(git -C "$web_base" rev-parse HEAD)
-web_changed=0
-if ! git diff --quiet "$web_rev" "$rev" -- components app lib shared/src/reply-stats.ts shared/src/insights.ts shared/src/learning.ts shared/src/schedules.ts; then
-  web_changed=1
+if [[ $phase = prepare ]]; then
+  mkdir -m700 "$state"
+  current socket >"$state/previous"
+  current web >"$state/previous-web"
+  cp "$overlay" "$state/socket"
+  cp "$web_overlay" "$state/web"
+  git merge-base --is-ancestor "$(current socket)" "$rev"
+  if [[ $web_rev = "$rev" ]]; then test -s .next/BUILD_ID; exit; fi
   git merge-base --is-ancestor "$web_rev" "$rev"
-  export NEXT_PUBLIC_SOCKET_URL=https://cassiatest.cypggs.com
+  export NEXT_PUBLIC_SOCKET_URL=$origin
   export NEXT_TELEMETRY_DISABLED=1
   support=$(sed -n 's/^NEXT_PUBLIC_SUPPORT_EMAIL=//p' "$base/.env.production")
   if [[ -n $support ]]; then export NEXT_PUBLIC_SUPPORT_EMAIL="$support"; fi
@@ -130,54 +188,26 @@ if db.execute("select count(*) from scheduled_task_runs where status='running'")
 if db.execute("select count(*) from space_runs where status in ('running','queued')").fetchone()[0]:
     raise SystemExit('Busy space action')
 PY
-old=$(mktemp "$root/previous.XXXXXXXX")
-if [[ -f "$overlay" ]]; then
-  cp "$overlay" "$old"
-  previous=$(sed -n 's/^Environment=CASSIA_RELEASE=//p' "$old")
-  git merge-base --is-ancestor "$previous" "$rev"
-fi
-echo "Previous override saved in $old (empty = no override)"
-web_old=$(mktemp "$root/web-previous.XXXXXXXX")
-if [[ -f $web_overlay ]]; then cp "$web_overlay" "$web_old"; fi
-echo "Previous web override saved in $web_old (empty = no override)"
-rollback() {
-  echo "Activation failed, restoring previous controller" >&2
-  if [[ -s $old ]]; then sudo -n install -m 644 "$old" "$overlay"; else sudo -n rm -f "$overlay"; fi
-  if [[ $web_changed == 1 ]]; then
-    if [[ -s $web_old ]]; then sudo -n install -m 644 "$web_old" "$web_overlay"; else sudo -n rm -f "$web_overlay"; fi
-  fi
-  sudo -n systemctl daemon-reload
-  if [[ $web_changed == 1 ]]; then sudo -n systemctl restart cassia-web; fi
-  sudo -n systemctl restart cassia-socket
-  curl --retry 12 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:4000/healthz >/dev/null
-}
-cat > "$root/next.conf" <<CONFIG
-[Service]
-WorkingDirectory=$release/socket-server
-ExecStart=
-ExecStart=/usr/bin/node --import tsx src/index.ts
-Environment=CASSIA_EVOLUTION_DIR=$root/signals
-Environment=CASSIA_RELEASE=$rev
-Environment=CASSIA_LEARNING_DAILY=6
-Environment=SCHEDULER_TICK_MS=1000
-CONFIG
+if [[ $phase = prepare ]]; then exit; fi
+test "$phase" = activate
+test "$(current socket)" = "$(cat "$state/previous")"
+test "$web_rev" = "$(cat "$state/previous-web")"
+cmp "$state/socket" "$overlay"
+cmp "$state/web" "$web_overlay"
+test -s .next/BUILD_ID
+if [[ $web_rev = "$rev" && $(current socket) = "$rev" ]]; then verify; exit; fi
+# Preserve site-specific credential directives, runtime user and entry point.
+for service in socket web; do
+  dir=$release
+  if [[ $service = socket && $site = test ]]; then dir=$release/socket-server; fi
+  grep -q '^WorkingDirectory=' "$state/$service"
+  sed -e "s|^WorkingDirectory=.*|WorkingDirectory=$dir|" -e "s/^Environment=CASSIA_RELEASE=.*/Environment=CASSIA_RELEASE=$rev/" "$state/$service" >"$state/$service.next"
+done
 trap rollback EXIT
-sudo -n install -m 644 "$root/next.conf" "$overlay"
+touch "$state/switched"
+sudo -n install -m644 "$state/socket.next" "$overlay"
+sudo -n install -m644 "$state/web.next" "$web_overlay"
 sudo -n systemctl daemon-reload
-sudo -n systemctl restart cassia-socket
-curl --retry 15 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:4000/healthz |
-  python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["ok"] and d["release"]==sys.argv[1] and d["evolution"] and d["approvalGate"] and d["sandboxProvider"]=="local" else 1)' "$rev"
-node scripts/evolution/check-chat.mjs http://127.0.0.1:4000
-if [[ $web_changed == 1 ]]; then
-  printf '[Service]\nWorkingDirectory=%s\n' "$release" > "$root/web-next.conf"
-  sudo -n install -D -m 644 "$root/web-next.conf" "$web_overlay"
-  sudo -n systemctl daemon-reload
-  sudo -n systemctl restart cassia-web
-  curl --retry 12 --retry-connrefused --retry-delay 1 -fs http://127.0.0.1:3000/ -o "$root/active.html"
-  grep -Fq "$(cat .next/BUILD_ID)" "$root/active.html"
-fi
-curl -fsS --max-time 12 https://cassiatest.cypggs.com/ -o "$root/public.html"
-if [[ $web_changed == 1 ]]; then grep -Fq "$(cat .next/BUILD_ID)" "$root/public.html"; fi
-node scripts/evolution/check-chat.mjs https://cassiatest.cypggs.com
+sudo -n systemctl restart cassia-socket cassia-web
+verify
 trap - EXIT
-echo "Active test controller $rev"

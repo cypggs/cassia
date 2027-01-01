@@ -1,6 +1,7 @@
 'use client'
 
-import { Artifact, artifactPath } from './Artifact'
+import { tryPreview } from './filePreview'
+import { Artifact } from './Artifact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentEvent,
@@ -1035,10 +1036,10 @@ function FilesView({ events, sessionId, shared, onPreview }: { onPreview(path:st
             href="#"
             onClick={(ev) => {
               ev.preventDefault()
-              if (artifactPath(f.path)) onPreview(f.path)
+              if (tryPreview(f.path, f.size)) onPreview(f.path)
               else if (sessionId) void downloadSessionFile(sessionId, f.path)
             }}
-            title={artifactPath(f.path) ? f.path : t('files.download')}
+            title={tryPreview(f.path, f.size) ? f.path : t('files.download')}
           >
             <span className="file-path" title={f.path}>
               {f.path}
