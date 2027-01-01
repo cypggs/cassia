@@ -173,6 +173,8 @@ export interface ChatOrigin {
 }
 
 export interface ChatEvent extends EventBase {
+  /** Controller-generated offer only. Upload always requires an explicit user click. */
+  publishFile?: string
   type: 'chat'
   sender: 'user' | 'assistant'
   messageType: 'text'

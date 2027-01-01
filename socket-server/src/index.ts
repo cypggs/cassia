@@ -1,3 +1,4 @@
+import { PublicHtmlJobs, target as publishTarget, shipHint } from './public-html.js'
 import { deliveryHint } from './html-delivery.js'
 import { projectStep } from './insight-detail.js'
 import { openLearning } from './learning.js'
@@ -666,6 +667,11 @@ async function publishHtml(sessionId: string, url: URL, req: IncomingMessage, re
     if (!/^https:\/\/[a-z0-9-]+\.ship\.place\/$/.test(page.url) || !Number.isFinite(Date.parse(page.expires_at)))
       return json(res, 502, {})
     // Do not send claim credentials to the chat or log the provider response.
+    if (url.searchParams.get('chat') === '1') {
+      const date = new Date(page.expires_at).toISOString().slice(0,10)
+      emit(sessionId, { id:nid(), timestamp:Date.now(), type:'chat', sender:'assistant', messageType:'text',
+        content:'已发布到 ship.page · [' + page.url + '](' + page.url + ') · ' + date + ' UTC 到期' })
+    }
     json(res, 200, { url: page.url, expires: page.expires_at })
   } catch { json(res, 502, {}) }
 }
@@ -808,7 +814,10 @@ const turnObserver = evolutionDir ? new TurnObserver(
 ) : undefined
 if (turnObserver) setInterval(() => turnObserver.tick(), 1000).unref()
 
+const publicHtml = new PublicHtmlJobs()
+const shipEnabled = process.env.CASSIA_PUBLISH_DISABLED !== '1'
 function emit(sessionId: string, event: AgentEvent): void {
+  if (shipEnabled) publicHtml.observe(sessionId, event)
   if (event.type === 'chat') replySamples.observe(event, MODEL)
   const latency = turnObserver?.observe(sessionId, event)
   if (latency !== undefined) console.log('[evolution] first_text_ms=' + latency)
@@ -825,6 +834,13 @@ function emitSessionUpdated(userId: string | undefined, session: SessionSummary)
 
 function emitJobSnapshot(sessionId: string, job: JobSnapshot | null): void {
   if (!STEER_CONTROL_PLANE || !job) return
+  if (job.endedAt) {
+    const publishFile = publicHtml.finish(sessionId, job.jobId, job.status === 'completed')
+    if (publishFile) emit(sessionId, {
+      type:'chat', id:nid(), timestamp:Date.now(), sender:'assistant', messageType:'text', publishFile,
+      content:'ship.page · 待确认公开发布',
+    })
+  }
   if (evolutionDir && job.endedAt) {
     console.log('[evolution] outcome=' + job.status + ' steers=' + job.steerCount)
   }
@@ -1092,6 +1108,10 @@ function attachStage3BridgeHandlers(
   })
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
+    if (publicHtml.blocks(sessionId, jobRegistry.getActive(sessionId)?.jobId, req.tool)) {
+      bridge.toolRpcResponse(req.callId, { ok:false, error:'本轮目标是公网 HTML，禁止写入空间。' + shipHint })
+      return
+    }
     if (req.tool === 'cassia_insights') {
       const owner = userSandboxKey(ownerUserId)
       const args = req.args ?? {}
@@ -2624,7 +2644,8 @@ io.on('connection', (socket) => {
     ) => {
       if (!(await commercial.owns(userId, p.sessionId))) return ack?.({ ok: false })
       if (!(await commercial.hasCredits(userId, p.sessionId))) return ack?.({ ok: false })
-      const text = withAttachmentNote(p.text, p.attachments)
+      const text = withAttachmentNote(p.text, p.attachments) +
+        (shipEnabled && publishTarget(p.text) === 'ship' ? shipHint : '')
       const startEpoch = abortTracker.epoch(p.sessionId)
 
       if (!STEER_CONTROL_PLANE) {
@@ -3707,6 +3728,7 @@ async function deliverMessage(
 
   const isCancelled = () => abortTracker.isAborted(sessionId, cancelEpoch, jobId)
   let promptText = withMainHandoffContext(withAttachmentNote(text, attachments), handoffs)
+  if (shipEnabled && !precomputedHandoffs && publishTarget(text) === 'ship') promptText += shipHint
   // Benchmark experiment, opt-in on open servers only. No changes to stored messages.
   if (process.env.CASSIA_HTML_DELIVERY === '1' && echoChat && !owner
     && !precomputedHandoffs && !attachments?.length && !handoffs.length) {

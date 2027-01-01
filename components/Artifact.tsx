@@ -113,7 +113,6 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
   const [failed, setFailed] = useState(false)
   const [active, setActive] = useState(false)
   const [digest, setDigest] = useState('')
-  const [busy, setBusy] = useState(false)
   const [link, setLink] = useState<{ url: string; expires: string } | null>(null)
   const endpoint = SOCKET_URL + '/sessions/' + sessionId + '/file?path=' + encodeURIComponent(path)
   useEffect(() => {
@@ -125,9 +124,8 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
         if (ppt) return presentation(blob, signal)
         const html = await blob.text()
         if (blob.size <= 10_000_000 && crypto.subtle) {
-          const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
-          if (!signal.aborted)
-            setDigest(Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join(''))
+          const hash = await fingerprint(blob)
+          if (!signal.aborted) setDigest(hash)
         }
         return '<!doctype html>' + policy + html.replace(/^\s*<!doctype html>/i, '')
       })
@@ -139,39 +137,6 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
       })
     return () => c.abort()
   }, [endpoint, ppt])
-  async function publish() {
-    if (
-      !confirm(
-        l(
-          '将此单个 HTML 文件公开上传到 ship.page，任何持链接者都能访问源代码。请先确认没有隐私或密钥。继续？',
-          'Publish this single HTML file and its source publicly on ship.page? Check for private data and secrets first.',
-        ),
-      )
-    )
-      return
-    setBusy(true)
-    try {
-      const r = await fetch(endpoint + '&publish=' + digest, {
-        method: 'POST',
-        headers: { ...authHeaders(), 'content-type': 'application/json' },
-        body: '{}',
-      })
-      if (r.status === 429) {
-        alert(l('发布过于频繁，请稍后重试。','Publishing is rate limited. Try again later.'))
-        return
-      }
-      if (r.status === 409) {
-        alert(l('文件已修改，请重新打开预览后再发布。','The file changed. Reopen it before publishing.'))
-        return
-      }
-      if (!r.ok) throw Error()
-      setLink(await r.json())
-    } catch {
-      alert(l('未收到发布确认，请稍后再试。', 'Publication was not confirmed. Try again later.'))
-    } finally {
-      setBusy(false)
-    }
-  }
   return (
     <section className="artifact">
       <header>
@@ -182,11 +147,7 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
             {active ? l('静态', 'Static') : l('运行脚本', 'Run scripts')}
           </button>
         )}
-        {digest && !link && (
-          <button disabled={busy} onClick={publish}>
-            {busy ? '…' : l('公开发布', 'Publish')}
-          </button>
-        )}
+        {digest && !link && <PublishButton sessionId={sessionId} path={path} digest={digest} setLink={setLink} />}
         <button onClick={() => void downloadSessionFile(sessionId, path)}>{l('下载', 'Download')}</button>
       </header>
       {link && (
@@ -231,5 +192,85 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
         </header>
       )}
     </section>
+  )
+}
+
+async function fingerprint(blob: Blob) {
+  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+export function PublishButton({
+  sessionId,
+  path,
+  digest,
+  setLink: complete,
+}: {
+  sessionId: string
+  path: string
+  digest?: string
+  setLink?(link: { url: string; expires: string }): void
+}) {
+  const { lang } = useI18n()
+  const l = (zh: string, en: string) => (lang === 'zh' ? zh : en)
+  const [busy, setBusy] = useState(false)
+  const [done, setDone] = useState(false)
+  const chat = !digest
+  const endpoint = SOCKET_URL + '/sessions/' + sessionId + '/file?path=' + encodeURIComponent(path)
+  function setLink(link: { url: string; expires: string }) {
+    setDone(true)
+    complete?.(link)
+  }
+  async function publish() {
+    if (
+      !confirm(
+        path +
+          '\n' +
+          l(
+            '将此单个 HTML 文件公开上传到 ship.page，任何持链接者都能访问源代码。请先确认没有隐私或密钥。继续？',
+            'Publish this single HTML file and its source publicly on ship.page? Check for private data and secrets first.',
+          ),
+      )
+    )
+      return
+    setBusy(true)
+    try {
+      let hash = digest
+      if (!hash) {
+        const blob = await read(await fetch(endpoint, { headers: authHeaders() }))
+        if (blob.size > 10_000_000) throw Error()
+        hash = await fingerprint(blob)
+      }
+      const r = await fetch(endpoint + '&publish=' + hash + (chat ? '&chat=1' : ''), {
+        method: 'POST',
+        headers: { ...authHeaders(), 'content-type': 'application/json' },
+        body: '{}',
+      })
+      if (r.status === 429) {
+        alert(l('发布过于频繁，请稍后重试。', 'Publishing is rate limited. Try again later.'))
+        return
+      }
+      if (r.status === 409) {
+        alert(l('文件已修改，请重新打开预览后再发布。', 'The file changed. Reopen it before publishing.'))
+        return
+      }
+      if (!r.ok) throw Error()
+      setLink(await r.json())
+    } catch {
+      alert(l('未收到发布确认，请稍后再试。', 'Publication was not confirmed. Try again later.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <button type="button" disabled={busy || done} onClick={publish}>
+      {busy
+        ? '…'
+        : done
+          ? l('已发布', 'Published')
+          : chat
+            ? l('发布到 ship.page', 'Publish to ship.page')
+            : l('公开发布', 'Publish')}
+    </button>
   )
 }

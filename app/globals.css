@@ -2264,3 +2264,8 @@ html .computer .memory-actions button.send {
 .artifact aside,.artifact p { padding:8px; word-break:break-word; font-size:12px }
 .artifact aside a { color:inherit; text-decoration:underline }
 .artifact iframe { border:0; background:white; width:100%; flex:1; min-height:0 }
+.ship-offer { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.ship-offer button { cursor:pointer; border:none; background:transparent; color:inherit; font:inherit; font-size:13px; overflow-wrap:anywhere }
+.ship-offer button:first-child { text-decoration:underline; text-underline-offset:3px }
+.ship-offer button:last-child { color:#fff; background:#2164c6; padding:7px 12px; border-radius:8px }
+.ship-offer button:disabled { opacity:.6; cursor:default }

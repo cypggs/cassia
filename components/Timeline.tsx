@@ -1,7 +1,7 @@
 'use client'
 
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { artifactPath } from './Artifact'
+import { artifactPath, PublishButton } from './Artifact'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
@@ -200,7 +200,12 @@ export function Timeline({
                 {e.origin && (
                   <OriginBadge origin={e.origin} onOpenSession={onOpenSession} />
                 )}
-                {e.sender === 'user' ? (
+                {e.sender === 'assistant' && e.publishFile && sessionId && artifactPath(e.publishFile) ? (
+                  <div className="ship-offer">
+                    <button type="button" onClick={()=>onPreview?.(e.publishFile!)}>{lang==='zh'?'预览':'Preview'} · {e.publishFile}</button>
+                    <PublishButton sessionId={sessionId} path={e.publishFile} />
+                  </div>
+                ) : e.sender === 'user' ? (
                   e.content
                 ) : (
                   <AssistantMarkdown onPreview={onPreview} content={e.content} />
