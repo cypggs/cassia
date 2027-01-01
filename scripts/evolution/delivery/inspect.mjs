@@ -16,7 +16,20 @@ export function inspectDelivery(kind) {
   if (document.documentElement.scrollWidth > innerWidth + 1) issues.push('wide-page')
   if (document.querySelector('canvas') && !document.scripts.length && !document.querySelector('[onclick],[onload]'))
     issues.push('canvas-without-script')
-  if (kind === 'site') return { issues }
+  // A nested scroll container can clip a column even if the document fits.
+  if (kind === 'site') {
+    const clipped = all('table').filter(visible).some(table => {
+      const box = table.getBoundingClientRect()
+      for (let el = table.parentElement; el && el !== document.body; el = el.parentElement) {
+        if (!['auto','scroll','hidden','clip'].includes(getComputedStyle(el).overflowX)) continue
+        const bounds = el.getBoundingClientRect()
+        if (box.left < bounds.left - 1 || box.right > bounds.right + 1) return true
+      }
+      return false
+    })
+    if (clipped) issues.push('table-horizontal-overflow')
+    return { issues }
+  }
 
   // For single-slide presentation mode. A continuous document is a different target.
   const slides = all('.slide,section.s,[aria-roledescription="slide"]')
