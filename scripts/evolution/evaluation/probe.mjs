@@ -9,6 +9,9 @@ import { randomInt } from 'node:crypto'
 
 const url = process.argv[2]
 assert.ok(['https://cassiatest.cypggs.com', 'http://127.0.0.1:18432'].includes(url))
+// In an isolated one-session canary, sample both arms after the same quiet period.
+const idleProbe = process.argv.includes('--idle-probe')
+if (idleProbe) assert.equal(url, 'http://127.0.0.1:18432')
 const variant = process.argv[3] || 'control'
 assert.ok(['control', 'treatment'].includes(variant))
 const qty = Number(process.argv[4] || randomInt(13, 43))
@@ -29,7 +32,7 @@ const traces = async () => {
 }
 const recorded = [],
   sent = []
-let restoredChat
+let restoredChat, parkedBeforeResume
 const prompts = [
   '这是一个三轮库存核算，始终不要调用任何工具、写文件或保存记忆。箱数' +
     qty +
@@ -93,6 +96,7 @@ try {
       usage: row.usage ?? null,
       steers: row.steers,
       repliesAfterSteer: row.repliesAfterSteer,
+      ...(idleProbe && index === 2 ? { parkedBeforeResume } : {}),
       ...(measuredSteer ? { steerAccepted: steer?.mode === 'steered' && row.steers === 1 } : {}),
       checks: {
         ...gradeTurn(events, expected, measuredSteer ? qty * 9 - 4 : undefined),
@@ -109,6 +113,13 @@ try {
     if (row.state !== 'ended' || (measuredSteer && !record.steerAccepted)) break
     if (index === 1) {
       s.disconnect()
+      if (idleProbe) {
+        await wait(5100)
+        const state = await (await fetch('http://127.0.0.1:18431/healthz')).json()
+        assert.equal(state.ok, true)
+        assert.ok(state.parked == null || [0, 1].includes(state.parked))
+        parkedBeforeResume = state.parked === 1
+      }
       await connect()
       const restored = await join()
       restoredChat = restoredHistory(history.events, restored.events)

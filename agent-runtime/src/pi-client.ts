@@ -17,6 +17,7 @@ export interface PiClientOptions {
    * 会话落盘目录，否则崩溃自愈时 switch_session 会串到其他会话的 .jsonl。
    */
   sessionDir?: string
+  resumeFile?: string
   model?: string
   provider?: string
   thinking?: string
@@ -59,6 +60,7 @@ export class PiClient extends EventEmitter {
   start(): void {
     const args = ['--mode', 'rpc', '--no-extensions', '--no-skills']
     if (this.opts.sessionDir) args.push('--session-dir', this.opts.sessionDir)
+    if (this.opts.resumeFile) args.push('--session', this.opts.resumeFile)
     for (const ext of this.opts.extensions ?? []) args.push('-e', ext)
     if (this.opts.toolsAdjust?.length) args.push('--tools', this.opts.toolsAdjust.join(','))
     if (this.opts.model) args.push('--model', this.opts.model)
@@ -241,7 +243,7 @@ export class PiClient extends EventEmitter {
       c.kill('SIGTERM')
     } catch { /* 已退出 */ }
     setTimeout(() => {
-      if (c.exitCode === null && !c.killed) {
+      if (c.exitCode === null && c.signalCode === null) {
         try { c.kill('SIGKILL') } catch { /* 已退出 */ }
       }
     }, 5_000).unref()

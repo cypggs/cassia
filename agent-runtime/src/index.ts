@@ -28,6 +28,8 @@ import {
   type PromptAssemblyReport,
 } from './prompt-assembly.js'
 import { buildSystemPrompt, seedMemoryTemplatesIfNeeded } from './session-prompt.js'
+import { canPark, checkpoint, matches, type Checkpoint, type PiState } from './idle.js'
+import { Revision } from './steer-turn.js'
 import { Translator } from './translate.js'
 
 /**
@@ -139,7 +141,13 @@ interface Agent {
   /** 会话级日志环形缓冲（pi stderr + runtime 生命周期，回传控制面排障用） */
   logBuffer: SessionLogBuffer
   /** 若 steer 在本轮即将结束的毫秒级窗口到达并滞留在 pi 队列，settled 后自动升格为新 prompt */
-  unconsumedSteers: string[]
+  unconsumedSteers: { text: string }[]
+  revision?: Revision
+  lastUse: number
+  parked?: Checkpoint
+  pinned?: boolean
+  stopping?: Promise<boolean>
+  retryStartup?: boolean
   /** Stage 6：组装流水线最近一次结果（prompt_get 出口 + 审计） */
   lastAssemblyText?: string
   lastAssemblyReport?: PromptAssemblyReport
@@ -170,6 +178,8 @@ interface AttachOpts {
 }
 
 const agents = new Map<string, Agent>()
+const idleMs = Number(process.env.CASSIA_PI_IDLE_MS ?? 0)
+const idleEnabled = Number.isFinite(idleMs) && idleMs >= 1000
 const fileGuard = new FileConflictTracker()
 
 function sanitizeUserKey(raw?: string): string {
@@ -299,6 +309,7 @@ function getAgent(sessionId: string, opts?: AttachOpts): Agent {
     pendingToolRpcs: new Map(),
     running: false,
     unconsumedSteers: [],
+    lastUse: Date.now(),
     logBuffer: new SessionLogBuffer(Number(process.env.LOG_BUFFER_LINES ?? 500)),
   }
   agents.set(sessionId, agent)
@@ -315,8 +326,17 @@ function attachClient(sessionId: string, opts: AttachOpts, ws: WebSocket): Agent
     return created
   }
 
+  if (existing.opts.userId !== opts.userId || !!existing.opts.sharedSandbox !== !!opts.sharedSandbox) {
+    ws.close(4401, 'session scope mismatch')
+    return existing
+  }
   existing.clients.add(ws)
   const nextKey = runtimeConfigKey(opts)
+  if (existing.parked && !existing.reviving) {
+    existing.opts = opts
+    existing.configKey = nextKey
+    return existing
+  }
   if (nextKey !== existing.configKey) {
     console.log(`[session ${sessionId}] attach 配置变更，安全重建 pi: ${existing.configKey} -> ${nextKey}`)
     void reconfigureAgent(sessionId, existing, opts)
@@ -376,11 +396,21 @@ function dispatchLiveSteer(sessionId: string, agent: Agent, text: string, steerI
     }
     return
   }
-  agent.unconsumedSteers.push(text)
-  void agent.pi
+  const { pi, revision } = agent
+  const ticket = { text }
+  revision?.requested(ticket)
+  agent.unconsumedSteers.push(ticket)
+  const rejected = () => {
+    const index = agent.unconsumedSteers.indexOf(ticket)
+    if (index >= 0) agent.unconsumedSteers.splice(index, 1)
+    const prior = revision?.rejected(ticket)
+    if (prior && agent.pi === pi && !agent.disposed) broadcast(sessionId, prior)
+  }
+  void pi
     .steerWithAck(text, 10_000)
     .then((resp) => {
       const disposition = (resp.data as { disposition?: string } | undefined)?.disposition
+      if (!resp.success || disposition === 'handled') rejected()
       if (steerId) {
         broadcastFrame(sessionId, {
           type: 'steer_ack',
@@ -391,8 +421,8 @@ function dispatchLiveSteer(sessionId: string, agent: Agent, text: string, steerI
       }
     })
     .catch((e) => {
-      console.warn(`[pi ${sessionId}] steer 失败（暂存等自愈）:`, e instanceof Error ? e.message : e)
-      agent.pendingMsgs.push({ type: 'steer', text, steerId })
+      rejected()
+      console.warn(`[pi ${sessionId}] steer 失败:`, e instanceof Error ? e.message : e)
       if (steerId) broadcastFrame(sessionId, { type: 'steer_ack', steerId, ok: false, disposition: 'error' })
     })
 }
@@ -445,11 +475,14 @@ async function finalizePiStartup(
   agent: Agent,
   pi: PiClient,
   gen: number,
-  opts: { restarted: boolean; sessionFile?: string },
+  opts: { restarted: boolean; sessionFile?: string; resume?: Checkpoint },
 ): Promise<boolean> {
   const approvalEnabled = agent.opts.approvalGate !== false
   try {
-    await pi.request('get_state', {}, 30_000)
+    const initial = await pi.request('get_state', {}, 30_000)
+    if (!initial.success || (opts.resume && (!matches(opts.resume, initial.data as PiState) ||
+        !agent.sessionDir || checkpoint(agent.sessionDir, opts.resume.file)?.stamp !== opts.resume.stamp)))
+      throw Error('Pi did not restore the expected conversation')
     if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
 
     if (approvalEnabled) {
@@ -475,7 +508,9 @@ async function finalizePiStartup(
     if (opts.sessionFile) {
       const sw = await pi.switchSession(opts.sessionFile).catch(() => null)
       if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
-      if (sw?.success === true && approvalEnabled) {
+      if (!sw?.success || (sw.data as { cancelled?: boolean })?.cancelled)
+        throw Error('Pi did not restore the selected session')
+      if (approvalEnabled) {
         // switch_session 复用同一进程已加载扩展，但仍校验未报扩展错误
         if (agent.approvalGuardBroken) {
           agent.ready = false
@@ -489,6 +524,8 @@ async function finalizePiStartup(
     await pi.setSteeringMode('all').catch(() => {})
     if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
 
+    if (opts.resume) agent.logBuffer.push('runtime', 'Pi 已恢复会话上下文')
+    agent.lastUse = Date.now()
     agent.ready = true
     agent.reviving = false
     broadcastFrame(sessionId, {
@@ -504,6 +541,12 @@ async function finalizePiStartup(
     if (agent.disposed || agent.pi !== pi || agent.reconfigGen !== gen) return false
     agent.ready = false
     agent.reviving = false
+    if (opts.resume) {
+      agent.parked = opts.resume
+      stopForSleep(agent)
+    } else {
+      agent.retryStartup = true
+    }
     console.error(`[pi ${sessionId}] 启动/重建就绪检查失败:`, e instanceof Error ? e.message : e)
     rejectPendingMessages(sessionId, agent, 'startup_failed', 'Agent 启动失败，请重试')
     broadcastFrame(sessionId, {
@@ -594,7 +637,7 @@ function closeSessionResources(sessionId: string): void {
 /**
  * 为会话起一个 pi 进程并接好所有线。首次创建和看门狗自愈共用。
  */
-function spawnPi(sessionId: string, agent: Agent): void {
+function spawnPi(sessionId: string, agent: Agent, resume?: Checkpoint): void {
   mkdirSync(agent.cwd, { recursive: true })
   if (agent.sessionDir) mkdirSync(agent.sessionDir, { recursive: true })
 
@@ -710,6 +753,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
   const pi = new PiClient({
     cwd: agent.cwd,
     sessionDir: agent.sessionDir,
+    resumeFile: resume?.file,
     model: agent.opts.model ?? MODEL,
     thinking: THINKING,
     systemPromptAppend,
@@ -718,13 +762,15 @@ function spawnPi(sessionId: string, agent: Agent): void {
     toolsAdjust: TOOLS_ADJUST,
   })
   agent.pi = pi
+  agent.retryStartup = false
+  agent.revision = process.env.CASSIA_STEER_REVISIONS === '1' ? new Revision() : undefined
   agent.logBuffer.push('runtime', `spawn pi model=${agent.opts.model ?? MODEL} cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} approval=${approvalEnabled ? 'on' : 'off'}`)
 
   // Observe only timing boundaries and numeric counters. Never copy a thought or tool argument.
   let thinkingAt: number | undefined
   let reasoningMs: number | undefined
   pi.on('event', (ev) => {
-    if (agent.pi !== pi) return
+    if (agent.pi !== pi || agent.parked || agent.disposed) return
     if (ev.type === 'extension_error') {
       const extPath = String(ev.extensionPath ?? '')
       agent.logBuffer.push('pi', `extension_error (${extPath}): ${String(ev.error ?? '')}`)
@@ -738,6 +784,8 @@ function spawnPi(sessionId: string, agent: Agent): void {
       handleExtensionUiRequest(sessionId, agent, ev)
       return
     }
+    if (ev.type === 'tool_execution_start' && ev.toolName === 'bash') agent.pinned = true
+    if (ev.type === 'message_start') agent.revision?.consumed(ev.message as { role?: string })
     if (ev.type === 'agent_start') {
       agent.running = true
     } else if (ev.type === 'turn_start') {
@@ -745,6 +793,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
       agent.unconsumedSteers.length = 0
     } else if (ev.type === 'agent_settled') {
       agent.running = false
+      agent.lastUse = Date.now()
       const leftover = agent.unconsumedSteers.splice(0)
       if (leftover.length && !agent.disposed && agent.pi === pi) {
         // 竞态兜底：steer 恰好在 pi 结束瞬间落到队列未被消费，清队列并升格为 prompt 立即执行
@@ -754,7 +803,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
           .finally(() => {
             if (!agent.disposed && agent.pi === pi) {
               try {
-                pi.prompt(leftover.join('\n\n'))
+                pi.prompt(leftover.map(m => m.text).join('\n\n'))
               } catch { /* ignore */ }
             }
           })
@@ -786,10 +835,13 @@ function spawnPi(sessionId: string, agent: Agent): void {
       }
     }
     if (agent.opts.sharedSandbox) trackSharedFileTool(sessionId, agent, ev)
-    for (const out of agent.translator.translate(ev)) broadcast(sessionId, out)
+    for (const out of agent.translator.translate(ev)) {
+      if (!agent.revision) broadcast(sessionId, out)
+      else for (const visible of agent.revision.project(out)) broadcast(sessionId, visible)
+    }
   })
   pi.on('stderr', (s: string) => {
-    if (agent.pi !== pi) return
+    if (agent.pi !== pi || agent.parked || agent.disposed) return
     agent.logBuffer.push('pi', s)
     console.error(`[pi ${sessionId}]`, s.trimEnd())
     if (approvalEnabled && /approval-guard/i.test(s) && /error|failed|cannot find/i.test(s)) {
@@ -797,12 +849,12 @@ function spawnPi(sessionId: string, agent: Agent): void {
     }
   })
   pi.on('error', (e: Error) => {
-    if (agent.pi !== pi) return
+    if (agent.pi !== pi || agent.parked || agent.disposed) return
     agent.logBuffer.push('runtime', `spawn error: ${e.message}`)
     console.error(`[pi ${sessionId}] spawn error:`, e.message)
   })
   pi.on('ready', () => {
-    if (agent.pi !== pi) return
+    if (agent.pi !== pi || agent.parked || agent.disposed) return
     console.log(
       `[pi ${sessionId}] rpc ready  cwd=${agent.cwd} shared=${!!agent.opts.sharedSandbox} kind=${agent.opts.sessionKind ?? 'legacy'} approval=${approvalEnabled ? 'on' : 'off'} memory=${memoryEnabled ? 'on' : 'off'} pipeline=${promptPipeline ? 'on' : 'off'}`,
     )
@@ -814,7 +866,7 @@ function spawnPi(sessionId: string, agent: Agent): void {
     }
   })
   pi.on('exit', (code: number | null) => {
-    if (agent.pi !== pi) return
+    if (agent.pi !== pi || agent.parked || agent.disposed) return
     agent.logBuffer.push('runtime', `pi exited with ${code}`)
     console.error(`[pi ${sessionId}] exited with ${code}`)
     agent.ready = false
@@ -1013,7 +1065,7 @@ function trackSharedFileTool(sessionId: string, agent: Agent, ev: { type: string
 
 async function reviveAgent(sessionId: string, reason: string): Promise<void> {
   const agent = agents.get(sessionId)
-  if (!agent || agent.reviving || agent.disposed) return
+  if (!agent || agent.reviving || agent.disposed || agent.parked) return
   agent.reviving = true
 
   const now = Date.now()
@@ -1048,53 +1100,23 @@ async function reviveAgent(sessionId: string, reason: string): Promise<void> {
   spawnPi(sessionId, agent)
   agent.translator = new Translator()
 
-  try {
-    await agent.pi.request('get_state', {}, 30_000)
-    if (agent.disposed || agent.reconfigGen !== gen) return
-    if (agent.opts.approvalGate !== false) {
-      const guardOk = await waitForApprovalGuardReady(agent, agent.pi, 2_500)
-      if (!guardOk) {
-        agent.approvalGuardBroken = true
-        throw new Error('审批扩展未就绪，已拒绝恢复执行')
-      }
-    }
-    let restored = false
-    if (sessionFile) {
-      const r = await agent.pi.switchSession(sessionFile).catch(() => null)
-      restored = !!r && r.success === true
-    }
-    await agent.pi.setSteeringMode('all').catch(() => {})
-    agent.ready = true
-    agent.logBuffer.push('runtime', `自愈完成，上下文${restored ? '已接回' : '未接回'}`)
+  agent.running = false
+  agent.unconsumedSteers.length = 0
+  if (await finalizePiStartup(sessionId, agent, agent.pi, gen, { restarted: true, sessionFile })) {
+    agent.logBuffer.push('runtime', 'Pi 已自动恢复')
     broadcast(sessionId, {
       id: `revived-${sessionId}-${Date.now()}`,
       type: 'statusUpdate',
       timestamp: Date.now(),
       agentStatus: 'stopped',
       brief: 'Agent 进程异常，已自动恢复',
-      description: restored ? '上下文已接回，可以继续' : '上下文未能接回，相当于重新开始',
+      description: sessionFile ? '上下文已接回，可以继续' : '尚无可恢复的历史记录',
     })
-    console.error(`[pi ${sessionId}] 自愈完成，上下文${restored ? '已接回' : '未接回'}`)
-  } catch (e) {
-    agent.logBuffer.push('runtime', `自愈失败: ${e instanceof Error ? e.message : String(e)}`)
-    console.error(`[pi ${sessionId}] 自愈失败:`, e instanceof Error ? e.message : e)
+  } else if (!agent.disposed && gen === agent.reconfigGen) {
     broadcast(sessionId, {
-      id: `revive-fail-${sessionId}-${Date.now()}`,
-      type: 'statusUpdate',
-      timestamp: Date.now(),
-      agentStatus: 'failed',
-      brief: 'Agent 进程异常且自动恢复失败',
-      description: e instanceof Error ? e.message : String(e),
+      id: nid(), type: 'statusUpdate', timestamp: Date.now(),
+      agentStatus: 'failed', brief: 'Agent 自动恢复失败，请重试',
     })
-  } finally {
-    if (agent.reconfigGen === gen) {
-      agent.reviving = false
-      if (!agent.disposed && agent.ready && !agent.approvalGuardBroken) {
-        flushPendingMessages(sessionId, agent)
-      } else if (agent.approvalGuardBroken) {
-        rejectPendingMessages(sessionId, agent, 'approval_guard_error')
-      }
-    }
   }
 }
 
@@ -1116,13 +1138,64 @@ function latestSessionFile(cwd: string, sessionDir?: string): string | undefined
   }
 }
 
+// Never start two writers for the same Pi file, even if the next prompt arrives mid-exit.
+function stopForSleep(a: Agent) {
+  const pi = a.pi
+  a.relayCap = undefined
+  a.stopping = new Promise<boolean>(resolve => {
+    const timeout = setTimeout(() => resolve(false), 7_000)
+    pi.once('exit', () => {
+      clearTimeout(timeout)
+      if (a.pi === pi) a.stopping = undefined
+      resolve(true)
+    })
+    pi.stop()
+  })
+}
+
+function park(sid: string, a: Agent, state: PiState, checkedAt: number) {
+  if (!idleEnabled || !a.sessionDir || !a.opts.sharedSandbox || a.parked ||
+      !canPark(a, consoles.has(sid), checkedAt - idleMs) || !state?.sessionFile) return
+  const saved = checkpoint(a.sessionDir, state.sessionFile, state)
+  if (!saved) return
+  a.parked = saved
+  a.ready = false
+  stopForSleep(a)
+  a.logBuffer.push('runtime', 'Pi 空闲休眠')
+}
+
+async function wake(sid: string, a: Agent) {
+  const saved = a.parked
+  if (!saved || !a.sessionDir || a.reviving) return
+  a.reviving = true
+  const gen = ++a.reconfigGen
+  try {
+    const stopped = await (a.stopping ?? true)
+    if (a.disposed || gen !== a.reconfigGen) return
+    if (!stopped || checkpoint(a.sessionDir, saved.file)?.stamp !== saved.stamp)
+      throw Error('checkpoint mismatch')
+    a.translator = new Translator()
+    spawnPi(sid, a, saved)
+    a.parked = undefined
+    await finalizePiStartup(sid, a, a.pi, gen, { restarted: true, resume: saved })
+  } catch {
+    if (a.disposed || gen !== a.reconfigGen) return
+    a.reviving = false
+    rejectPendingMessages(sid, a, 'restore_failed', '会话上下文恢复未通过校验，已停止执行')
+  }
+}
+
 /** 看门狗：每分钟对每个会话的 pi 独立探活，单会话卡死只自愈该会话 */
 const WATCHDOG_MS = Number(process.env.PI_WATCHDOG_MS ?? 60_000)
 const watchdog = setInterval(() => {
   for (const [sessionId, agent] of agents) {
-    if (agent.reviving || agent.disposed) continue
-    void agent.pi.ping(15_000).then((alive) => {
-      if (!alive && !agent.disposed) void reviveAgent(sessionId, 'get_state 15s 无响应')
+    if (agent.reviving || agent.disposed || agent.parked) continue
+    const pi = agent.pi
+    const checkedAt = Date.now()
+    void pi.request('get_state', {}, 15_000).then(result => {
+      if (result.success && agent.pi === pi) park(sessionId, agent, result.data as PiState, checkedAt)
+    }).catch(() => {
+      if (agent.pi === pi && agent.lastUse <= checkedAt && !agent.reviving && !agent.parked) void reviveAgent(sessionId, 'get_state 15s 无响应')
     })
   }
 }, WATCHDOG_MS)
@@ -1144,7 +1217,7 @@ logFlush.unref()
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end('{"ok":true}')
+    res.end(JSON.stringify({ ok: true, ...(idleEnabled ? {parked: [...agents.values()].filter(a=>a.parked).length} : {}) }))
     return
   }
   res.writeHead(404).end()
@@ -1280,6 +1353,8 @@ wss.on('connection', (ws, req) => {
       }
 
       if (!sessionId || !authed) return
+      const agent = agents.get(sessionId)
+      if (!agent?.clients.has(ws)) return
 
       if (msg.type === 'model_response') {
         deliverModelFrame(ws, msg)
@@ -1293,7 +1368,11 @@ wss.on('connection', (ws, req) => {
         return
       }
 
-      const agent = getAgent(sessionId)
+      if (msg.type === 'prompt' || msg.type === 'steer' || msg.type === 'bash') {
+        agent.lastUse = Date.now()
+        if (agent.parked && msg.type !== 'bash' && msg.text) void wake(sessionId, agent)
+        else if (agent.retryStartup && !agent.reviving) void reviveAgent(sessionId, '重试会话恢复')
+      }
       const { pi } = agent
 
       switch (msg.type) {
@@ -1368,6 +1447,8 @@ wss.on('connection', (ws, req) => {
         case 'abort': {
           agent.unconsumedSteers.length = 0
           rejectPendingMessages(sessionId, agent, 'aborted')
+          agent.revision?.reset()
+          if (agent.parked || agent.reviving) break
           agent.translator.markAbortRequested()
           // 立刻解锁所有挂起审批卡与控制面 RPC，防止 abort 时 tool_call 悬空等待超时
           cancelAllPendingApprovals(agent, 'aborted')
@@ -1377,7 +1458,8 @@ wss.on('connection', (ws, req) => {
           break
         }
         case 'bash':
-          if (msg.command) {
+          if (msg.command && agent.ready && !agent.reviving) {
+            agent.pinned = true
             try { pi.bash(msg.command) } catch (e) {
               console.warn(`[pi ${sessionId}] bash 发送失败:`, e instanceof Error ? e.message : e)
             }
