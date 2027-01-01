@@ -29,6 +29,8 @@ export type Issue =
   | 'contextLimit'
   | 'modelError'
 export type Verdict = 'pass' | 'fail' | 'unknown'
+export const criteria = ['delivery', 'instruction', 'continuity'] as const
+export type Criterion = (typeof criteria)[number]
 export type Cohort = 'A' | 'B' | ''
 export type TraceRow = {
   id: string
@@ -42,6 +44,7 @@ export type TraceRow = {
   start: number
   ms: number
   state: 'live' | 'ended' | 'failed' | 'aborted' | 'interrupted'
+  checks?: Partial<Record<Criterion, Exclude<Verdict, 'unknown'>>>
   verdict: Verdict
   cohort: Cohort
   firstText?: number
@@ -52,6 +55,7 @@ export type TraceRow = {
   repeats: number
   retries: number
   steers: number
+  repliesAfterSteer?: number
   handoffs: number
   usage?: { input: number; output: number; read: number; write: number; usd?: number }
   context?: { tokens: number; layers: number; truncated: number; cached: boolean; ms: number }
@@ -69,10 +73,17 @@ export type InsightQuery =
   | { op: 'trace'; id: string }
   | { op: 'enable'; enabled: boolean }
   | { op: 'clear' }
-  | { op: 'grade'; id: string; verdict?: Verdict; cohort?: Cohort }
+  | { op: 'grade'; id: string; criterion?: Criterion; verdict?: Verdict; cohort?: Cohort }
 export type InsightResponse =
   | { ok: false }
-  | { ok: true; enabled: boolean; revision?: string; rows?: TraceRow[]; trace?: InsightTrace; detail?: StepDetail }
+  | {
+      ok: true
+      enabled: boolean
+      revision?: string
+      rows?: TraceRow[]
+      trace?: InsightTrace
+      detail?: StepDetail
+    }
 
 export const lanes: Lane[] = ['approval', 'agent', 'tool', 'model', 'sandbox', 'queue']
 export const lanesWithOther: (Lane | 'other')[] = [...lanes, 'other']
@@ -118,7 +129,16 @@ export function findings(r: TraceRow, steps: Step[]) {
   if (steps.some((s) => s.lane === 'tool' && (s.end ?? r.ms) - s.at >= 30000) && r.times.tool >= 30000)
     issues.push('slowTool')
   if (!r.dropped && r.gap >= 15000) issues.push('stalled')
-  if ((r.firstAction ?? r.ms) >= 10000 && !r.times.approval) issues.push('slowStart')
+  const stop = r.firstAction ?? r.ms
+  if (!r.dropped && stop >= 10000) {
+    // Only the union of user waits *before* the first action can explain a slow start.
+    const waits = r.times.approval
+      ? steps
+          .filter((s) => s.lane === 'approval' && s.at < stop)
+          .map((s) => ({ ...s, end: Math.min(stop, s.end ?? stop) }))
+      : []
+    if (stop - (waits.length ? partition(waits, stop).times.approval : 0) >= 10000) issues.push('slowStart')
+  }
   if (r.context?.truncated) issues.push('contextLimit')
   return issues
 }
@@ -137,7 +157,10 @@ export function stats(rows: TraceRow[]) {
   const starts = done.flatMap((r) => r.firstAction ?? []).sort((a, b) => a - b)
   const texts = done
     .flatMap((r) =>
-      r.state === 'ended' && typeof r.firstText === 'number' && Number.isFinite(r.firstText) && r.firstText >= 0
+      r.state === 'ended' &&
+      typeof r.firstText === 'number' &&
+      Number.isFinite(r.firstText) &&
+      r.firstText >= 0
         ? [r.firstText === 0 ? 0 : r.firstText]
         : [],
     )
@@ -185,4 +208,51 @@ export function compare(rows: TraceRow[]) {
       .slice(0, 12)
       .map((version) => ({ version, ...stats(rows.filter((r) => r.version === version)) })),
   }
+}
+
+// Descriptive counts per turn. Keep partial human checks independent of the overall verdict.
+// Expose bounded replay pointers, never chat/session content or a model-generated score.
+export function evaluate(rows: TraceRow[]) {
+  return (['main', 'side', 'space', 'schedule'] as const).flatMap((source) => {
+    const group = rows.filter((r) => r.source === source && r.state !== 'live')
+    if (!group.length) return []
+    const s = stats(group)
+    const sample = (matches: TraceRow[]) => ({ n: matches.length, id: matches[0]?.id })
+    const failed = group.filter((r) => r.state === 'failed')
+    const checks = criteria.map((criterion) => {
+      const pass = group.filter((r) => r.checks?.[criterion] === 'pass').length
+      const fail = sample(group.filter((r) => r.checks?.[criterion] === 'fail'))
+      return { criterion, pass, fail, unknown: s.n - pass - fail.n }
+    })
+    return [
+      {
+        source,
+        n: s.n,
+        ended: s.ended,
+        failed: s.failed,
+        interrupted: s.interrupted,
+        aborted: group.filter((r) => r.state === 'aborted').length,
+        judged: s.judged,
+        passed: s.passed,
+        unknown: s.n - s.judged,
+        checks,
+        endedRejected: sample(group.filter((r) => r.state === 'ended' && r.verdict === 'fail')),
+        noCalls: sample(failed.filter((r) => !r.dropped && !r.calls && !r.tools && !r.policy)),
+        modelErrors: sample(failed.filter((r) => r.issues.includes('modelError'))),
+        steered: group.filter((r) => r.steers > 0).length,
+        steerMeasured: group.filter((r) => r.repliesAfterSteer != null).length,
+        multipleReplies: sample(group.filter((r) => (r.repliesAfterSteer ?? 0) > 1)),
+        handoffs: group.filter((r) => r.handoffs > 0).length,
+        partial: group.filter((r) => r.dropped > 0).length,
+        p50: s.p50,
+        p95: s.p95,
+        durationN: s.durationN,
+        totals: s.totals,
+        tokens: s.metered ? s.tokens : null,
+        metered: s.metered,
+        knownUsd: s.priced ? s.knownUsd : null,
+        priced: s.priced,
+      },
+    ]
+  })
 }

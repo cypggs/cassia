@@ -5,6 +5,8 @@ import type { Socket } from 'socket.io-client'
 import type { SessionSummary } from '@cassia/shared'
 import {
   compare,
+  evaluate,
+  criteria,
   lanesWithOther,
   stats,
   tokens,
@@ -150,6 +152,9 @@ function useLabels() {
   const zh = useI18n().lang === 'zh'
   const l = (a: string, b: string) => (zh ? a : b)
   const words: Record<string, string> = {
+    delivery: '交付可用',
+    instruction: '遵循指令',
+    continuity: '保留前文要求',
     main: '主聊',
     side: '旁聊',
     space: '空间任务',
@@ -199,7 +204,12 @@ function useLabels() {
     contextLimit: l('上下文层被截断，精简长指令', 'Truncated context. Trim long instructions.'),
     modelError: l('模型请求出错，检查响应码与重试', 'Model error. Inspect status and retries.'),
   }
-  return { l, tips, word: (k: string) => (zh ? (words[k] ?? k) : k) }
+  const names: Record<string, string> = {
+    delivery: 'Usable output',
+    instruction: 'Instructions',
+    continuity: 'Prior requirements',
+  }
+  return { l, tips, word: (k: string) => (zh ? (words[k] ?? k) : (names[k] ?? k)) }
 }
 
 type Props = {
@@ -482,6 +492,73 @@ export default function Insights({ getSocket, sessions, onOpen, back, learning }
                 </div>
               ) : view === 'compare' ? (
                 <>
+                  <h3>{l('按来源验收', 'Evaluation by source')}</h3>
+                  <p>
+                    {l(
+                      '按轮统计，运行中除外。点击信号查看最近一例，信号只用于定位。',
+                      'Per turn, excluding live runs. Open the latest example for each signal to investigate.',
+                    )}
+                  </p>
+                  {evaluate(filtered).map((g) => (
+                    <section key={g.source} className="ci-eval">
+                      <div className="ci-line">
+                        <strong>
+                          {word(g.source)} · {g.n}
+                        </strong>
+                        <span>
+                          {word('ended')} {g.ended} · {word('failed')} {g.failed}
+                        </span>
+                        {!!g.aborted && (
+                          <span>
+                            {word('aborted')} {g.aborted}
+                          </span>
+                        )}
+                        {!!g.interrupted && (
+                          <span>
+                            {word('interrupted')} {g.interrupted}
+                          </span>
+                        )}
+                        <div className="ci-push" />
+                        <small>
+                          {l('通过 / 已验收', 'Passed / rated')} {ratio(g.passed, g.judged)} ·{' '}
+                          {word('unknown')} {g.unknown}
+                        </small>
+                      </div>
+                      <div className="ci-line">
+                        {(
+                          [
+                            [
+                              l('末次插话后多条回复', 'Multiple replies after last steer'),
+                              g.multipleReplies,
+                            ],
+                            [l('已结束但未通过', 'Ended but rejected'), g.endedRejected],
+                            [l('失败且无模型或工具调用记录', 'Failed without recorded calls'), g.noCalls],
+                            [l('失败且出现模型请求错误', 'Failed with model errors'), g.modelErrors],
+                          ] as const
+                        ).map(
+                          ([label, hit]) =>
+                            hit.id && (
+                              <button key={label} onClick={() => go(hit.id!)}>
+                                {label} · {hit.n} ↗
+                              </button>
+                            ),
+                        )}
+                        {g.checks.map(
+                          (c) =>
+                            c.unknown < g.n && (
+                              <span key={c.criterion}>
+                                {word(c.criterion)} {ratio(c.pass, g.n - c.unknown)}
+                                {c.fail.id && (
+                                  <button onClick={() => go(c.fail.id!)}>
+                                    {word('fail')} · {c.fail.n} ↗
+                                  </button>
+                                )}
+                              </span>
+                            ),
+                        )}
+                      </div>
+                    </section>
+                  ))}
                   <h3>{l('对照组与实验组', 'Control and treatment')}</h3>
                   <p>
                     {l(
@@ -1108,6 +1185,12 @@ function Replay({
         {l('最长未归因间隔', 'Largest gap')} {ms(r.gap)} · {l('模型请求', 'LLM')} {r.calls} ·{' '}
         {l('工具错误', 'Tool errors')} {r.errors}/{r.tools} · {l('重复', 'Repeats')} {r.repeats} ·{' '}
         {l('重试', 'Retries')} {r.retries} · {l('插话', 'Steers')} {r.steers}
+        {r.repliesAfterSteer != null && (
+          <>
+            {' '}
+            · {l('末次插话后回复', 'Replies after last steer')} {r.repliesAfterSteer}
+          </>
+        )}
       </p>
       {r.dropped > 0 && (
         <p role="alert">{l('记录达到上限，部分步骤未展示。', 'Step limit reached. Partial trace.')}</p>
@@ -1154,6 +1237,34 @@ function Replay({
             ))}
           </div>
         </div>
+      )}
+      {r.state !== 'live' && (
+        <details className="ci-checks" key={r.id}>
+          <summary>
+            {l('分项验收', 'Individual checks')} · {Object.keys(r.checks ?? {}).length}/{criteria.length}
+          </summary>
+          <p>
+            {l(
+              '不适用的项目可留空。分项独立记录，不会改变结果验收。',
+              'Skip checks that do not apply. Each is independent of the verdict.',
+            )}
+          </p>
+          {criteria.map((criterion) => (
+            <div key={criterion} className="ci-line" role="group" aria-label={word(criterion)}>
+              <span>{word(criterion)}</span>
+              {(['unknown', 'pass', 'fail'] as const).map((verdict) => (
+                <button
+                  key={verdict}
+                  aria-pressed={(r.checks?.[criterion] ?? 'unknown') === verdict}
+                  className={(r.checks?.[criterion] ?? 'unknown') === verdict ? 'pick' : ''}
+                  onClick={() => ask({ op: 'grade', id: r.id, criterion, verdict })}
+                >
+                  {word(verdict)}
+                </button>
+              ))}
+            </div>
+          ))}
+        </details>
       )}
       <footer>Trace · {r.id}</footer>
     </>

@@ -839,3 +839,31 @@
 .ci .ci-patterns summary { cursor: pointer; font-weight: 600; }
 .ci .ci-patterns div { display: flex; gap: 6px 18px; flex-wrap: wrap; border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
 .ci .ci-patterns small { color: var(--dim); }
+
+.ci-eval {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.ci-eval .ci-line + .ci-line:not(:empty),
+.ci-checks .ci-line {
+  margin-top: 8px;
+}
+.ci-eval .ci-line span {
+  font-size: 12px;
+}
+.ci-eval span button {
+  margin-left: 6px;
+}
+.ci-checks summary {
+  cursor: pointer;
+  padding: 8px 0;
+}
+.ci-checks .ci-line span {
+  min-width: 8em;
+}
+@media (max-width: 580px) {
+  .ci-eval .ci-push + small,
+  .ci-checks .ci-line span {
+    flex-basis: 100%;
+  }
+}

@@ -5,6 +5,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { nid, type AgentEvent, type ToolUsedEvent } from '@cassia/shared'
 import {
   compare,
+  criteria,
+  evaluate,
+  type Criterion,
   findings,
   partition,
   stats,
@@ -80,6 +83,7 @@ type Turn = {
   data: InsightTrace
   open: Map<string, Step>
   seen: Map<string, number>
+  lastSteeredReply?: string
   usageIds: Set<string>
   modelStep?: Step
   assembledAt?: number
@@ -322,6 +326,12 @@ export class Insights {
       switch (e.type) {
         case 'chat':
           if (e.sender === 'assistant' && !e.origin && e.content?.trim()) link(t, t.modelStep, e)
+          // Count distinct visible messages since the most recent correction, not streaming chunks.
+          if (r.repliesAfterSteer != null && e.sender === 'assistant' && !e.origin &&
+              !e.noPersistent && e.content?.trim() && t.lastSteeredReply !== e.id) {
+            t.lastSteeredReply = e.id
+            r.repliesAfterSteer++
+          }
           if (
             e.sender === 'assistant' &&
             !e.origin &&
@@ -334,6 +344,8 @@ export class Insights {
             link(t, add(t, { lane: 'reply', at }), e)
           } else if (e.steer && e.sender === 'user') {
             r.steers++
+            r.repliesAfterSteer = 0
+            t.lastSteeredReply = undefined
             link(t, add(t, { lane: 'steer', at }), e)
           }
           break
@@ -540,7 +552,16 @@ export class Insights {
           if (!trace) return { ok: false }
           if (p.op === 'grade') {
             if (trace.state === 'live') return { ok: false }
-            if (p.verdict === 'pass' || p.verdict === 'fail' || p.verdict === 'unknown')
+            if ('criterion' in p) {
+              const key = p.criterion as Criterion
+              if (!criteria.includes(key) || 'cohort' in p) return { ok: false }
+              const checks = { ...trace.checks }
+              if (p.verdict === 'unknown') delete checks[key]
+              else if (p.verdict === 'pass' || p.verdict === 'fail') checks[key] = p.verdict
+              else return { ok: false }
+              if (Object.keys(checks).length) trace.checks = checks
+              else delete trace.checks
+            } else if (p.verdict === 'pass' || p.verdict === 'fail' || p.verdict === 'unknown')
               trace.verdict = p.verdict
             else if (p.cohort === 'A' || p.cohort === 'B' || p.cohort === '') trace.cohort = p.cohort
             else return { ok: false }
@@ -576,6 +597,7 @@ export class Insights {
             (!p.version || r.version === p.version) &&
             (!p.source || r.source === p.source),
         )
+        if (p.op === 'evaluate') return { ok: true, bySource: evaluate(rows) }
         if (p.op === 'compare') return { ok: true, ...compare(rows) }
         if (p.op !== 'summary') return { ok: false }
         return {

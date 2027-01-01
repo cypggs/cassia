@@ -3,7 +3,15 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { Insights } from '../src/insights.js'
-import { compare, partition, stats, type TraceRow } from '../../shared/src/insights.js'
+import {
+  compare,
+  evaluate,
+  findings,
+  partition,
+  stats,
+  type TraceRow,
+  type Step,
+} from '../../shared/src/insights.js'
 
 test('Insights charges overlapping tool and approval spans only once', () => {
   const { times, gap } = partition(
@@ -243,8 +251,7 @@ const summarySlice = (res: unknown) => {
   const r = res as Record<string, unknown>
   return { textN: r.textN, textP50: r.textP50, textP95: r.textP95, n: r.n, live: r.live, ended: r.ended }
 }
-const recentIds = (res: unknown) =>
-  ((res as { recent?: { id: string }[] }).recent ?? []).map((r) => r.id)
+const recentIds = (res: unknown) => ((res as { recent?: { id: string }[] }).recent ?? []).map((r) => r.id)
 
 test('text stats include only ended non-negative finite firstText (incl. 0) and keep firstAction/duration scope', () => {
   assert.deepEqual(pickText(stats([])), { textN: 0, textP50: null, textP95: null })
@@ -300,16 +307,14 @@ test('text percentiles use nearest-rank at P50/P95 sample boundaries on unsorted
     textP95: 0,
   })
   // n=2: P50 index ceil(1)-1=0 -> 0 (not mean 50); P95 index ceil(1.9)-1=1 -> 100.
-  assert.deepEqual(
-    pickText(stats([makeRow({ firstText: 100 }), makeRow({ firstText: 0 })])),
-    { textN: 2, textP50: 0, textP95: 100 },
-  )
+  assert.deepEqual(pickText(stats([makeRow({ firstText: 100 }), makeRow({ firstText: 0 })])), {
+    textN: 2,
+    textP50: 0,
+    textP95: 100,
+  })
   const vals = (n: number) => Array.from({ length: n }, (_, i) => (i + 1) * 100)
   // Interleave even/odd positions so input order is neither ascending nor descending.
-  const shuffled = (a: number[]) => [
-    ...a.filter((_, i) => i % 2 === 0),
-    ...a.filter((_, i) => i % 2 === 1),
-  ]
+  const shuffled = (a: number[]) => [...a.filter((_, i) => i % 2 === 0), ...a.filter((_, i) => i % 2 === 1)]
   const toRows = (a: number[]) => a.map((v) => makeRow({ firstText: v }))
   // n=19: sorted 100..1900; P50 idx 9 -> 1000, P95 ceil(18.05)-1=18 -> 1900 (max).
   assert.deepEqual(pickText(stats(toRows(shuffled(vals(19))))), {
@@ -662,4 +667,137 @@ test('read-only compare reuses text stats for A, B and releases within query fil
   } finally {
     f.cleanup()
   }
+})
+
+test('later approvals cannot conceal a slow first action, overlapping waits count once', () => {
+  const slow = (firstAction: number, waits: [number, number?][], dropped = 0) => {
+    const steps: Step[] = waits.map(([at, end]) => ({ lane: 'approval', at, end }))
+    const r = makeRow({ firstAction, ms: 1000000, dropped, ...partition(steps, 1000000) })
+    return findings(r, steps).includes('slowStart')
+  }
+  assert.ok(
+    slow(49044, [
+      [95030, 101665],
+      [136176, 193105],
+    ]),
+  )
+  assert.ok(slow(321310, [[837850, 897852]]))
+  assert.ok(slow(441522, [[574822, 634824]]))
+  assert.ok(
+    slow(18000, [
+      [0, 6000],
+      [5000, 8000],
+    ]),
+  )
+  assert.ok(
+    !slow(17999, [
+      [0, 6000],
+      [5000, 8000],
+    ]),
+  )
+  assert.ok(!slow(30000, [[7000, 32000]]))
+  assert.ok(!slow(30000, [[2000]]))
+  assert.ok(!slow(30000, [], 1))
+  assert.ok(!slow(9999, []))
+})
+
+test('evaluation separates channels, partial failures, completion, coverage and human checks', () => {
+  const [main, schedule] = evaluate([
+    makeRow({ state: 'live' }),
+    makeRow({ state: 'interrupted' }),
+    makeRow({ state: 'aborted', steers: 1 }),
+    makeRow({ verdict: 'fail', checks: { instruction: 'pass', continuity: 'fail' }, handoffs: 2 }),
+    makeRow({ source: 'schedule', state: 'failed' }),
+    makeRow({ source: 'schedule', state: 'failed', dropped: 1 }),
+    makeRow({ source: 'schedule', state: 'failed', calls: 1, issues: ['modelError'] }),
+  ])
+  assert.deepEqual(
+    [main.n, main.durationN, main.interrupted, main.aborted, main.steered, main.handoffs],
+    [3, 2, 1, 1, 1, 1],
+  )
+  assert.deepEqual(
+    [main.ended, main.endedRejected.n, main.judged, main.passed, main.unknown],
+    [1, 1, 1, 0, 2],
+  )
+  assert.deepEqual(
+    main.checks.map((c) => [c.pass, c.fail.n, c.unknown]),
+    [
+      [0, 0, 3],
+      [1, 0, 2],
+      [0, 1, 2],
+    ],
+  )
+  assert.deepEqual(
+    [schedule.failed, schedule.partial, schedule.noCalls.n, schedule.modelErrors.n],
+    [3, 1, 1, 1],
+  )
+  assert.equal(schedule.knownUsd, null)
+  assert.equal(main.tokens, null)
+})
+
+test('criterion feedback is reversible, scoped, human-only and cannot overwrite the verdict', () => {
+  const db = new Insights(':memory:', 'mock', 'build', 'dev', true)
+  db.begin('a', 'private-session', 'side')
+  const view = () => db.request('a', { op: 'list' })
+  const current = view()
+  assert.ok(current.ok && current.rows?.length)
+  const id = current.rows[0].id
+  const grade = (data: Record<string, unknown>, owner = 'a') =>
+    db.request(owner, { op: 'grade', id, ...data })
+  const check = { criterion: 'delivery', verdict: 'fail' }
+  assert.ok(!grade(check).ok)
+  db.finish('private-session', 'ended')
+  assert.ok(!grade(check, 'b').ok)
+  assert.ok(!grade({ ...check, criterion: '__proto__' }).ok)
+  assert.ok(!grade({ ...check, verdict: 'maybe' }).ok)
+  assert.ok(!grade({ ...check, cohort: 'B' }).ok)
+  assert.ok(!db.query('a', 'private-session', { op: 'grade', id, ...check }).ok)
+  assert.ok(grade({ verdict: 'pass' }).ok && grade({ cohort: 'B' }).ok)
+  const result = grade(check)
+  assert.ok(result.ok && result.trace)
+  assert.equal(result.trace.verdict, 'pass')
+  assert.equal(result.trace.cohort, 'B')
+  const query = (sid: string) =>
+    db.query('a', sid, { op: 'evaluate', current: true }) as { bySource: ReturnType<typeof evaluate> }
+  const report = query('private-session')
+  assert.ok(!JSON.stringify(report).includes('private-session'))
+  assert.equal(report.bySource[0].checks[0].fail.id, id)
+  assert.deepEqual(query('other').bySource, [])
+  assert.ok(grade({ criterion: 'delivery', verdict: 'unknown' }).ok)
+  assert.equal(query('private-session').bySource[0].checks[0].unknown, 1)
+  db.request('a', { op: 'enable', enabled: false })
+  assert.ok(!db.query('a', 'private-session', { op: 'evaluate' }).ok)
+  db.dispose()
+})
+
+test('a second reply after a correction is reviewable, never an automatic rejection', () => {
+  const db = new Insights(':memory:', 'mock', 'build', 'dev', true)
+  db.begin('a', 's', 'side')
+  const say = (id: string, steer = false) =>
+    db.observe('s', {
+      id,
+      type: 'chat',
+      messageType: 'text',
+      timestamp: Date.now(),
+      sender: steer ? 'user' : 'assistant',
+      content: 'private',
+      steer,
+    })
+  say('a')
+  say('b', true)
+  say('c')
+  say('c')
+  say('d', true)
+  say('e')
+  say('f')
+  db.finish('s', 'ended')
+  const result = db.request('a', { op: 'list' })
+  assert.ok(result.ok && result.rows)
+  const [row] = result.rows
+  assert.equal(row.repliesAfterSteer, 2)
+  assert.equal(row.verdict, 'unknown')
+  const [group] = evaluate(result.rows)
+  assert.deepEqual(group.multipleReplies, { n: 1, id: row.id })
+  assert.ok(!JSON.stringify(result.rows).includes('private'))
+  db.dispose()
 })
