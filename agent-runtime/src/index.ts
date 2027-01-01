@@ -685,6 +685,10 @@ function spawnPi(sessionId: string, agent: Agent, resume?: Checkpoint): void {
     extensions.push(MEMORY_CONTEXT_EXTENSION)
   }
   extensions.push(...BASE_EXTENSIONS)
+  if (process.env.CASSIA_WEB_SEARCH === '1') {
+    const search = fileURLToPath(new URL('../pi-extension/search.ts', import.meta.url))
+    if (existsSync(search) && existsSync(new URL('../search/providers.mjs', import.meta.url))) extensions.push(search)
+  }
   const insights = fileURLToPath(new URL('../pi-extension/insights.ts', import.meta.url))
   if (agent.opts.insights && existsSync(insights)) extensions.push(insights)
   if (spacesEnabled && existsSync(SPACE_TOOLS_EXTENSION)) {

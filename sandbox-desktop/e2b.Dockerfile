@@ -91,6 +91,8 @@ COPY agent-runtime/src ./build/agent-runtime/src
 COPY sandbox-lite/tsconfig.build.json ./build/tsconfig.json
 # 扩展不编译 —— pi 自己的加载器直接吃 TS（本机探针验证过），
 # 而且它依赖 pi 包提供的 createBashTool，编译时解析不到。
+COPY agent-runtime/search ./search
+RUN sh search/build.sh /opt/cassia/search
 COPY agent-runtime/pi-extension ./pi-extension
 RUN cd build \
  && npm install --no-save typescript@5.9.3 @types/node@26.1.1 @types/ws@8.18.1 ws@8.21.1 \

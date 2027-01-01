@@ -64,6 +64,8 @@ COPY agent-runtime/src ./build/agent-runtime/src
 COPY sandbox-lite/tsconfig.build.json ./build/tsconfig.json
 # 扩展不编译 —— pi 自己的加载器直接吃 TS（本机探针验证过），
 # 而且它依赖 pi 包提供的 createBashTool，编译时解析不到。
+COPY agent-runtime/search ./search
+RUN sh search/build.sh /opt/cassia/search
 COPY agent-runtime/pi-extension ./pi-extension
 
 # 构建期编译成 JS，运行时用纯 node 起。
