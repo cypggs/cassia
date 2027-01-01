@@ -1,5 +1,5 @@
 // A checkpoint points to Pi's own file. Never duplicate or log the conversation.
-import { lstatSync, realpathSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 
 export type Checkpoint = { file: string; id: string; count?: number; stamp: string }
@@ -25,20 +25,26 @@ export function checkpoint(dir: string, file: string, state?: PiState): Checkpoi
         state.isCompacting !== false)
     )
       return
-    const stat = lstatSync(file)
-    if (
-      !stat.isFile() ||
-      !stat.size ||
-      stat.nlink !== 1 ||
-      lstatSync(dir).isSymbolicLink() ||
-      dirname(realpathSync(file)) !== realpathSync(dir)
-    )
-      return
-    return {
-      file,
-      id,
-      count: state?.messageCount,
-      stamp: [stat.dev, stat.ino, stat.size, stat.mtimeMs].join('/'),
+    // Bound the read even for very long histories. Never retain the header or read message bodies into the checkpoint.
+    if (lstatSync(dir).isSymbolicLink() || dirname(realpathSync(file)) !== realpathSync(dir)) return
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || !stat.size || stat.nlink !== 1) return
+      const buf = Buffer.alloc(4096)
+      const n = readSync(fd, buf)
+      const newline = buf.indexOf(10)
+      if (newline < 0 || newline >= n || stat.size <= newline + 1) return
+      const header = JSON.parse(buf.toString('utf8', 0, newline))
+      if (header.type !== 'session' || header.id !== id) return
+      return {
+        file,
+        id,
+        count: state?.messageCount,
+        stamp: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/'),
+      }
+    } finally {
+      closeSync(fd)
     }
   } catch {
     return

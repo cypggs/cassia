@@ -220,14 +220,9 @@ export class PiClient extends EventEmitter {
     })
   }
 
-  /** 看门狗探活。resolve 即活，reject/超时即死。 */
-  async ping(timeoutMs = 15_000): Promise<boolean> {
-    try {
-      await this.request('get_state', {}, timeoutMs)
-      return true
-    } catch {
-      return false
-    }
+  get exited(): boolean {
+    const c = this.child
+    return !c?.pid || c.exitCode !== null || c.signalCode !== null
   }
 
   /** 崩溃自愈：接回落盘的旧会话（活证据：scripts/e2e-chaos.mjs 场景 B） */

@@ -64,6 +64,13 @@ test('only restore the exact file, Pi identity, settled state and message count'
   writeFileSync(file, '')
   assert.equal(checkpoint(dir, file, state), undefined)
   writeFileSync(file, '{}\n')
+  assert.equal(checkpoint(dir, file, state), undefined)
+  const header = JSON.stringify({ type: 'session', id })
+  writeFileSync(file, header + '\n')
+  assert.equal(checkpoint(dir, file, state), undefined)
+  writeFileSync(file, header.replace(id, 'wrong') + '\n{}\n')
+  assert.equal(checkpoint(dir, file, state), undefined)
+  writeFileSync(file, header + '\n{}\n')
   const saved = checkpoint(dir, file, state)
   assert.ok(saved && matches(saved, state))
   for (const bad of [

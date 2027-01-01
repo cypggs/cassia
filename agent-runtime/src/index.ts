@@ -126,7 +126,7 @@ interface Agent {
   /** 会话已被主动关闭（delete_session）—— exit 时禁止触发自愈 */
   disposed: boolean
   /** 启动/重建/自愈窗口里收到的消息 —— 暂存，待新 pi 与扩展就绪后再放行 */
-  pendingMsgs: Array<{ type: 'prompt' | 'steer'; text: string; steerId?: string }>
+  pendingMsgs: Array<{ type: 'prompt' | 'steer' | 'bash'; text: string; steerId?: string }>
   /** 自愈尝试时间戳（限频：10 分钟内最多 3 次，防死亡循环） */
   reviveLog: number[]
   /** 正在执行中的文件写/读工具调用，供 FileConflictTracker 在 tool_execution_end 结算 */
@@ -332,7 +332,7 @@ function attachClient(sessionId: string, opts: AttachOpts, ws: WebSocket): Agent
   }
   existing.clients.add(ws)
   const nextKey = runtimeConfigKey(opts)
-  if (existing.parked && !existing.reviving) {
+  if (existing.parked) {
     existing.opts = opts
     existing.configKey = nextKey
     return existing
@@ -401,10 +401,11 @@ function dispatchLiveSteer(sessionId: string, agent: Agent, text: string, steerI
   revision?.requested(ticket)
   agent.unconsumedSteers.push(ticket)
   const rejected = () => {
+    if (agent.pi !== pi || agent.disposed) return
     const index = agent.unconsumedSteers.indexOf(ticket)
     if (index >= 0) agent.unconsumedSteers.splice(index, 1)
     const prior = revision?.rejected(ticket)
-    if (prior && agent.pi === pi && !agent.disposed) broadcast(sessionId, prior)
+    if (prior) broadcast(sessionId, prior)
   }
   void pi
     .steerWithAck(text, 10_000)
@@ -450,6 +451,7 @@ function flushPendingMessages(sessionId: string, agent: Agent): void {
   for (const m of agent.pendingMsgs.splice(0)) {
     try {
       if (m.type === 'prompt') agent.pi.prompt(m.text)
+      else if (m.type === 'bash') agent.pi.bash(m.text)
       else dispatchLiveSteer(sessionId, agent, m.text, m.steerId)
     } catch (e) {
       console.error(`[pi ${sessionId}] 补发消息失败:`, e instanceof Error ? e.message : e)
@@ -1142,6 +1144,7 @@ function latestSessionFile(cwd: string, sessionDir?: string): string | undefined
 function stopForSleep(a: Agent) {
   const pi = a.pi
   a.relayCap = undefined
+  if (pi.exited) return
   a.stopping = new Promise<boolean>(resolve => {
     const timeout = setTimeout(() => resolve(false), 7_000)
     pi.once('exit', () => {
@@ -1195,7 +1198,8 @@ const watchdog = setInterval(() => {
     void pi.request('get_state', {}, 15_000).then(result => {
       if (result.success && agent.pi === pi) park(sessionId, agent, result.data as PiState, checkedAt)
     }).catch(() => {
-      if (agent.pi === pi && agent.lastUse <= checkedAt && !agent.reviving && !agent.parked) void reviveAgent(sessionId, 'get_state 15s 无响应')
+      if (agent.pi === pi && agent.lastUse <= checkedAt && !agent.reviving && !agent.parked)
+        void reviveAgent(sessionId, 'get_state 15s 无响应')
     })
   }
 }, WATCHDOG_MS)
@@ -1217,7 +1221,8 @@ logFlush.unref()
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, ...(idleEnabled ? {parked: [...agents.values()].filter(a=>a.parked).length} : {}) }))
+    const parked = idleEnabled ? [...agents.values()].filter(a => a.parked && !a.stopping).length : undefined
+    res.end(JSON.stringify({ ok: true, parked }))
     return
   }
   res.writeHead(404).end()
@@ -1370,7 +1375,7 @@ wss.on('connection', (ws, req) => {
 
       if (msg.type === 'prompt' || msg.type === 'steer' || msg.type === 'bash') {
         agent.lastUse = Date.now()
-        if (agent.parked && msg.type !== 'bash' && msg.text) void wake(sessionId, agent)
+        if (agent.parked && (msg.type === 'bash' ? msg.command : msg.text)) void wake(sessionId, agent)
         else if (agent.retryStartup && !agent.reviving) void reviveAgent(sessionId, '重试会话恢复')
       }
       const { pi } = agent
@@ -1458,8 +1463,12 @@ wss.on('connection', (ws, req) => {
           break
         }
         case 'bash':
-          if (msg.command && agent.ready && !agent.reviving) {
+          if (msg.command && !agent.approvalGuardBroken) {
             agent.pinned = true
+            if (agent.reviving || !agent.ready) {
+              agent.pendingMsgs.push({ type: 'bash', text: msg.command })
+              break
+            }
             try { pi.bash(msg.command) } catch (e) {
               console.warn(`[pi ${sessionId}] bash 发送失败:`, e instanceof Error ? e.message : e)
             }
