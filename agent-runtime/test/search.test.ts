@@ -4,7 +4,7 @@ import register from '../pi-extension/search.js'
 
 test('web_search accepts only keywords and propagates cancellation', async () => {
   let tool: any
-  register({ registerTool: (t: unknown) => { tool = t } } as any)
+  register({ registerTool: (t: unknown) => { if ((t as any).name === "web_search") tool = t } } as any)
   assert.equal(tool.name, 'web_search')
   assert.deepEqual(Object.keys(tool.parameters.properties), ['query'])
   assert.equal(tool.parameters.additionalProperties, false)

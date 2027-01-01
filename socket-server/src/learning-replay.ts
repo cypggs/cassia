@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { searchEvidence } from './search-eval.js'
 import { patterns } from './learning-patterns.js'
 import { tokens, type InsightTrace, type TraceRow } from '../../shared/src/insights.js'
 import type { LearningState } from '../../shared/src/learning.js'
@@ -232,6 +233,7 @@ export async function evidence(source: Source, store: Events) {
   const before = new Map<string, { row: TraceRow; correct: boolean }[]>()
   const summary = {
     patterns: patterns(pool),
+    search: searchEvidence(pool),
     pairs: 0,
     beforeMs: 0,
     afterMs: 0,

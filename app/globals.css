@@ -2255,3 +2255,12 @@ html .computer .memory-actions button.send {
   font-size: 12px; border: 1px solid var(--line); border-radius: 18px; cursor: pointer;
 }
 .timeline-earlier:hover { color: var(--accent); border-color: var(--accent); }
+
+.artifact { display:flex; flex-direction:column; height:100%; min-width:0 }
+.artifact header { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:8px; font-size:12px }
+.artifact header strong { flex:1; min-width:55px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.artifact header button { border:1px solid currentColor; background:none; color:inherit; border-radius:6px; font:inherit; padding:5px 8px; cursor:pointer }
+.artifact header button:hover { background:#80808026 }
+.artifact aside,.artifact p { padding:8px; word-break:break-word; font-size:12px }
+.artifact aside a { color:inherit; text-decoration:underline }
+.artifact iframe { border:0; background:white; width:100%; flex:1; min-height:0 }

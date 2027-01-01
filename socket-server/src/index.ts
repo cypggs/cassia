@@ -439,6 +439,10 @@ const http = createServer((req, res) => {
   if (files && req.method === 'POST') return void uploadFile(files[1], url, req, res)
   if (files && req.method === 'GET') return void listSessionFiles(files[1], req, res)
   const file = url.pathname.match(/^\/sessions\/([^/]+)\/file$/)
+  if (file && req.method === 'POST' && url.searchParams.has('publish')) {
+    void publishHtml(file[1], url, req, res).catch(() => json(res, 502, {}))
+    return
+  }
   if (file && req.method === 'GET') return void downloadFile(file[1], url, req, res)
   res.writeHead(404).end()
 })
@@ -626,6 +630,44 @@ const MIME: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+}
+
+const publishSlots = new Map<string, number>()
+async function publishHtml(sessionId: string, url: URL, req: IncomingMessage, res: ServerResponse) {
+  const digest = url.searchParams.get('publish') || ''
+  const rel = safeRel(url.searchParams.get('path') || '')
+  if (!rel || !/\.html?$/i.test(rel) || !/^[a-f0-9]{64}$/.test(digest)) return json(res, 400, {})
+  if (process.env.CASSIA_PUBLISH_DISABLED === '1' || !req.headers.host ||
+      req.headers.origin !== 'https://' + req.headers.host || req.headers['content-type'] !== 'application/json')
+    return json(res, 403, {})
+  if ((await commercial.guardHttp(req, res, sessionId)) === undefined) return
+  if (!(await store.getSession(sessionId)) || !(await everHadSandbox(sessionId))) return json(res, 404, {})
+  const now = Date.now()
+  for (const [id,until] of publishSlots) if (now >= until) publishSlots.delete(id)
+  if (publishSlots.has(sessionId) || publishSlots.size >= 10) return json(res, 429, {})
+  publishSlots.set(sessionId, now+30000)
+  try {
+    const rt = await ensureRuntime(sessionId)
+    const stream = await rt.handle.readFile(rel)
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const part of Readable.fromWeb(stream as Parameters<typeof Readable.fromWeb>[0])) {
+      if ((size += part.length) > 10_000_000) return json(res, 413, {})
+      chunks.push(part)
+    }
+    const body = Buffer.concat(chunks)
+    if (createHash('sha256').update(body).digest('hex') !== digest) return json(res, 409, {})
+    const r = await fetch('https://ship.page/deploy', {
+      method: 'POST', body, headers: { 'content-type': 'text/html' },
+      redirect: 'error', signal: AbortSignal.timeout(20000),
+    })
+    if (!r.ok) return json(res, r.status === 429 ? 429 : 502, {})
+    const page = await r.json() as { url: string; expires_at: string }
+    if (!/^https:\/\/[a-z0-9-]+\.ship\.place\/$/.test(page.url) || !Number.isFinite(Date.parse(page.expires_at)))
+      return json(res, 502, {})
+    // Do not send claim credentials to the chat or log the provider response.
+    json(res, 200, { url: page.url, expires: page.expires_at })
+  } catch { json(res, 502, {}) }
 }
 
 async function downloadFile(
@@ -3669,6 +3711,8 @@ async function deliverMessage(
   if (process.env.CASSIA_HTML_DELIVERY === '1' && echoChat && !owner
     && !precomputedHandoffs && !attachments?.length && !handoffs.length) {
     promptText += deliveryHint(text)
+    if (/(?:制作|生成|交付|创建|做|create|make|generate|build).{0,80}(?:pptx?|powerpoint|幻灯片|演示文稿)/i.test(text))
+      promptText += '\n交付演示文稿后，请给出实际文件的相对路径 Markdown 链接供右栏预览，例如 [预览](deck.pptx)。'
   }
   if (direct && learning && insights?.measuring(sessionId)) {
     const hit = await learning.execute(sessionId, text, isCancelled).catch(() => undefined)

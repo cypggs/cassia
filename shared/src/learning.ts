@@ -23,6 +23,8 @@ export type Trial = {
 export type LearningState = {
   manage?: boolean
   evidence?: {
+    search?: { searches:number; observed:number; empty:number; failed:number; fallback:number; recovered:number;
+      quota:number; timeout:number; repeated:number; reads:number; readFailures:number; checked:number; matched:number; ms:number }
     patterns: {
       tools: string[]
       runs: number

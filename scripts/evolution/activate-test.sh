@@ -26,7 +26,7 @@ test "$(git rev-parse "$rev:deploy")" = 52799a775cdbdeaf267607ff1a9dec9652b06805
 test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
 test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/pi-client|src/idle|src/steer-turn|test/idle\.test|test/steer-turn\.test|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Artifact|ComputerPanel|Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|public/cassia-viewer/(zip\.js|slides\.js|chart\.js|LICENSE\.txt)|sandbox-(desktop|lite)/e2b\.Dockerfile|agent-runtime/search/(README\.md|build\.sh|(read|run|search\.test)\.mjs)|agent-runtime/(test/search\.test|pi-extension/search|src/index|src/pi-client|src/idle|src/steer-turn|test/idle\.test|test/steer-turn\.test|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # Promote the previously transitive WASM engine without changing any installed dependency.
 test "$(git rev-parse "$rev:socket-server/package.json")" = b0820df938c400c3bb9bfd28cb7f8d84dc1e22e5
@@ -40,12 +40,21 @@ d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9  quickjs.wasm
 79af15cf5158d181d11021158abb22541fd6d35beca569652317859819960eac  dist/wasi-shim.js
 efa1d0d3b440dd7a31f55690d414f9c7f59e6a15395075efee884454c86715c2  package.json
 QUICKJS
+test "$(git rev-parse "$rev:agent-runtime/search")" = 90302839b7a6d0348b39261e0a453552b0297b17
+test "$(git rev-parse "$rev:public/cassia-viewer")" = 2c3dd1920341c1ecd104e353fbf51febf32cab0c
+test "$(git rev-parse "$rev:sandbox-desktop/e2b.Dockerfile")" = a5f57bcb6f2d3da3f962b05d79ac5220fb961923
+test "$(git rev-parse "$rev:sandbox-lite/e2b.Dockerfile")" = 967ae8ae8752566aa71a6ef607480c38a69da1b3
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = fdaeaa939a8f69379fef79c98044476ac1689adb
-test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a7991392d5eff35bf19a19de38253ffafe16ddb2
+test "$(git rev-parse "$rev:agent-runtime/src")" = e32925aeea1e74a89419e46e5d99b8338f9a854f
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = 090b084d85171ebce7c415ca603a107cce9f5ef6
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
-077845cf45d521159e0a97b9e01bb197c5759a3a36c8282bc9e34b33a5ca556d  index.js
+619997c4ae426d1a60ccba80a98c5f50237e5ac22b3092f05994fb18a70700c1  index.js
+90e3634105b1e01be9a7a59704e4d2b8b194763755fcad4fbe29e84622a6a402  ../pi-extension/search.ts
+677da0955bfce8cd19f018dffdc1f0aadcf1419a48b0345857fb6addef6bf7d8  ../search/providers.mjs
+7eb3bc0d758bf5f07f569b90cbc696aa18315c08b905dd0e53319132fc8951d8  ../search/run.mjs
+a53c646d067734e504bc8dd33744abd0f8c5eb0cccab205cbdc8b925aa2bf4ea  ../search/read.mjs
+366cf99eb4ef88309513b31f27627b24599505540ddb5721fa8f12b81847404b  ../search/parser.mjs
 6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
 1884f67b3be3e5b277e176bc69e4c7afe802ff056c0b5ec33994a7a5d8f4c8de  ../pi-extension/persistent-shell.ts
 710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js

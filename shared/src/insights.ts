@@ -12,6 +12,8 @@ export type Step = {
   code?: number
   repeatOf?: number
   runtimeMs?: number
+  search?: { count:number; provider:'keenable'|'exa'; fallback:boolean; quota:boolean; timeout:boolean }
+  page?: { chars:number; truncated:boolean; quotes?:{checked:number; matched:number} }
   usage?: TraceRow['usage']
   reasoningMs?: number
 }

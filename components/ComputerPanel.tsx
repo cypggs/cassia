@@ -1,5 +1,6 @@
 'use client'
 
+import { Artifact, artifactPath } from './Artifact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentEvent,
@@ -87,6 +88,7 @@ export interface Stage3PanelOps {
 }
 
 export function ComputerPanel({
+  artifact, onPreview, onDismiss,
   events,
   sessionId,
   sandboxShared,
@@ -126,10 +128,14 @@ export function ComputerPanel({
   sandboxShared?: boolean
   stickySharedSandbox?: SandboxUpdateEvent | null
   onClose?(): void
+  artifact?: {path:string}
+  onPreview(path:string):void
+  onDismiss():void
   onCollapse(): void
 } & ConsoleOps & Stage3PanelOps & LogsOps & CostOps & VaultOps & PromptOps) {
   const { t } = useI18n()
   const [selected, setTab] = useState<Tab>('screen')
+  useEffect(() => { if (artifact) setTab('files') }, [artifact])
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -270,7 +276,8 @@ export function ComputerPanel({
           <ConsoleView sessionId={sessionId} active={tab === 'console'} shared={isShared} {...consoleOps} />
         </div>
         <div className={tab === 'files' ? 'view' : 'view off'}>
-          <FilesView events={events} sessionId={sessionId} shared={isShared} />
+          <div hidden={!!artifact} style={{height:'100%'}}><FilesView key={sessionId} onPreview={onPreview} events={events} sessionId={sessionId} shared={isShared} /></div>
+          {artifact && sessionId && tab==='files' && <Artifact key={sessionId+':'+artifact.path} sessionId={sessionId} path={artifact.path} close={onDismiss}/>}
         </div>
         {memoryFilesEnabled !== false && (
           <div className={tab === 'memory' ? 'view' : 'view off'}>
@@ -952,7 +959,7 @@ const ACTION_KEY: Record<FileOp['action'], I18nKey> = {
  * - **编辑记录**：Agent 动过哪些文件、改成了什么样 —— 数据完全来自事件流里
  *   textEditor 的 detail，刷新页面后从持久化事件重建，不额外查沙箱。
  */
-function FilesView({ events, sessionId, shared }: { events: AgentEvent[]; sessionId: string | null; shared?: boolean }) {
+function FilesView({ events, sessionId, shared, onPreview }: { onPreview(path:string):void; events: AgentEvent[]; sessionId: string | null; shared?: boolean }) {
   const { t, locale } = useI18n()
   const [openPath, setOpenPath] = useState<string | null>(null)
   const [wsFiles, setWsFiles] = useState<{ path: string; size: number; mtime: number }[] | null>(null)
@@ -1028,9 +1035,10 @@ function FilesView({ events, sessionId, shared }: { events: AgentEvent[]; sessio
             href="#"
             onClick={(ev) => {
               ev.preventDefault()
-              if (sessionId) void downloadSessionFile(sessionId, f.path)
+              if (artifactPath(f.path)) onPreview(f.path)
+              else if (sessionId) void downloadSessionFile(sessionId, f.path)
             }}
-            title={t('files.download')}
+            title={artifactPath(f.path) ? f.path : t('files.download')}
           >
             <span className="file-path" title={f.path}>
               {f.path}

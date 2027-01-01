@@ -19,3 +19,8 @@ To verify staging, run node scripts/evolution/evaluation/web-search.mjs off on t
 then use on after enabling. These arguments label runs, they do not switch runtime flags.
 Each invocation creates four real side sessions. Verify search steps, facts and links separately.
 Inspect sandbox image IDs alongside the Insights controller version.
+
+web_fetch reads public HTTPS HTML and plain text, checks every redirect, pins the validated IPv4 address and
+caps the decompressed response at 2 MB. It returns up to 12,000 characters. A desktop using fake DNS can
+explicitly set CASSIA_SEARCH_TUN=1 for the exact documentation domains in read.mjs. This override is off by default.
+Test the parser in a disposable build by copying read.mjs and the tests next to parser.mjs.

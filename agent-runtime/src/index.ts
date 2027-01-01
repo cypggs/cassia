@@ -719,6 +719,7 @@ function spawnPi(sessionId: string, agent: Agent, resume?: Checkpoint): void {
     CASSIA_MEMORY_FILES: memoryEnabled ? '1' : '0',
     CASSIA_SPACES: spacesEnabled ? '1' : '0',
     CASSIA_SCHEDULER: schedulerEnabled ? '1' : '0',
+    CASSIA_SEARCH_TUN: process.env.CASSIA_SEARCH_TUN === '1' ? '1' : '0',
     CASSIA_BROWSER_GUARD: browserGuard ? '1' : '0',
     CASSIA_VAULT: vaultEnabled ? '1' : '0',
     CASSIA_PROMPT_PIPELINE: promptPipeline ? '1' : '0',

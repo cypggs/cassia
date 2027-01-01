@@ -1129,6 +1129,10 @@ function Replay({
             first != null ? l('首包 ', 'First ') + ms(first) : '',
             complete && s.code ? 'HTTP ' + s.code : '',
             s.repeatOf != null ? '↻ #' + (s.repeatOf + 1) : '',
+            complete && s.search ? [s.search.provider, s.search.count + l(' 条结果',' hits'),
+              s.search.fallback && l('回退','fallback'),s.search.timeout && l('超时','timeout'),s.search.quota && l('限流','quota')].filter(Boolean).join(' · ') : '',
+            complete && s.page ? s.page.chars + l(' 字符',' chars') + (s.page.truncated ? l(' · 截断',' · clipped') : '') : '',
+            complete && s.page?.quotes ? l('原文匹配 ','Verbatim ') + s.page.quotes.matched + '/' + s.page.quotes.checked : '',
             complete && s.runtimeMs != null ? 'Pi ' + ms(s.runtimeMs) : '',
           ]
             .filter(Boolean)

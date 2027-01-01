@@ -180,6 +180,15 @@ function Workspace({
   // 移动端（≤820px，规则在 globals.css 媒体查询）：单栏布局，
   // 会话列表 = 左抽屉，电脑面板 = 右抽屉，顶栏两个按钮切换
   const [mobileSide, setMobileSide] = useState(false)
+  const [artifact, setArtifact] = useState<{ session: string; path: string }>()
+  const showArtifact = useCallback((path: string) => {
+    if (!os.sessionId) return
+    setArtifact({ session: os.sessionId, path })
+    setRightCollapsed(false)
+    setMobileSide(false)
+    if (matchMedia('(max-width: 820px), (hover: none)').matches) setMobilePc(true)
+  }, [os.sessionId])
+  useEffect(() => setArtifact(undefined), [os.sessionId])
   const [mobilePc, setMobilePc] = useState(false)
   /** 中栏视图模式：对话（默认）| 交互空间（Space）| 定时任务/Hook 管理器；右侧电脑面板始终常驻不卸载 */
   const [centerView, setCenterView] = useState<'chat' | 'space' | 'schedules' | 'insights'>('chat')
@@ -644,6 +653,7 @@ function Workspace({
 
         <div className="panel-body">
           <Timeline
+            onPreview={showArtifact}
             events={os.events}
             sessionId={os.sessionId}
             highlightEventId={os.highlightEventId}
@@ -742,6 +752,9 @@ function Workspace({
       </div>
 
       <ComputerPanel
+        artifact={artifact?.session === os.sessionId ? artifact : undefined}
+        onPreview={showArtifact}
+        onDismiss={()=>setArtifact(undefined)}
         events={os.events}
         sessionId={os.sessionId}
         sandboxShared={activeSession?.sandboxShared ?? os.features.sharedSandbox}

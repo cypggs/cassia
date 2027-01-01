@@ -452,6 +452,18 @@ export default function Learning({
         )}
       </p>
 
+      {audit?.search && (audit.search.searches > 0 || audit.search.reads > 0) && (() => {
+        const m = audit.search
+        return <details className="ci-patterns"><summary>{l('联网检索','Web research')} · {m.searches} {l('次搜索','searches')} · {m.reads} {l('次正文读取','reads')}</summary>
+          <p>{l('近 30 天最多 96 条交互记录。逐字匹配只检查单来源短引，不能证明结论正确。','Up to 96 interactive traces over 30 days. Single-source quote matches do not establish correctness.')}</p>
+          <div><b>{l('失败 / 重复','Failures / repeats')} {m.failed} / {m.repeated}</b>
+            <span>{l('具备来源记录','With provider data')} {m.observed} · {l('空结果','Empty')} {m.empty} · {l('限流','Quota')} {m.quota} · {l('超时','Timeout')} {m.timeout}</span>
+            <small>{l('回退后有结果','Recovered after fallback')} {m.recovered}/{m.fallback} · {l('正文读取失败','Read failures')} {m.readFailures} · {l('原文匹配','Verbatim')} {m.matched}/{m.checked}</small>
+          </div>
+          <p>{m.checked>m.matched ? l('优先回放引文不匹配的任务，核对截断与来源。','Review quote mismatches for truncation and source errors.') :
+            m.failed || m.readFailures ? l('优先复测失败来源及回退耗时。','Replay failures and compare fallback latency.') :
+            l('积累对照样本后再调整搜索策略。','Collect paired samples before changing routing.')}</p></details>
+      })()}
       {!!audit?.patterns?.length && (
         <details className="ci-patterns">
           <summary>

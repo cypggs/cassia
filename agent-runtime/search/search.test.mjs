@@ -48,3 +48,10 @@ test('a non-Error rejection does not prevent fallback', async () => {
   assert.equal(r.attempts[0].reason, 'unavailable')
   assert.equal(r.hits.length, 1)
 })
+
+test('page body excludes navigation and scripts, preserves inline text', async () => {
+  const { extract, read } = await import('./read.mjs')
+  assert.equal(extract('<nav>skip</nav><main><p>read <b>this</b> &amp; that</p><script>evil()</script></main>'), 'read this & that')
+  for (const url of ['http://example.com', 'https://user:pass@example.org', 'https://localhost/', 'https://127.0.0.1/', 'https://example.org:8443/'])
+    await assert.rejects(read(url))
+})

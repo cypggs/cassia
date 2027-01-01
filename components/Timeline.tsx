@@ -1,7 +1,8 @@
 'use client'
 
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { artifactPath } from './Artifact'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
   AgentEvent,
@@ -34,6 +35,7 @@ export function Timeline({
   sessionId,
   highlightEventId,
   onClearHighlight,
+  onPreview,
   onOpenSession,
   onDecideApproval,
 }: {
@@ -41,6 +43,7 @@ export function Timeline({
   sessionId: string | null
   highlightEventId?: string | null
   onClearHighlight?(): void
+  onPreview?(path:string):void
   onOpenSession?(sessionId: string): void
   onDecideApproval?(
     approvalId: string,
@@ -200,7 +203,7 @@ export function Timeline({
                 {e.sender === 'user' ? (
                   e.content
                 ) : (
-                  <AssistantMarkdown content={e.content} />
+                  <AssistantMarkdown onPreview={onPreview} content={e.content} />
                 )}
                 {e.attachments?.length ? (
                   <span className="bubble-files">
@@ -211,7 +214,9 @@ export function Timeline({
                         href="#"
                         onClick={(ev) => {
                           ev.preventDefault()
-                          if (sessionId) void downloadSessionFile(sessionId, a.path)
+                          const path = artifactPath(a.path)
+                          if (path && onPreview) onPreview(path)
+                          else if (sessionId) void downloadSessionFile(sessionId, a.path)
                         }}
                         title={`${a.path} (${fmtSize(a.size)}) — ${t('files.download')}`}
                       >
@@ -317,7 +322,7 @@ function OriginBadge({
  * 流式期间每条新事件都会重渲染时间线，没有它几百条历史气泡每次都要重新 parse。
  * react-markdown 默认不渲染原始 HTML，注入安全；GFM 补表格/删除线/任务列表。
  */
-const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content: string }) {
+const AssistantMarkdown = memo(function AssistantMarkdown({ content, onPreview }: { content: string; onPreview?(path:string):void }) {
   const { lang } = useI18n()
   if (content.length > 100_000) {
     return (
@@ -329,7 +334,13 @@ const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content
   }
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}
+        urlTransform={(url,key)=>key==='href' && artifactPath(url) ? encodeURI(artifactPath(url)!) : defaultUrlTransform(url)}
+        components={{ a: ({href,children,title}) => {
+          const path = artifactPath(href)
+          return path && onPreview ? <a href="#" title={path} onClick={ev=>{ev.preventDefault();onPreview(path)}}>{children}</a>
+            : <a href={href} title={title}>{children}</a>
+        } }}>{content}</ReactMarkdown>
     </div>
   )
 })

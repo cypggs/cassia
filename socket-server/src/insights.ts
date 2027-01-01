@@ -76,7 +76,10 @@ function toolInfo(e: ToolUsedEvent) {
   return { name: toolNames.has(raw) ? raw : 'other', fingerprint }
 }
 
+import { checkExcerpts, observeSearch, type Reading } from './search-eval.js'
 type Turn = {
+  pages?: Reading[]
+  lastAnswer?: string
   refs: Map<Step, string[]>
   remaining: number
   owner: string
@@ -325,6 +328,7 @@ export class Insights {
         at = (r.policy && e.type === 'toolUsed' ? e.timestamp : this.clock()) - r.start
       switch (e.type) {
         case 'chat':
+          if (t.pages && e.sender === 'assistant' && !e.origin && !e.noPersistent) t.lastAnswer = e.content
           if (e.sender === 'assistant' && !e.origin && e.content?.trim()) link(t, t.modelStep, e)
           // Count distinct visible messages since the most recent correction, not streaming chunks.
           if (r.repliesAfterSteer != null && e.sender === 'assistant' && !e.origin &&
@@ -389,6 +393,13 @@ export class Insights {
           } else {
             const s = close(t, key, at, e.status === 'error' ? 'error' : 'ok')
             link(t, s, e)
+            if (s && (s.name === 'web_search' || s.name === 'web_fetch') && e.detail && 'other' in e.detail) {
+              const reading = observeSearch(s,(e.detail.other.payload as {output?:unknown})?.output)
+              if (reading) {
+                t.pages = [...(t.pages ?? []).slice(-2),reading]
+                t.lastAnswer = undefined
+              }
+            }
             if (s && e.durationMs != null) s.runtimeMs = num(e.durationMs)
             if (s && e.status === 'error') r.errors++
           }
@@ -431,6 +442,7 @@ export class Insights {
     if (!t) return
     this.active.delete(sid)
     const now = this.clock()
+    if (t.pages && t.lastAnswer && state === 'ended') checkExcerpts(t.pages,t.lastAnswer)
     t.data.state = state
     for (const key of t.open.keys()) close(t, key, now - t.data.start, 'cut')
     this.safe(() => this.save(t, now))
