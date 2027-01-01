@@ -26,7 +26,7 @@ test "$(git rev-parse "$rev:deploy")" = 52799a775cdbdeaf267607ff1a9dec9652b06805
 test "$(git rev-parse "$rev:sandbox-desktop/bin")" = 76961b62e27ebc26a0995f68470509adf87a66c0
 test "$(git rev-parse "$rev:shared/src/approval.ts")" = bb6dcbab1f926a867751bc68424345566956e00c
 files=$(git diff --name-only "$secure" "$rev")
-bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
+bad=$(printf '%s\n' "$files" | grep -Ev '^(README\.md|deploy/(install\.sh|local-sandbox/(select\.sh|install\.sh|isolate\.sh|cassia-sandbox\.service))|pnpm-lock\.yaml|socket-server/(package\.json|src/policy-worker\.mjs)|socket-server/(src|test)/.*\.ts|shared/src/(events|reply-stats|insights|schedules|approval|learning)\.ts|components/(Timeline|ReplyHeader|TaskList|Insights|SchedulesPanel|Learning)\.tsx|components/insights\.css|app/(globals\.css|page\.tsx)|sandbox-desktop/bin/(relogin\.cjs|chromium\.sh)|agent-runtime/(src/index|src/pi-client|src/idle|src/steer-turn|test/idle\.test|test/steer-turn\.test|src/model-relay|pi-extension/browser-guard|src/prompt-assembly|src/session-prompt|pi-extension/schedule-tools|pi-extension/insights|pi-extension/persistent-shell|test/persistent-shell\.test)\.ts|lib/useCassia\.ts|lib/i18n\.tsx|docs/.*\.md|scripts/(bench-handoffs\.mjs|evolution/.*))$' || :)
 if [[ -n "$bad" ]]; then echo "Out of scope for controller release"; exit 1; fi
 # Promote the previously transitive WASM engine without changing any installed dependency.
 test "$(git rev-parse "$rev:socket-server/package.json")" = b0820df938c400c3bb9bfd28cb7f8d84dc1e22e5
@@ -41,16 +41,16 @@ d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9  quickjs.wasm
 efa1d0d3b440dd7a31f55690d414f9c7f59e6a15395075efee884454c86715c2  package.json
 QUICKJS
 # The sandbox image is released independently. Check the running artifacts too.
-test "$(git rev-parse "$rev:agent-runtime/src")" = 1e407c3688a5bc6973355fbf988f453637b0d367
+test "$(git rev-parse "$rev:agent-runtime/src")" = fdaeaa939a8f69379fef79c98044476ac1689adb
 test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = a7991392d5eff35bf19a19de38253ffafe16ddb2
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
-69c82dc1f8d22f68a2419af808366f241b9680350dcfedbd7fe5421d790c4069  index.js
+077845cf45d521159e0a97b9e01bb197c5759a3a36c8282bc9e34b33a5ca556d  index.js
 6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
 1884f67b3be3e5b277e176bc69e4c7afe802ff056c0b5ec33994a7a5d8f4c8de  ../pi-extension/persistent-shell.ts
 710b04199f03f48a449634ff97e3968b85c6a464c23f481c8a40d8b42d5a08f1  child-env.js
 ab076f57de260ddbbfebbc28873f4a11d633f35d07eca2743df57aa38035efec  model-relay.js
-8af534780c5ec76fe796174b3cc5bb136008f9a0684b0a075f933fa06a8cb893  pi-client.js
+f3ce5bf846593e2b946edd7299a42742c6e62502bf6f93205bae0601114a5b9a  pi-client.js
 a321b91b19a1dc63fbe5d2e4ba56ec04d11f4626e3dc6e5b2a04164c257e9c71  translate.js
 7818200649ac2faa679b76a3b56cfca3dd772c5fcc203a9cbdd855f1090f0190  prompt-assembly.js
 545d6801a5181db885a250364e1c51c1ed7c9971ce334d9e9bfef09449c4a9d1  session-prompt.js
@@ -60,6 +60,8 @@ ad0b259d1113ac9e5e33e299c99bb785df7f61dba899b95d14c5b702de8b6cb2  ../pi-extensio
 ae5ef2af0e1f7aca04e5595454be795c2f47071411c269aec05c4c1f77b368f8  ../node_modules/@cassia/shared/src/approval.js
 1e3c003e1f503bcd529e106023b0014f4c5b869f2b7900d6893c53b85c7ad361  /opt/cassia-desktop/bin/chromium.sh
 9d73f62913e73c5e3e3ef857cb3a466427ebe86761100338ae3ca633ac1607dc  /opt/cassia-desktop/bin/relogin.cjs
+487e73ebb11bbcd18c46b2ec5b5d8151ad5976b003e4158108fe83de75ddd689  idle.js
+11215e6877ac909319f8a0dfdb42e68460f75561cb1e6b6c9b77e8ce4e6e2b95  steer-turn.js
 DIGESTS
 if [[ ! -d $release ]]; then
   git worktree add --quiet --detach "$release" "$rev"

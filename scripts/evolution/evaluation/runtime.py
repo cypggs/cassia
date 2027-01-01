@@ -8,7 +8,13 @@ import sys
 
 def examine(folder):
     paths = sorted(folder.glob("*.jsonl"))
-    checked = json.loads(subprocess.check_output(["node", str(Path(__file__).with_name("replay.mjs")), *paths]))
+    if not paths:
+        raise ValueError("Missing inventory attempts")
+    try:
+        checked = json.loads(subprocess.check_output(
+            ["node", str(Path(__file__).with_name("replay.mjs")), *paths], stderr=subprocess.PIPE))
+    except subprocess.CalledProcessError as error:
+        raise ValueError("Inconsistent replay evidence") from error
     tasks = {}
     for path, result in zip(paths, checked, strict=True):
         rows = list(map(json.loads, path.read_text().splitlines()))

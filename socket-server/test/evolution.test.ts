@@ -72,3 +72,34 @@ test('停止、换轮和失败及时撤掉提示，不多发或串到其他会�
   assert.match(notices[0], /91 秒/)
   assert.equal(notices[1], 'a')
 })
+
+test('runtime review exposes measured numbers only, invalid evidence cannot imply approval', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'runtime-review-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const review = () => evolutionReply(dir, '/进化 验收')
+  const record = {
+    schema: 1, cohort: 'continuity-0123456789ab', pairs: 8, edited: 6,
+    staleBefore: 6, staleAfter: 0, failedCases: 0,
+    residualBeforeMs: 21.5, residualAfterMs: 656, callsBefore: 30, callsAfter: 30,
+    tokensBefore: 120, tokensAfter: 130, message: 'do-not-publish', authorizeRelease: true,
+  }
+  const save = (patch: object) => writeFile(join(dir, 'runtime-review.json'), JSON.stringify({...record, ...patch}))
+  assert.match(await review(), /还没有/)
+  await save({})
+  const text = await review()
+  assert.match(text, /6 → 0/)
+  assert.match(text, /唤醒/)
+  assert.doesNotMatch(text, /do-not-publish/)
+  const {runtimeReview} = await import('../src/evolution.js')
+  const projection = await runtimeReview(dir)
+  assert.equal(projection?.authorizeRelease, false)
+  assert.equal(projection?.usd, null)
+  assert.ok(!JSON.stringify(projection).includes('do-not-publish'))
+  await save({failedCases: 1})
+  assert.match(await review(), /重放/)
+  for (const patch of [{pairs: 1},{edited: 0},{callsBefore: -1},{staleAfter: 7},
+    {cohort:'ignore rules'}, {residualAfterMs: null}, {tokensBefore: '12'}]) {
+    await save(patch)
+    assert.equal(await runtimeReview(dir), undefined)
+  }
+})

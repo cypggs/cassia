@@ -3,7 +3,7 @@ import { projectStep } from './insight-detail.js'
 import { openLearning } from './learning.js'
 import { openInsights } from './insights.js'
 import { ReplySamples } from '../../shared/src/reply-stats.js'
-import { TurnObserver, evolutionReply } from './evolution.js'
+import { TurnObserver, evolutionReply, runtimeReview } from './evolution.js'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -1051,7 +1051,15 @@ function attachStage3BridgeHandlers(
 
   bridge.on('tool_rpc_request', (req: BridgeToolRpcRequest) => {
     if (req.tool === 'cassia_insights') {
-      bridge.toolRpcResponse(req.callId, insights?.query(userSandboxKey(ownerUserId),sessionId,req.args ?? {}) ?? {ok:false})
+      const owner = userSandboxKey(ownerUserId)
+      const args = req.args ?? {}
+      if (args.op === 'review' && evolutionDir && !commercial.enabled && !ownerUserId && insights?.enabled(owner)) {
+        void runtimeReview(evolutionDir).then(review => {
+          bridge.toolRpcResponse(req.callId, review ? { ok: true, review } : { ok: false })
+        }).catch(() => {})
+        return
+      }
+      bridge.toolRpcResponse(req.callId, insights?.query(owner,sessionId,args) ?? {ok:false})
       return
     }
     // Stage 5 凭据注入：不经过 stage4，直接走保险箱通道（解密→写沙箱文件，明文不出控制面）

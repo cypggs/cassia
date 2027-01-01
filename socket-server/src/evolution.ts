@@ -5,11 +5,48 @@ import type { AgentEvent } from '@cassia/shared'
 // Only the host can provide a public summary. Chat can express a preference,
 // never supply code, shell arguments, a target environment or an approval.
 const topics = new Map([['速度', 'speed'], ['完成率', 'completion'], ['少干预', 'intervention']])
-const help = '发送 /进化 速度、/进化 完成率 或 /进化 少干预，建议下一轮优先方向。相同方向每天只计一次。'
+const help = '发送 /进化 速度、/进化 完成率 或 /进化 少干预，建议下一轮优先方向。相同方向每天只计一次。发送 /进化 验收 查看最近的运行时对照。'
 const day = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+
+// Project only measurements, never agent-authored text, raw traces or actions.
+// This deliberately has no connection to the write path for learning policies.
+export async function runtimeReview(dir: string) {
+  try {
+    const raw = await readFile(join(dir, 'runtime-review.json'), 'utf8')
+    if (raw.length > 2048) return
+    const record = JSON.parse(raw)
+    if (record.schema !== 1 || typeof record.cohort !== 'string' ||
+        !/^(continuity|rollout)-[a-f0-9]{12}$/.test(record.cohort)) return
+    const { pairs, edited, staleBefore, staleAfter, failedCases, residualBeforeMs,
+      residualAfterMs, callsBefore, callsAfter, tokensBefore, tokensAfter } = record
+    const counts = [pairs, edited, staleBefore, staleAfter, failedCases, callsBefore, callsAfter, tokensBefore, tokensAfter]
+    if (!counts.every(n => Number.isSafeInteger(n) && n >= 0) ||
+        ![residualBeforeMs,residualAfterMs].every(n => Number.isFinite(n) && n >= 0 && n < 86400000) ||
+        !edited || edited >= pairs || Math.max(staleBefore,staleAfter) > edited ||
+        failedCases > pairs || failedCases < staleAfter) return
+    const next: 'replay_failures' | 'measure_resume_overhead' | 'expand_holdout' = failedCases ? 'replay_failures' :
+      residualAfterMs > residualBeforeMs ? 'measure_resume_overhead' : 'expand_holdout'
+    return { cohort: record.cohort as string, pairs, edited, staleBefore, staleAfter, failedCases,
+      residualBeforeMs, residualAfterMs, callsBefore, callsAfter, tokensBefore, tokensAfter,
+      next, authorizeRelease: false, usd: null }
+  } catch { return }
+}
 
 export async function evolutionReply(dir: string, text: string): Promise<string> {
   const value = text.replace(/^\/(?:进化|evolve)\s*/u, '').trim()
+  if (value === '验收' || value === 'review') {
+    const r = await runtimeReview(dir)
+    if (!r) return '还没有可复核的运行时对照。'
+    const next = { replay_failures: '重放未通过的样本', measure_resume_overhead: '分离测量唤醒与调度开销',
+      expand_holdout: '扩充独立测试题' }[r.next]
+    return [
+      '**库存任务对照** · ' + r.cohort + ' · ' + r.pairs + ' 对实验',
+      '插话后出现旧值 ' + r.staleBefore + ' → ' + r.staleAfter + '（共 ' + r.edited + ' 题）',
+      '第三轮扣除模型后的耗时中位数 ' + r.residualBeforeMs + ' → ' + r.residualAfterMs + ' ms',
+      '模型调用 ' + r.callsBefore + ' → ' + r.callsAfter + ' 次，价格未知。',
+      '候选未通过 ' + r.failedCases + ' 题。下一轮建议' + next + '。对照证据仅供评审。',
+    ].join('\n')
+  }
   if (value) {
     const topic = topics.get(value)
     if (!topic) return help
