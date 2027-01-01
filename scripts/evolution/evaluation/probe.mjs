@@ -1,6 +1,6 @@
 // One disposable side session. Never run by a timer. No IDs or transcript in the exported evidence.
 import { evaluateProcess } from './process.mjs'
-import { gradeTurn, restoredHistory } from './inventory.mjs'
+import { gradeTurn, restoredHistory, disposable, numericEvidence } from './inventory.mjs'
 import { io } from 'socket.io-client'
 import { once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -27,6 +27,8 @@ const traces = async () => {
   assert.ok(res.ok && res.enabled)
   return res.rows
 }
+const recorded = [],
+  sent = []
 let restoredChat
 const prompts = [
   '这是一个三轮库存核算，始终不要调用任何工具、写文件或保存记忆。箱数' +
@@ -45,6 +47,7 @@ try {
     const before = await traces()
     const seen = new Set(before.map((r) => r.id))
     const expected = [qty * 7 - 4, qty * 9 - n, qty * 9 - n - 8][index]
+    sent.push(text)
     s.emit('send_message', { sessionId, text })
     let steer, row
     const deadline = Date.now() + 270000
@@ -56,10 +59,9 @@ try {
       row = fresh[0]
       if (row.state !== 'live') break
       if (index === 1 && variant === 'treatment' && !steer && row.calls > 0) {
-        steer = await rpc('steer', {
-          sessionId,
-          text: '更正刚才任务，损坏件数改为6件。只回复更新后的可用数量，用阿拉伯数字。',
-        })
+        const correction = '更正刚才任务，损坏件数改为6件。只回复更新后的可用数量，用阿拉伯数字。'
+        sent.push(correction)
+        steer = await rpc('steer', { sessionId, text: correction })
       }
     }
     if (!row || row.state === 'live') throw Error('probe deadline')
@@ -79,6 +81,9 @@ try {
       qty,
       turn: index + 1,
       version: row.version,
+      model: row.model,
+      order: numericEvidence(events, expected, measuredSteer ? qty * 9 - 4 : undefined),
+      ...(row.guardBlocked ? { guardBlocked: true } : {}),
       state: row.state,
       ms: row.ms,
       calls: row.calls,
@@ -96,7 +101,10 @@ try {
         steer: measuredSteer && steer?.mode !== 'steered' ? 'unknown' : processChecks.steering,
       },
     }
-    console.log(JSON.stringify(record))
+    await new Promise((resolve, reject) =>
+      process.stdout.write(JSON.stringify(record) + '\n', (err) => (err ? reject(err) : resolve())),
+    )
+    recorded.push(row.id)
 
     if (row.state !== 'ended' || (measuredSteer && !record.steerAccepted)) break
     if (index === 1) {
@@ -108,9 +116,15 @@ try {
   }
 } finally {
   try {
-    if (sessionId && s.connected) {
-      if ((await traces()).some((r) => r.state === 'live')) await rpc('abort', { sessionId })
-      await rpc('archive_session', { sessionId, archived: true })
+    if (sessionId) {
+      if (!s.connected) await connect()
+      if (!disposable(sessionId, await join(), await traces(), recorded, sent)) {
+        throw Error('Incomplete evidence or unexpected interaction. Preserved session for review.')
+      }
+      // Archiving alone leaves Pi processes alive in a shared sandbox.
+      const keep = process.argv[5] === '--keep'
+      const ok = await rpc(keep ? 'archive_session' : 'delete_session', { sessionId, archived: true })
+      assert.ok(ok, 'probe cleanup failed')
     }
   } finally {
     s.disconnect()

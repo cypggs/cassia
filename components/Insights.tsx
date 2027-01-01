@@ -533,6 +533,7 @@ export default function Insights({ getSocket, sessions, onOpen, back, learning }
                             ],
                             [l('已结束但未通过', 'Ended but rejected'), g.endedRejected],
                             [l('失败且无模型或工具调用记录', 'Failed without recorded calls'), g.noCalls],
+                            [l('审批扩展未就绪', 'Approval guard unavailable'), g.guardBlocked],
                             [l('失败且出现模型请求错误', 'Failed with model errors'), g.modelErrors],
                           ] as const
                         ).map(
@@ -1265,6 +1266,12 @@ function Replay({
             </div>
           ))}
         </details>
+      )}
+      {r.guardBlocked && (
+        <p className="ci-note">{l(
+          '审批扩展未就绪，已拒绝执行。请检查运行时启动记录和沙箱资源。',
+          'The approval guard was not ready. Check runtime startup logs and sandbox capacity.',
+        )}</p>
       )}
       <footer>Trace · {r.id}</footer>
     </>

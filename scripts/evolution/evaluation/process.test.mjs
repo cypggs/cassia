@@ -55,11 +55,9 @@ test('an arbitrary ended follow-up cannot count as successful recovery', () => {
       ],
       { recovery: true },
     ).recovery
-  for (const data of [{}, { event: 'other' }, { session: 'other' }, { start: 3 }, { dropped: 1 }])
-    assert.equal(
-      recovery({ verdict: 'pass', ...data, ...(!Object.keys(data).length ? { verdict: 'unknown' } : {}) }),
-      'unknown',
-    )
+  assert.equal(recovery({}), 'unknown')
+  for (const data of [{ event: 'other' }, { session: 'other' }, { start: 3 }, { dropped: 1 }])
+    assert.equal(recovery({ verdict: 'pass', ...data }), 'unknown')
   assert.equal(recovery({ verdict: 'pass' }), 'pass')
   assert.equal(recovery({ verdict: 'fail' }), 'fail')
 })
@@ -82,4 +80,54 @@ test('a correct final answer cannot hide an old value after the correction or lo
   assert.ok(!restoredHistory(events, [old, last]))
   assert.ok(!restoredHistory(events, [steer, last, old]))
   assert.ok(restoredHistory(events, events))
+})
+
+test('cleanup can only remove the exact temporary session with fully exported, ungraded turns', async () => {
+  const { disposable } = await import('./inventory.mjs')
+  const data = {
+    session: { id: 'own', kind: 'side' },
+    events: [{ type: 'chat', sender: 'user', content: 'probe' }],
+  }
+  const row = { id: 'trace', session: 'own', state: 'ended', verdict: 'unknown' }
+  const check = (id, history, record) => disposable(id, history, [record], ['trace'], ['probe'])
+  assert.ok(check('own', data, row))
+  assert.ok(!check('other', data, row))
+  assert.ok(!check('own', { ...data, events: [...data.events, ...data.events] }, row))
+  for (const extra of [
+    { state: 'live' },
+    { verdict: 'pass' },
+    { session: 'other' },
+    { checks: { delivery: 'pass' } },
+    { id: 'other' },
+  ])
+    assert.ok(!check('own', data, { ...row, ...extra }))
+})
+
+test('a replay fixture contains only allowed inventory numbers and correction markers', async () => {
+  const { numericEvidence } = await import('./inventory.mjs')
+  const a = (content) => ({ type: 'chat', sender: 'assistant', content })
+  const steer = { type: 'chat', sender: 'user', steer: true, content: 'private' }
+  assert.deepEqual(numericEvidence([steer, a('473'), a('471')], 471, 473), ['steer', 473, 471])
+  for (const text of ['private', '9912', '471 private'])
+    assert.equal(numericEvidence([a(text)], 471, 473), null)
+})
+
+test('frozen test-site traces retain the failed attempt and distinguish the two reply sequences', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const paths = [29, 43, 61].flatMap((n) =>
+    ['control', 'treatment'].map((mode) => 'cases/' + n + '-' + mode + '.jsonl'),
+  )
+  const runs = JSON.parse(
+    execFileSync(process.execPath, ['replay.mjs', ...paths], {
+      cwd: fileURLToPath(new URL('.', import.meta.url)),
+      encoding: 'utf8',
+    }),
+  )
+  assert.equal(
+    runs.reduce((n, r) => n + r.replayed, 0),
+    16,
+  )
+  assert.equal(runs.filter((r) => !r.complete).length, 1)
+  assert.equal(runs.filter((r) => r.noStale === 'fail' && r.numeric === 'pass').length, 3)
 })

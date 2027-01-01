@@ -801,3 +801,25 @@ test('a second reply after a correction is reviewable, never an automatic reject
   assert.ok(!JSON.stringify(result.rows).includes('private'))
   db.dispose()
 })
+
+test('record only an explicit guard refusal, never infer one from a duration or persist status text', () => {
+  const db = new Insights(':memory:', 'mock', 'build', 'dev', true)
+  for (const brief of ['审批扩展未就绪，已拒绝执行', 'another cause PRIVATE']) {
+    db.begin('a', 's', 'side')
+    db.observe('s', {
+      type: 'statusUpdate',
+      id: 'f',
+      timestamp: Date.now(),
+      brief,
+      description: 'PRIVATE',
+      agentStatus: 'failed',
+    })
+  }
+  const result = db.request('a', { op: 'list' })
+  assert.ok(result.ok && result.rows)
+  const [report] = evaluate(result.rows)
+  assert.equal(report.guardBlocked.n, 1)
+  assert.equal(report.noCalls.n, 2)
+  assert.ok(!JSON.stringify(result.rows).includes('PRIVATE'))
+  db.dispose()
+})

@@ -408,6 +408,9 @@ export class Insights {
           break
         }
         case 'statusUpdate':
+          // Fixed runtime signal only. Never copy status text or infer a cause from elapsed time.
+          if (e.agentStatus === 'failed' && e.brief === '审批扩展未就绪，已拒绝执行')
+            r.guardBlocked = true
           if (e.agentStatus !== 'running')
             this.finish(
               sid,
@@ -566,7 +569,9 @@ export class Insights {
             else if (p.cohort === 'A' || p.cohort === 'B' || p.cohort === '') trace.cohort = p.cohort
             else return { ok: false }
             this.idle.delete(owner)
-            trace.issues = findings(trace, trace.steps)
+            // Grading an older build must not silently rescore its recorded performance signals.
+            trace.issues = trace.issues.filter(i => i !== 'rejected')
+            if (trace.verdict === 'fail') trace.issues.push('rejected')
             this.db
               .prepare('UPDATE traces SET summary=? WHERE owner=? AND id=?')
               .run(JSON.stringify(overview(trace)), owner, trace.id)
@@ -603,6 +608,7 @@ export class Insights {
         return {
           ok: true,
           ...stats(rows),
+          bySourceQuery: { op: 'evaluate' },
           recent: rows
             .filter((r) => !p.issue || r.issues.some((i) => i === p.issue))
             .slice(0, 10)

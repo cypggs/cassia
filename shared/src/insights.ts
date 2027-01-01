@@ -56,6 +56,7 @@ export type TraceRow = {
   retries: number
   steers: number
   repliesAfterSteer?: number
+  guardBlocked?: true
   handoffs: number
   usage?: { input: number; output: number; read: number; write: number; usd?: number }
   context?: { tokens: number; layers: number; truncated: number; cached: boolean; ms: number }
@@ -237,6 +238,7 @@ export function evaluate(rows: TraceRow[]) {
         unknown: s.n - s.judged,
         checks,
         endedRejected: sample(group.filter((r) => r.state === 'ended' && r.verdict === 'fail')),
+        guardBlocked: sample(failed.filter((r) => r.guardBlocked)),
         noCalls: sample(failed.filter((r) => !r.dropped && !r.calls && !r.tools && !r.policy)),
         modelErrors: sample(failed.filter((r) => r.issues.includes('modelError'))),
         steered: group.filter((r) => r.steers > 0).length,
