@@ -47,3 +47,10 @@ test('only attribute exact quotes to a single page actually read', () => {
   assert.deepEqual(step.page?.quotes, { checked: 2, matched: 1 })
   assert.doesNotMatch(JSON.stringify(step), /example|private|statement/)
 })
+
+test('do not count quoted examples in code as attributed prose', () => {
+  const step: Step = { lane:'tool', at:0, state:'ok', name:'web_fetch' }
+  const page = observeSearch(step,JSON.stringify({url:'https://example.org/',text:'An example page.'}))!
+  checkExcerpts([page], 'An array `["a long string in code"]`. https://example.org/')
+  assert.equal(step.page?.quotes,undefined)
+})

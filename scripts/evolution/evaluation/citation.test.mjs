@@ -132,3 +132,10 @@ test('Markdown block quotes and explicit comparison with sort are valid', () => 
   assert.equal(verifyCitation('toSorted', GOOD_MDN + ' Unlike sort(), which sorts the array in place.', PAGES).ok, true)
   assert.equal(verifyCitation('toSorted', GOOD_MDN + ' toSorted() mutates the original array.', PAGES).ok, false)
 })
+
+test('an inline JavaScript array is an example, not an MDN quote', () => {
+  const sample = 'Example: `["Mar","Jan"].toSorted()` keeps `["Mar","Jan","Feb","Dec"]` intact.'
+  assert.deepEqual(extractQuotes(sample), [])
+  assert.equal(verifyCitation('toSorted', GOOD_MDN + sample, PAGES).ok, true)
+  assert.equal(verifyCitation('toSorted', sample, PAGES).ok, false)
+})

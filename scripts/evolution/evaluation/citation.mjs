@@ -111,19 +111,17 @@ export function extractUrls(text) {
 
 export function extractQuotes(text, minQuoteLength = 10) {
   // Drop link targets/titles so URLs and markdown titles are never treated as quotes.
-  const s = String(text ?? '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+  const s = String(text ?? '').replace(/`{3}[\s\S]*?`{3}|`[^`\n]+`/g, ' ').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
   const found = []
   const patterns = [
     /「([^」]+)」/g,
     /『([^』]+)』/g,
     /“([^”]+)”/g,
     /"([^"\n]+)"/g,
-    /`([^`\n]+)`/g,
     /^[ \t]*>[ \t]?(.+)$/gm,
   ]
   for (const re of patterns) {
     for (const m of s.matchAll(re)) {
-      if (m[0].startsWith('`') && /^[\w.]+\(/.test(m[1])) continue
       if (m[0].trim().startsWith('>') && /^—\s/.test(m[1])) continue
       const q = normalizeText(m[1]).replace(/^["“](.+)["”]$/, '$1')
       if (q.length >= minQuoteLength && !/^https?:\/\//i.test(q)) found.push(q)

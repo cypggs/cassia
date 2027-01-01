@@ -38,7 +38,8 @@ export function observeSearch(step: Step, output: unknown): Reading | undefined 
 }
 
 export function checkExcerpts(pages: Reading[], answer: string) {
-  const quotes = [...answer.slice(0, 16000).matchAll(/["“]([^"”\n]{12,300})["”]/g)].map((m) => normalize(m[1]))
+  const prose = answer.slice(0, 16000).replace(/`{3}[\s\S]*?`{3}|`[^`\n]+`/g, ' ')
+  const quotes = [...prose.matchAll(/["“]([^"”\n]{12,300})["”]/g)].map((m) => normalize(m[1]))
   const urls = new Set((answer.match(/https:\/\/[^\s"<>）)\]]+/g) ?? []).map((x) => x.replace(/[.,。，；]+$/, '')))
   const cited = pages.filter((p) => urls.has(p.url))
   // Attribute a quote only when its source is unambiguous.
