@@ -40,20 +40,20 @@ d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9  quickjs.wasm
 79af15cf5158d181d11021158abb22541fd6d35beca569652317859819960eac  dist/wasi-shim.js
 efa1d0d3b440dd7a31f55690d414f9c7f59e6a15395075efee884454c86715c2  package.json
 QUICKJS
-test "$(git rev-parse "$rev:agent-runtime/search")" = 90302839b7a6d0348b39261e0a453552b0297b17
+test "$(git rev-parse "$rev:agent-runtime/search")" = 6d6a4eec3f6c491528ba20f51b8ce54dde89b11a
 test "$(git rev-parse "$rev:public/cassia-viewer")" = 2c3dd1920341c1ecd104e353fbf51febf32cab0c
 test "$(git rev-parse "$rev:sandbox-desktop/e2b.Dockerfile")" = a5f57bcb6f2d3da3f962b05d79ac5220fb961923
 test "$(git rev-parse "$rev:sandbox-lite/e2b.Dockerfile")" = 967ae8ae8752566aa71a6ef607480c38a69da1b3
 # The sandbox image is released independently. Check the running artifacts too.
 test "$(git rev-parse "$rev:agent-runtime/src")" = e32925aeea1e74a89419e46e5d99b8338f9a854f
-test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = 090b084d85171ebce7c415ca603a107cce9f5ef6
+test "$(git rev-parse "$rev:agent-runtime/pi-extension")" = 5a5dd7a2bf34839962bd2840e25b06dd451fda16
 (cd /tmp && sudo -n -u cassia-sbx -H env XDG_RUNTIME_DIR="/run/user/$(id -u cassia-sbx)" \
   podman exec -i --workdir /opt/cassia/runtime cassia-desktop sha256sum -c -) <<'DIGESTS'
 619997c4ae426d1a60ccba80a98c5f50237e5ac22b3092f05994fb18a70700c1  index.js
-90e3634105b1e01be9a7a59704e4d2b8b194763755fcad4fbe29e84622a6a402  ../pi-extension/search.ts
+89720a5d2bbc4a738ae8d513f1d53f759462be9ec2394b1853cfd1f655a53fea  ../pi-extension/search.ts
 677da0955bfce8cd19f018dffdc1f0aadcf1419a48b0345857fb6addef6bf7d8  ../search/providers.mjs
-7eb3bc0d758bf5f07f569b90cbc696aa18315c08b905dd0e53319132fc8951d8  ../search/run.mjs
-a53c646d067734e504bc8dd33744abd0f8c5eb0cccab205cbdc8b925aa2bf4ea  ../search/read.mjs
+97c816d83585326cb4224ed73d3d6c682289e5cc9846c53136aa260845ddcb85  ../search/run.mjs
+4b2c5e7a3f178b685e3040a74a19fb1e45a3dc9d7edc4c729ed3645317661435  ../search/read.mjs
 366cf99eb4ef88309513b31f27627b24599505540ddb5721fa8f12b81847404b  ../search/parser.mjs
 6f39785ca0877960bd91ab7753851ea4ee73c3769c5d34f5f952fc4f296aeccd  ../pi-extension/insights.ts
 1884f67b3be3e5b277e176bc69e4c7afe802ff056c0b5ec33994a7a5d8f4c8de  ../pi-extension/persistent-shell.ts

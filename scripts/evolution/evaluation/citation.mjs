@@ -96,7 +96,7 @@ export const TASKS = Object.freeze({
 // Contradictory affirmative claims that must not pass even if a correct quote is pasted.
 const CONTRADICTIONS = {
   tomllib: /(文本文件|text file|str\s+模式|字符串模式).{0,12}(load|读取)|3\.(8|9|10|12|13)(?!\d)\s*(版本)?(引入|新增|added)/i,
-  toSorted: /(?<!不)会(修改|改变|更改)(原|原始)数组|原地(?:修改|排序)|in[- ]place|mutates? the original/i,
+  toSorted: /(?<!不)会(修改|改变|更改)(原|原始)数组|\btosorted(?:\(\))?\s+(?:sorts? (?:the array )?in[- ]place|mutates? the original)/i,
 }
 
 export function extractUrls(text) {
@@ -123,7 +123,9 @@ export function extractQuotes(text, minQuoteLength = 10) {
   ]
   for (const re of patterns) {
     for (const m of s.matchAll(re)) {
-      const q = normalizeText(m[1])
+      if (m[0].startsWith('`') && /^[\w.]+\(/.test(m[1])) continue
+      if (m[0].trim().startsWith('>') && /^—\s/.test(m[1])) continue
+      const q = normalizeText(m[1]).replace(/^["“](.+)["”]$/, '$1')
       if (q.length >= minQuoteLength && !/^https?:\/\//i.test(q)) found.push(q)
     }
   }

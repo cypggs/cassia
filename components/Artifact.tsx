@@ -156,10 +156,18 @@ export function Artifact({ sessionId, path, close }: { sessionId: string; path: 
         headers: { ...authHeaders(), 'content-type': 'application/json' },
         body: '{}',
       })
+      if (r.status === 429) {
+        alert(l('发布过于频繁，请稍后重试。','Publishing is rate limited. Try again later.'))
+        return
+      }
+      if (r.status === 409) {
+        alert(l('文件已修改，请重新打开预览后再发布。','The file changed. Reopen it before publishing.'))
+        return
+      }
       if (!r.ok) throw Error()
       setLink(await r.json())
     } catch {
-      alert(l('发布失败，请刷新文件并重试。', 'Publish failed. Refresh the file and retry.'))
+      alert(l('未收到发布确认，请稍后再试。', 'Publication was not confirmed. Try again later.'))
     } finally {
       setBusy(false)
     }

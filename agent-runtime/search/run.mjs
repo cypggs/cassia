@@ -3,11 +3,12 @@ import { keenable, exa } from './providers.mjs'
 
 export async function search(query, providers = { keenable, exa }) {
   const attempts = []
+  const deadline = Date.now() + 13000
   for (const [provider, run] of Object.entries(providers)) {
     const start = Date.now()
     let reason = 'empty'
     try {
-      const signal = AbortSignal.timeout(6500)
+      const signal = AbortSignal.timeout(attempts.length ? Math.max(1,deadline - Date.now()) : 6500)
       const { results } = await Promise.race([
         run(query, { numResults: 5, signal }),
         new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),

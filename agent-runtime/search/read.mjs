@@ -4,7 +4,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { Parser, validateRemoteUrl } from './parser.mjs'
 
-export function extract(html) {
+export function extract(html, anchor = '') {
   const all = [],
     main = []
   let hidden = 0,
@@ -44,8 +44,10 @@ export function extract(html) {
     all.push(text)
     if (focus) main.push(text)
   }
+  let offset = -1
   const parser = new Parser({
-    onopentag(name) {
+    onopentag(name, attributes) {
+      if (anchor && !hidden && offset < 0 && attributes.id === anchor) offset = all.length
       if (skip.has(name)) hidden++
       if (name === 'main' || name === 'article') focus++
       if (separate.has(name)) append('\n')
@@ -58,7 +60,7 @@ export function extract(html) {
     },
   })
   parser.end(html)
-  return (main.join('').trim() || all.join(''))
+  return (offset >= 0 ? all.slice(offset).join('') : main.join('').trim() || all.join(''))
     .replace(/[^\S\n]+/g, ' ')
     .replace(/\s*\n\s*/g, '\n')
     .trim()
@@ -139,9 +141,9 @@ export async function read(input, signal = AbortSignal.timeout(18000)) {
       const raw = new TextDecoder(/charset=["']?([\w-]+)/i.exec(type)?.[1] || 'utf-8').decode(
         Buffer.concat(chunks),
       )
-      const text = /^text\/html/i.test(type) ? extract(raw) : raw
+      const text = /^text\/html/i.test(type) ? extract(raw, decodeURIComponent(target.hash.slice(1))) : raw
       if (text.length < 50) throw Error()
-      return { url: target.href, text: text.slice(0, 12000), truncated: text.length > 12000 }
+      return { url: target.href, text: text.slice(0, 12000), truncated: text.length > 12000 || !!target.hash }
     } finally {
       response.destroy()
     }

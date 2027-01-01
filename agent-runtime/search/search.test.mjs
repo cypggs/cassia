@@ -55,3 +55,10 @@ test('page body excludes navigation and scripts, preserves inline text', async (
   for (const url of ['http://example.com', 'https://user:pass@example.org', 'https://localhost/', 'https://127.0.0.1/', 'https://example.org:8443/'])
     await assert.rejects(read(url))
 })
+
+test('an exact fragment locates text beyond the opening excerpt', async () => {
+  const { extract } = await import('./read.mjs')
+  const html = '<main>' + 'preface '.repeat(2000) + '<article id="article.1">Actual section</article></main>'
+  assert.equal(extract(html,'article.1'),'Actual section')
+  assert.ok(extract(html,'absent').startsWith('preface'))
+})
